@@ -278,3 +278,63 @@ use super::worker::{pick_tracks, PickTrack};
             }
         }
     }
+
+    #[test]
+    fn snapshot_reuses_arc_index_and_caches_song_types_with_lyrics_stamp() {
+        use nikgob_core::model::{ArtistCredit, EventContext, EventType, Track};
+        let lib = Library::open_in_memory().unwrap();
+        let t = lib.upsert_track(&Track::new("Calm Piece", ArtistCredit::single("Artist", None))).unwrap();
+        lib.record_event(t.id, EventType::Start, None, Some(0), EventContext::Library).unwrap();
+        lib.record_event(t.id, EventType::Complete, None, Some(200_000), EventContext::Library).unwrap();
+
+        // Shared events reuse the exact same Arc on repeated reads.
+        let ev1 = lib.listening_events_shared().unwrap();
+        let ev2 = lib.listening_events_shared().unwrap();
+        assert!(Arc::ptr_eq(&ev1, &ev2), "listening_events_shared must reuse cached Arc");
+
+        let index = SoundIndex::default();
+        index.write().insert(t.id, [0.1f32; nikgob_recs::DIM]);
+        let mk_input = |prev: Option<((u64, u64), Arc<VectorIndex<TrackId>>)>| BuildInput {
+            lib: lib.clone(),
+            index: index.clone(),
+            prev_index: prev,
+            day: "2026-12-26".into(),
+            locale: Locale::Ru,
+            epoch: crate::home_v2::Epoch::default(),
+            utc_offset_min: 0,
+            now: 1_000_000_000_000,
+            refresh_daily: false,
+            refresh_daylist: false,
+            new_share: 0.0,
+            local_only: false,
+            new: Vec::new(),
+            new_at: 0,
+            new_pool: Vec::new(),
+            new_sources: HashMap::new(),
+            suggested: Vec::new(),
+            rerank: false,
+            refresh_mix: None,
+            row_more: 0,
+            blends: Vec::new(),
+            session: Session::default(),
+            mix_prefs: lanes::MixPrefs::of(&v::Prefs::default()),
+            extra: ReadExtra::default(),
+            new_log: nikgob_recs::NewLog::default(),
+        };
+
+        let b1 = super::snapshot::build(mk_input(None)).unwrap();
+        // SONG_TYPES_KEY cache entry must store fast_of + lyrics_stamp so
+        // subsequent builds skip lyrics_samples().
+        let (_, json) = lib.cache_get(SONG_TYPES_KEY).unwrap().expect("song types cached");
+        let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert!(parsed.get("fast_of").and_then(|v| v.as_u64()).is_some(), "missing fast_of in cache: {json}");
+        assert!(parsed.get("lyrics_stamp").and_then(|v| v.as_u64()).is_some(), "missing lyrics_stamp in cache: {json}");
+
+        let b2 = super::snapshot::build(mk_input(Some((b1.snap.index_sig, Arc::clone(&b1.snap.index))))).unwrap();
+        assert!(Arc::ptr_eq(&b1.snap.index, &b2.snap.index), "unchanged SoundIndex + catalog must reuse Arc<VectorIndex>");
+
+        // Mutating SoundIndex bumps revision -> allocates a fresh filtered Arc.
+        index.write().insert(t.id, [0.5f32; nikgob_recs::DIM]);
+        let b3 = super::snapshot::build(mk_input(Some((b2.snap.index_sig, Arc::clone(&b2.snap.index))))).unwrap();
+        assert!(!Arc::ptr_eq(&b2.snap.index, &b3.snap.index), "mutated SoundIndex must rebuild filtered Arc<VectorIndex>");
+    }

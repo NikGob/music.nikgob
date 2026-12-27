@@ -7,14 +7,42 @@ use std::time::{Duration, Instant};
 
 pub use crate::cancel::Interrupter;
 
+/// File paths for a track's pre-separated instrumental and vocal stems.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StemPaths {
+    /// Instrumental stem (e.g. `inst.opus`, 48 kHz stereo).
+    pub inst: PathBuf,
+    /// Vocal stem (e.g. `vocals.opus`, 48 kHz stereo).
+    pub vocals: PathBuf,
+}
+
+impl StemPaths {
+    /// Creates a [`StemPaths`] pair from instrumental and vocal file paths.
+    #[must_use]
+    pub fn new(inst: impl Into<PathBuf>, vocals: impl Into<PathBuf>) -> Self {
+        Self {
+            inst: inst.into(),
+            vocals: vocals.into(),
+        }
+    }
+}
+
 /// Identifies the underlying media source of a [`PlayItem`] so
 /// [`Player::play`](crate::Player::play) can reuse an already-preloaded
 /// matching [`Player::set_next`](crate::Player::set_next) item without
 /// reopening it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ReuseKey {
-    File { id: u64, path: PathBuf },
-    Stream { id: u64, key: String },
+    File {
+        id: u64,
+        path: PathBuf,
+        stems: Option<StemPaths>,
+    },
+    Stream {
+        id: u64,
+        key: String,
+        stems: Option<StemPaths>,
+    },
 }
 
 /// What the engine plays. The `id` is opaque to the engine and comes back in
@@ -34,6 +62,10 @@ pub struct PlayItem {
     pub duration_hint: Option<Duration>,
     /// Speed, tone and reverb of this item ([`ItemFx::default`]: none).
     pub fx: ItemFx,
+    /// Optional pre-attached instrumental and vocal stems for dual-stem
+    /// karaoke playback. When set, the item starts directly in dual-stem mode
+    /// while preserving `source` as a fallback if stems are later detached.
+    pub stems: Option<StemPaths>,
     /// Optional stable identity for [`ItemSource::Stream`] reuse across
     /// `set_next` -> `play`.
     pub(crate) source_key: Option<String>,
@@ -163,6 +195,7 @@ impl PlayItem {
             gain_db: 0.0,
             duration_hint: None,
             fx: ItemFx::default(),
+            stems: None,
             source_key: None,
         }
     }
@@ -176,6 +209,7 @@ impl PlayItem {
             gain_db: 0.0,
             duration_hint,
             fx: ItemFx::default(),
+            stems: None,
             source_key: None,
         }
     }
@@ -190,6 +224,7 @@ impl PlayItem {
             gain_db: 0.0,
             duration_hint: None,
             fx: ItemFx::default(),
+            stems: None,
             source_key: None,
         }
     }
@@ -205,6 +240,15 @@ impl PlayItem {
     #[must_use]
     pub fn with_fx(mut self, fx: ItemFx) -> Self {
         self.fx = fx;
+        self
+    }
+
+    /// Pre-attaches instrumental and vocal stems so this item starts directly
+    /// in synchronized dual-stem karaoke mode (including across gapless
+    /// handoffs).
+    #[must_use]
+    pub fn with_stems(mut self, stems: StemPaths) -> Self {
+        self.stems = Some(stems);
         self
     }
 
@@ -229,10 +273,12 @@ impl PlayItem {
             ItemSource::File(path) => Some(ReuseKey::File {
                 id: self.id,
                 path: path.clone(),
+                stems: self.stems.clone(),
             }),
             ItemSource::Stream(_) => self.source_key.as_ref().map(|key| ReuseKey::Stream {
                 id: self.id,
                 key: key.clone(),
+                stems: self.stems.clone(),
             }),
             ItemSource::Pcm(_) => None,
         }
@@ -247,6 +293,7 @@ impl fmt::Debug for PlayItem {
             .field("gain_db", &self.gain_db)
             .field("duration_hint", &self.duration_hint)
             .field("fx", &self.fx)
+            .field("stems", &self.stems)
             .finish()
     }
 }

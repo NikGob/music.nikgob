@@ -110,9 +110,11 @@
   }
   function toast(msg, ms = 4200) {
     clearTimeout(timer);
-    $('#toast').textContent = msg;
-    $('#toast').hidden = false;
-    timer = setTimeout(() => { $('#toast').hidden = true; }, ms);
+    const node = $('#toast');
+    if (!node) return;
+    node.textContent = msg;
+    node.hidden = false;
+    timer = setTimeout(() => { node.hidden = true; }, ms);
   }
   const fail = (e, host = '') => {
     const base = t(e.code) || t('error') + ' ' + (e.status || '');
@@ -147,7 +149,7 @@
         (fallbacks ? ' data-fallbacks="' + esc(fallbacks) + '"' : '') + '>' : '') + '</span>';
   }
   document.addEventListener('error', e => {
-    if (!e.target.matches || !e.target.matches('.cover img')) return;
+    if (!e.target || !e.target.matches || !e.target.matches('.cover img')) return;
     const rest = (e.target.dataset.fallbacks || '').split('|').filter(Boolean);
     if (rest.length) {
       e.target.dataset.fallbacks = rest.slice(1).join('|');
@@ -623,13 +625,26 @@
     return consumed => fetchPage(v, offset + consumed, BATCH);
   }
   function startRows(i) {
+    if (!page) return;
     const more = page.more ? continuation(Object.assign({}, view), view.offset + rows.length) : null;
     playList(rows, i, more);
   }
 
+  function itemAt(items, i) {
+    if (Array.isArray(items) && Number.isInteger(i) && i >= 0 && i < items.length) return items[i];
+  }
+
+  function hasTrackId(track) {
+    return track && track.id != null && track.id !== '';
+  }
+
   function playList(items, i, more, shuffle = false) {
-    if (remote) return hostPlay('track', items[i].id, shuffle);
-    if (!items[i] || !items[i].local) return fail({code:'noFile'});
+    const track = itemAt(items, i);
+    if (remote) {
+      if (!hasTrackId(track)) return fail({code:'noFile'});
+      return hostPlay('track', track.id, shuffle);
+    }
+    if (!track || !track.local) return fail({code:'noFile'});
     session = true;
     player.start(items, i, more, shuffle);
     openNow();
@@ -705,9 +720,11 @@
   }
 
   function toggleLyrics() {
+    const control = $('[data-do=fullscreen]');
+    if (!control) return;
     view.full = !view.full;
     tv.classList.toggle('full', view.full);
-    $('[data-do=fullscreen]').textContent = t(view.full ? 'compact' : 'fullscreen');
+    control.textContent = t(view.full ? 'compact' : 'fullscreen');
     wake();
     if (view.plain && view.plain.length) plainLyrics();
     lastLine = null;
@@ -756,7 +773,7 @@
       if (activeDo().startsWith('lyric')) focus('fullscreen');
       $('#title').textContent = track ? track.title : t('stopped');
       $('#artist').textContent = track ? artist(track) : '';
-      $('#lyrics').textContent = track ? t('loading') : '';
+      setLyricsText(track ? t('loading') : '');
       $('.sleeve').innerHTML = track ? cover(track) : vinyl();
       const hue = String(track && (track.album || track.title) || 'M').split('')
         .reduce((n,c) => (n * 31 + c.charCodeAt(0)) % 360, 248);
@@ -798,27 +815,38 @@
         view.plain = plain.filter(line => line && line.trim());
         if (view.plain.length) {
           plainLyrics();
-        } else $('#lyrics').textContent = t(data.instrumental ? 'instrumental' : 'noLyrics');
+        } else setLyricsText(t(data.instrumental ? 'instrumental' : 'noLyrics'));
       } else tick();
-    } catch (_) { if (current()) $('#lyrics').textContent = t('noLyrics'); }
+    } catch (_) { if (current()) setLyricsText(t('noLyrics')); }
+  }
+  function setLyricsText(text) {
+    const area = $('#lyrics');
+    if (area) area.textContent = text;
   }
   function plainLyrics() {
     const area = $('#lyrics');
+    if (!area) return;
     area.innerHTML = '<div class="verses"><div></div></div><div class="lyricPager">' +
       button('lyricPrev', '↑', 'circle', t('previous')) + '<span></span>' +
       button('lyricNext', '↓', 'circle', t('next')) + '</div>';
-    $('.verses>div').innerHTML = view.plain.map(line => '<div dir="auto">' + esc(line) + '</div>').join('');
+    const text = $('.verses>div');
+    if (!text) return;
+    text.innerHTML = view.plain.map(line => '<div dir="auto">' + esc(line) + '</div>').join('');
     showLyricPage(lyricPage);
   }
 
   function showLyricPage(index) {
     // The viewport holds exactly five visual lines, even for one long paragraph.
-    const verses = $('.verses'), text = verses.firstChild;
+    const verses = $('.verses');
+    if (!verses || !verses.firstChild || verses.clientHeight <= 0) return;
+    const label = $('.lyricPager span');
+    const prev = $('[data-do=lyricPrev]'), next = $('[data-do=lyricNext]');
+    if (!label || !prev || !next) return;
+    const text = verses.firstChild;
     const pages = Math.ceil(text.offsetHeight / verses.clientHeight);
     lyricPage = Math.max(0, Math.min(index, pages - 1));
     text.style.transform = 'translateY(-' + lyricPage * verses.clientHeight + 'px)';
-    $('.lyricPager span').textContent = (lyricPage + 1) + ' / ' + pages;
-    const prev = $('[data-do=lyricPrev]'), next = $('[data-do=lyricNext]');
+    label.textContent = (lyricPage + 1) + ' / ' + pages;
     const active = activeDo();
     prev.disabled = !lyricPage;
     next.disabled = lyricPage === pages - 1;
@@ -841,6 +869,7 @@
 
   function syncedLyrics(index, pos) {
     const area = $('#lyrics');
+    if (!area) return;
     const current = lyrics[index];
     const anchor = index < 0 ? TVPlayer.lineAt(lyrics, pos, true) : index;
     const key = index < 0 ? 'gap-' + anchor : index;
@@ -866,7 +895,7 @@
           last--;
         }
       }
-      if (area.scrollHeight > area.clientHeight) area.firstChild.classList.add('long');
+      if (area.firstChild && area.scrollHeight > area.clientHeight) area.firstChild.classList.add('long');
     }
     if (!current || !current.words || !current.words.length) return;
     const word = TVPlayer.wordAt(current.words, pos);
@@ -880,10 +909,11 @@
   function tick() {
     if (!view || view.type !== 'now' || document.hidden) return;
     const pos = player.position, duration = player.duration;
-    const elapsed = $('#elapsed'), total = $('#duration');
+    const elapsed = $('#elapsed'), total = $('#duration'), bar = $('.bar div');
+    if (!elapsed || !total || !bar) return;
     if (elapsed.textContent !== time(pos)) elapsed.textContent = time(pos);
     if (total.textContent !== time(duration)) total.textContent = time(duration);
-    $('.bar div').style.transform = 'scaleX(' + (duration ? Math.min(1, pos / duration) : 0) + ')';
+    bar.style.transform = 'scaleX(' + (duration ? Math.min(1, pos / duration) : 0) + ')';
     if (!lyrics.length) return;
     syncedLyrics(TVPlayer.lineAt(lyrics, pos), pos);
   }
@@ -938,15 +968,22 @@
     player.control(cmd);
   }
   function act(cmd) {
-    const [key, arg] = cmd.split('-');
-    const i = Number(arg);
+    if (!cmd || typeof cmd !== 'string') return;
+    const sep = cmd.indexOf('-');
+    const key = sep < 0 ? cmd : cmd.slice(0, sep);
+    const arg = sep < 0 ? '' : cmd.slice(sep + 1);
+    const i = /^\d+$/.test(arg) ? Number(arg) : NaN;
     if (!drawer.hidden) {
       if (cmd === 'close' || cmd === 'queue') return closeQueue();
       if (key === 'queue') {
-        const item = queueRows[i];
+        const item = itemAt(queueRows, i);
+        if (!item) return;
+        const byEntry = remote && session && api.rights.includes('queue');
+        if (byEntry && !Number.isSafeInteger(item.entry)) return;
+        if (remote && !byEntry && !hasTrackId(item.track)) return;
         closeQueue();
         if (!remote) player.select(i);
-        else if (session && api.rights.includes('queue')) {
+        else if (byEntry) {
           const current = player;
           api.playEntry(item.entry).then(s => current.receive(s)).catch(fail);
         } else hostPlay('track', item.track.id);
@@ -1037,10 +1074,11 @@
       case 'space': view.query = (view.query + ' ').slice(0, 60); showQuery(); break;
       default:
         if (key === 'key') { view.query = (view.query + cmd.slice(4)).slice(0, 60); showQuery(); }
-        else if (key === 'pick') openItem(picks[i], view.kind);
-        else if (key === 'row') {
-          if (view.detail || view.kind === 'track') startRows(i);
-          else openItem(rows[i], view.kind);
+        else if (key === 'pick' || key === 'row') {
+          const item = itemAt(key === 'pick' ? picks : rows, i);
+          if (!item) return;
+          if (key === 'row' && (view.detail || view.kind === 'track')) startRows(i);
+          else openItem(item, view.kind);
         } else transport(cmd);
     }
   }
@@ -1052,36 +1090,40 @@
     el.click();
   }
   document.addEventListener('focusin', e => {
-    const cmd = e.target.dataset.do || '';
+    const cmd = (e.target && e.target.dataset && e.target.dataset.do) || '';
     if (cmd.startsWith('row-')) {
       clearTimeout(previewTimer);
       const i = Number(cmd.slice(4));
-      if (!$('.preview').firstChild) preview(i);
+      const previewEl = $('.preview');
+      if (!previewEl) return;
+      if (!previewEl.firstChild) preview(i);
       else if (!view.detail) previewTimer = setTimeout(() => {
         if (activeDo() === cmd) preview(i);
       }, 120);
     }
   });
   document.addEventListener('focusout', e => {
-    if (e.target.tagName === 'INPUT') e.target.readOnly = true;
+    if (e.target && e.target.tagName === 'INPUT') e.target.readOnly = true;
   });
   document.addEventListener('input', e => {
     if (connecting) cancelConnect();
-    if (e.target.dataset.do === 'host' && prefs[slot] && draft.host === prefs[slot].host &&
-        $('[data-do=token]').value === prefs[slot].token) {
-      $('[data-do=token]').value = '';
+    const target = e.target;
+    const tokEl = $('[data-do=token]');
+    if (target && target.dataset && target.dataset.do === 'host' && tokEl && prefs[slot] && draft && draft.host === prefs[slot].host &&
+        tokEl.value === prefs[slot].token) {
+      tokEl.value = '';
       toast(t('again'));
     }
   });
   document.addEventListener('click', e => {
     wake();
-    const el = e.target.closest('[data-do]');
+    const el = e.target && e.target.closest ? e.target.closest('[data-do]') : null;
     if (!el || !scope().contains(el)) return;
     if (el.tagName === 'INPUT') {
       if (connecting) cancelConnect();
       el.readOnly = false;
     }
-    else act(el.dataset.do);
+    else act(el.dataset && el.dataset.do);
   });
   document.addEventListener('keydown', e => {
     const cmd = TVNav.action(e, drawer.hidden && view.type === 'search' ? view.query : undefined);
@@ -1109,8 +1151,10 @@
       if (drawer.hidden && view.type === 'now') {
         if (active === 'toggle' && cmd === 'up') return focus('fullscreen');
         if (active === 'fullscreen' && cmd === 'down') return focus('toggle');
-        if (active === 'fullscreen' && cmd === 'up' && $('.lyricPager button:enabled'))
-          return focus($('.lyricPager button:enabled').dataset.do);
+        if (active === 'fullscreen' && cmd === 'up') {
+          const button = $('.lyricPager button:enabled');
+          if (button && button.dataset) return focus(button.dataset.do);
+        }
       }
       if (drawer.hidden && view.type === 'library' && page) {
         const target = TVNav.libraryTarget(active, cmd, rows.length, view.offset, page.more, view.detail);

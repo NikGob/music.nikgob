@@ -67,46 +67,36 @@ fn keeps_ampersand(right: &str) -> bool {
     r.starts_with("the ") || ["co", "co.", "his orchestra", "friends"].contains(&r.as_str())
 }
 
-/// Splits `text` at every case-insensitive occurrence of one of `seps`
-/// (ASCII markers, so byte offsets agree between the text and its
-/// lowercase form when the lengths match). Returns `(join_before, piece)`
-/// with the author's spelling of each separator; the pieces are untrimmed.
-fn split_raw(text: &str, seps: &[&str]) -> Vec<(String, String)> {
-    let lower = text.to_lowercase();
-    if lower.len() != text.len() {
-        // Some character changes length when lowercased: offsets would not
-        // agree. Match case-sensitively instead.
-        return split_exact(text, seps);
+/// Lowercases each character whose lowercase form is a single `char` of the
+/// exact same UTF-8 byte length (handles ASCII and Cyrillic such as `'И'->'и'`
+/// while keeping length-changing chars like `'İ'` or `'ẞ'` intact so every
+/// byte index in the result matches the exact byte index in `text`).
+fn same_len_lowercase(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        let mut lc = c.to_lowercase();
+        if let (Some(first), None) = (lc.next(), lc.next())
+            && first.len_utf8() == c.len_utf8()
+        {
+            out.push(first);
+        } else {
+            out.push(c);
+        }
     }
+    out
+}
+
+/// Splits `text` at every case-insensitive occurrence of one of `seps`
+/// (same-byte-length markers, so byte offsets always agree between `text` and
+/// `same_len_lowercase(text)`). Returns `(join_before, piece)` with the
+/// author's spelling of each separator; the pieces are untrimmed.
+fn split_raw(text: &str, seps: &[&str]) -> Vec<(String, String)> {
+    let lower = same_len_lowercase(text);
     let mut out = Vec::new();
     let mut join = String::new();
     let mut start = 0usize;
     loop {
         let hay = &lower[start..];
-        let next = seps
-            .iter()
-            .filter_map(|m| hay.find(m).map(|i| (i, m.len())))
-            .min_by_key(|(i, _)| *i);
-        match next {
-            Some((i, len)) => {
-                out.push((std::mem::take(&mut join), text[start..start + i].to_owned()));
-                join = text[start + i..start + i + len].to_owned();
-                start += i + len;
-            }
-            None => {
-                out.push((join, text[start..].to_owned()));
-                return out;
-            }
-        }
-    }
-}
-
-fn split_exact(text: &str, seps: &[&str]) -> Vec<(String, String)> {
-    let mut out = Vec::new();
-    let mut join = String::new();
-    let mut start = 0usize;
-    loop {
-        let hay = &text[start..];
         let next = seps
             .iter()
             .filter_map(|m| hay.find(m).map(|i| (i, m.len())))
@@ -424,5 +414,10 @@ mod tests {
         assert!(split_pair("Simon & Garfunkel").is_none());
         assert!(split_pair("Kool & The Gang").is_none());
         assert!(split_pair("Solo").is_none());
+        // Length-changing Unicode case-folding ('İ' +1, 'ẞ' -1 cancel out in total len) must never panic.
+        assert_eq!(names("İЯ feat. ẞ"), ["İЯ", "ẞ"]);
+        assert_eq!(names("İЯ Feat. ẞ"), ["İЯ", "ẞ"]);
+        let [a, b] = split_pair("İЯ И ẞ").unwrap();
+        assert_eq!((a.1.as_str(), b.0.as_str(), b.1.as_str()), ("İЯ", " И ", "ẞ"));
     }
 }

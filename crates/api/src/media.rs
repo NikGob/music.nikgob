@@ -282,6 +282,7 @@ pub(crate) fn hash_of_file(shared: &Shared, file: &std::fs::File, path: &FsPath)
 pub async fn audio(
     State(sh): State<Arc<Shared>>,
     Extension(caller): Extension<Caller>,
+    paired: Option<Extension<crate::Paired>>,
     Path(id): Path<String>,
     RawQuery(raw): RawQuery,
     headers: HeaderMap,
@@ -300,7 +301,7 @@ pub async fn audio(
     // The selectors of a copy are the owner's devices' only; the plain
     // route stays as it is.
     if profile.is_some() || select.is_some() {
-        crate::sync::peer_of(&caller)?;
+        crate::sync::peer_of(&caller, paired.is_some())?;
     }
     // The form the file is asked in: the original only, for now (the
     // phone's Opus and MP3 come with the phone).
@@ -343,6 +344,11 @@ pub async fn audio(
     let (file, path, sum) = found.ok_or_else(|| ApiError::not_found("The song's file is not here"))?;
     let compat_wav = query_value(raw, "compat").as_deref() == Some("wav");
     if compat_wav && path.extension().and_then(|e| e.to_str()).is_none_or(|e| !e.eq_ignore_ascii_case("wav")) {
+        let permit = sh
+            .wav_streams
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| ApiError::rate_limited())?;
         drop(file);
         let duration_ms = blocking({
             let shared = sh.clone();
@@ -351,7 +357,8 @@ pub async fn audio(
         .await
         .ok()
         .flatten();
-        return serve_wav_stream(path, duration_ms.map(i64::from), &headers).await;
+        let allowed_roots = roots(&sh);
+        return serve_wav_stream(path, allowed_roots, duration_ms.map(i64::from), &headers, permit).await;
     }
     let mut r = serve_file(file, &path, &headers).await?;
     if let Some(ext) = path.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase)
@@ -393,13 +400,18 @@ fn wav_header(sample_rate: u32, channels: u16, data_bytes: u32) -> [u8; 44] {
 /// playback in <500ms without buffering or decoding the entire track in RAM.
 pub(crate) async fn serve_wav_stream(
     path: PathBuf,
+    allowed_roots: Vec<PathBuf>,
     fallback_duration_ms: Option<i64>,
     headers: &HeaderMap,
+    permit: tokio::sync::OwnedSemaphorePermit,
 ) -> Result<Response, ApiError> {
-    let mut decoder = tokio::task::spawn_blocking(move || nikgob_audio::PcmDecoder::open(&path))
-        .await
-        .map_err(|e| ApiError::internal(e.to_string()))?
-        .map_err(|e| ApiError::internal(format!("decode failed: {e}")))?;
+    let mut decoder = tokio::task::spawn_blocking(move || -> Result<nikgob_audio::PcmDecoder, String> {
+        let real = inside(&path, &allowed_roots).ok_or_else(|| "file outside allowed roots".to_owned())?;
+        nikgob_audio::PcmDecoder::open(&real).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| ApiError::internal(e.to_string()))?
+    .map_err(|e| ApiError::internal(format!("decode failed: {e}")))?;
 
     let sample_rate = decoder.sample_rate().max(8_000);
     let channels = decoder.channels().clamp(1, 2);
@@ -440,6 +452,7 @@ pub(crate) async fn serve_wav_stream(
     let (tx, mut rx) = tokio::sync::mpsc::channel::<Result<axum::body::Bytes, std::io::Error>>(8);
 
     tokio::task::spawn_blocking(move || {
+        let _permit = permit;
         let mut remaining = if total_size.is_some() { end - start + 1 } else { u64::MAX };
         let mut cursor = start;
 

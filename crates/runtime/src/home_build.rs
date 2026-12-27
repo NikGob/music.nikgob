@@ -29,7 +29,9 @@
 //! [`Command::LoadHome`]: nikgob_view::Command::LoadHome
 
 use std::any::Any;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, Sender};
@@ -39,6 +41,9 @@ use crate::Worker;
 use crate::convert::Resolver;
 use crate::home_v2::Visit;
 use crate::recs::{DiscoverInput, HomeParts, RecsFill};
+
+static KEPT_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+static KEPT_WRITE_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 
 /// A build of the whole page this long is logged with its parts (shorter
 /// ones in the debug log).
@@ -115,6 +120,8 @@ enum ToBuilder {
     Drop(Box<dyn Any + Send>),
     /// The page to keep for the next start, its locale, and its file.
     Keep(Box<v::HomeView>, v::Locale, PathBuf),
+    /// Shutdown flush: write the latest page on the builder thread and signal completion.
+    KeepFlush(Box<v::HomeView>, v::Locale, PathBuf, Sender<()>),
 }
 
 /// The kept page as written…
@@ -147,7 +154,8 @@ fn read_kept(path: &Path, loc: v::Locale) -> Option<v::HomeView> {
     }
 }
 
-/// Keeps `page` in `path` (written aside and renamed: never half a file).
+/// Keeps `page` in `path` atomically (unique `.tmp` + `sync_all()` + `rename`,
+/// serialized across callers so shutdown flush never races the builder thread).
 fn write_kept(page: &v::HomeView, loc: v::Locale, path: &Path) {
     let json = match serde_json::to_vec(&KeptRef { version: KEPT_VERSION, locale: loc.code(), page }) {
         Ok(j) => j,
@@ -156,8 +164,25 @@ fn write_kept(page: &v::HomeView, loc: v::Locale, path: &Path) {
             return;
         }
     };
-    let tmp = path.with_extension("json.tmp");
-    if let Err(e) = std::fs::write(&tmp, json).and_then(|()| std::fs::rename(&tmp, path)) {
+    let _guard = KEPT_WRITE_LOCK.lock();
+    if let Some(dir) = path.parent()
+        && !dir.as_os_str().is_empty()
+        && let Err(e) = std::fs::create_dir_all(dir)
+    {
+        log::warn!("home: cannot create cache dir for {}: {e}", path.display());
+        return;
+    }
+    let seq = KEPT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let stem = path.file_name().and_then(|n| n.to_str()).unwrap_or(KEPT_FILE);
+    let tmp = path.with_file_name(format!(".{stem}.{}.{seq}.tmp", std::process::id()));
+    let write_res = (|| -> std::io::Result<()> {
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(&json)?;
+        f.sync_all()?;
+        drop(f);
+        std::fs::rename(&tmp, path)
+    })();
+    if let Err(e) = write_res {
         log::warn!("home: the page cannot be kept: {e}");
         let _ = std::fs::remove_file(&tmp);
     }
@@ -219,8 +244,8 @@ pub(crate) struct HomeBuild {
 
 impl HomeBuild {
     /// Starts the builder's thread with a fork of the worker's resolver;
-    /// the page is kept beside `prefs` (the prefs' file) when there is one.
-    pub(crate) fn start(res: &Resolver, prefs: Option<&Path>) -> Self {
+    /// the page is kept at `keep` (inside `cache_dir`) when provided.
+    pub(crate) fn start(res: &Resolver, keep: Option<PathBuf>) -> Self {
         let (jobs, inbox) = crossbeam_channel::unbounded::<ToBuilder>();
         let (out, done) = crossbeam_channel::unbounded::<Done>();
         let fork = res.fork();
@@ -244,7 +269,7 @@ impl HomeBuild {
             feed_in_flight: false,
             feed_key: None,
             patches: Vec::new(),
-            keep: prefs.map(|p| p.with_file_name(KEPT_FILE)),
+            keep,
             kept_at: None,
             keep_due: false,
         }
@@ -273,9 +298,17 @@ fn run(inbox: &Receiver<ToBuilder>, out: &Sender<Done>, mut res: Resolver) {
     while let Ok(first) = inbox.recv() {
         let mut job = None;
         let mut feed = None;
-        take_msg(first, &mut job, &mut feed);
+        let mut keep: Option<(Box<v::HomeView>, v::Locale, PathBuf)> = None;
+        let mut flush_ack: Vec<Sender<()>> = Vec::new();
+        take_msg(first, &mut job, &mut feed, &mut keep, &mut flush_ack);
         while let Ok(more) = inbox.try_recv() {
-            take_msg(more, &mut job, &mut feed);
+            take_msg(more, &mut job, &mut feed, &mut keep, &mut flush_ack);
+        }
+        if let Some((page, loc, path)) = keep {
+            write_kept(&page, loc, &path);
+        }
+        for ack in flush_ack {
+            let _ = ack.send(());
         }
         if let Some(job) = job {
             let job = *job;
@@ -318,13 +351,25 @@ fn run(inbox: &Receiver<ToBuilder>, out: &Sender<Done>, mut res: Resolver) {
 #[cfg_attr(not(test), allow(dead_code))]
 fn take(m: ToBuilder, job: &mut Option<Box<Job>>) {
     let mut ignored = None;
-    take_msg(m, job, &mut ignored);
+    let mut ignored_keep = None;
+    let mut ignored_ack = Vec::new();
+    take_msg(m, job, &mut ignored, &mut ignored_keep, &mut ignored_ack);
 }
 
-fn take_msg(m: ToBuilder, job: &mut Option<Box<Job>>, feed: &mut Option<Box<FeedJob>>) {
+fn take_msg(
+    m: ToBuilder,
+    job: &mut Option<Box<Job>>,
+    feed: &mut Option<Box<FeedJob>>,
+    keep: &mut Option<(Box<v::HomeView>, v::Locale, PathBuf)>,
+    flush_ack: &mut Vec<Sender<()>>,
+) {
     match m {
         ToBuilder::Drop(garbage) => drop(garbage),
-        ToBuilder::Keep(page, loc, path) => write_kept(&page, loc, &path),
+        ToBuilder::Keep(page, loc, path) => *keep = Some((page, loc, path)),
+        ToBuilder::KeepFlush(page, loc, path, ack) => {
+            *keep = Some((page, loc, path));
+            flush_ack.push(ack);
+        }
         ToBuilder::Feed(fj) => *feed = Some(fj),
         ToBuilder::Job(mut next) => {
             next.full |= job.as_ref().is_some_and(|j| j.full);
@@ -532,16 +577,22 @@ impl Worker {
                     }
                     old_home = Some(std::mem::replace(&mut s.home, view));
                 });
-                drop(old_home);
+                if let Some(old) = old_home {
+                    self.drop_off_loop(old);
+                }
                 self.turn.lap("swap");
                 self.kick_hd_covers(stages);
                 self.turn.lap("hd covers");
             }
             Some(Page::Parts(fill)) => {
+                let mut old_parts = None;
                 self.publish(|s| {
-                    fill.apply(&mut s.home);
+                    old_parts = Some(fill.apply_swapping(&mut s.home));
                     replay(&patches, done.generation, &mut s.home);
                 });
+                if let Some(old) = old_parts {
+                    self.drop_off_loop(old);
+                }
                 self.turn.lap("swap");
             }
             Some(Page::Feed { .. }) | None => {}
@@ -677,8 +728,22 @@ impl Worker {
         if page.loading {
             return;
         }
-        if now || self.home_build.here.is_some() {
+        if self.home_build.here.is_some() {
             write_kept(&page, loc, &path);
+            return;
+        }
+        if now {
+            let (ack_tx, ack_rx) = crossbeam_channel::bounded(1);
+            match self.home_build.jobs.send(ToBuilder::KeepFlush(Box::new(page), loc, path, ack_tx)) {
+                Ok(()) => {
+                    let _ = ack_rx.recv_timeout(Duration::from_secs(2));
+                }
+                Err(e) => {
+                    if let ToBuilder::KeepFlush(page, loc, path, _) = e.0 {
+                        write_kept(&page, loc, &path);
+                    }
+                }
+            }
             return;
         }
         if let Err(e) = self.home_build.jobs.send(ToBuilder::Keep(Box::new(page), loc, path))

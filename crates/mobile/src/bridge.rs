@@ -98,24 +98,55 @@ fn cached_web_cover(_cache_dir: &Path, _url: &str) -> Option<PathBuf> {
     None
 }
 
+/// Owned notice fields so the watcher can release the runtime read lock
+/// before checking local artwork and the disk cache.
+pub(crate) struct NoticeSnapshot {
+    notice: MediaNotice,
+    local_cover: Option<PathBuf>,
+    offline_url: Option<String>,
+}
+
+impl NoticeSnapshot {
+    fn resolve(mut self, covers_cache_dir: Option<&Path>) -> MediaNotice {
+        let path = self.local_cover.filter(|p| p.is_file()).or_else(|| {
+            let dir = covers_cache_dir?;
+            self.notice
+                .art_url
+                .as_deref()
+                .and_then(|url| cached_web_cover(dir, url))
+                .or_else(|| cached_web_cover(dir, self.offline_url.as_deref()?))
+        });
+        self.notice.art_path = path.map(|p| p.display().to_string());
+        self.notice
+    }
+}
+
 impl MediaNotice {
     /// Builds a notice from the current runtime [`ViewState`], resolving
     /// upgraded real covers and checking `covers_cache_dir` for already-cached
     /// web covers so Android notifications work offline and instantaneously.
     pub fn from_view(state: &ViewState, covers_cache_dir: Option<&Path>) -> Self {
+        Self::capture(state).resolve(covers_cache_dir)
+    }
+
+    pub(crate) fn capture(state: &ViewState) -> NoticeSnapshot {
         let (sync_active, sync_done, sync_total, sync_speed) = match state.mesh.this.transfer {
             Some(t) if !t.paused && t.total > 0 => (true, t.done, t.total, t.speed),
             _ => (false, 0, 0, 0),
         };
         let p = &state.player;
         let Some(track) = &p.current else {
-            return Self {
-                speed: 1.0,
-                sync_active,
-                sync_done,
-                sync_total,
-                sync_speed,
-                ..Self::default()
+            return NoticeSnapshot {
+                notice: Self {
+                    speed: 1.0,
+                    sync_active,
+                    sync_done,
+                    sync_total,
+                    sync_speed,
+                    ..Self::default()
+                },
+                local_cover: None,
+                offline_url: None,
             };
         };
         let duration_ms = p
@@ -123,12 +154,7 @@ impl MediaNotice {
             .or(track.duration)
             .map_or(0, |d| d.as_millis() as u64);
         let position_ms = p.position_now().as_millis() as u64;
-        let mut art_path = track
-            .cover
-            .as_ref()
-            .and_then(|c| c.file())
-            .filter(|p| p.is_file())
-            .map(|p| p.display().to_string());
+        let local_cover = track.cover.as_ref().and_then(|c| c.file()).map(Path::to_owned);
         let raw_url = track.cover.as_ref().and_then(|c| c.web_url());
         let art_url = raw_url.map(|u| {
             state
@@ -136,25 +162,10 @@ impl MediaNotice {
                 .get(u)
                 .map_or_else(|| u.to_owned(), Clone::clone)
         });
-        if art_path.is_none()
-            && let Some(cache_dir) = covers_cache_dir
-        {
-            let cached = art_url
-                .as_deref()
-                .and_then(|u| cached_web_cover(cache_dir, u))
-                .or_else(|| {
-                    state
-                        .network_offline
-                        .then_some(raw_url)
-                        .flatten()
-                        .filter(|&raw| art_url.as_deref() != Some(raw))
-                        .and_then(|raw| cached_web_cover(cache_dir, raw))
-                });
-            if let Some(path) = cached {
-                art_path = Some(path.display().to_string());
-            }
-        }
-        Self {
+        let offline_url = raw_url
+            .filter(|&raw| state.network_offline && art_url.as_deref() != Some(raw))
+            .map(str::to_owned);
+        let notice = Self {
             active: p.status != Status::Stopped,
             playing: p.status == Status::Playing,
             buffering: p.status == Status::Buffering,
@@ -169,14 +180,15 @@ impl MediaNotice {
             can_next: !state.queue.next.is_empty() || p.repeat != Repeat::Off,
             can_seek: duration_ms > 0,
             liked: track.liked,
-            art_path,
+            art_path: None,
             art_url,
             art_version: state.cover_files,
             sync_active,
             sync_done,
             sync_total,
             sync_speed,
-        }
+        };
+        NoticeSnapshot { notice, local_cover, offline_url }
     }
 
     /// Whether this notice differs meaningfully from `prev` (published
@@ -238,7 +250,11 @@ impl NoticeTracker {
 
     /// Returns `Some(notice)` only when the OS media session should be updated.
     pub fn update(&mut self, state: &ViewState, now: Instant) -> Option<MediaNotice> {
-        let next = MediaNotice::from_view(state, self.covers_cache_dir.as_deref());
+        self.update_snapshot(MediaNotice::capture(state), now)
+    }
+
+    pub(crate) fn update_snapshot(&mut self, snapshot: NoticeSnapshot, now: Instant) -> Option<MediaNotice> {
+        let next = snapshot.resolve(self.covers_cache_dir.as_deref());
         let should = match &self.last {
             Some((prev, at)) => next.should_publish(Some(prev), now.saturating_duration_since(*at)),
             None => true,
@@ -306,10 +322,29 @@ pub struct UiEvents {
     pub trim_memory: bool,
 }
 
+/// Lightweight subset of [`ViewState`] needed to translate OS playback and
+/// audio-focus events into [`Command`]s without cloning the entire library state.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PlayerSnapshot {
+    pub status: Status,
+    pub shuffle: bool,
+    pub current: Option<(nikgob_view::TrackId, bool)>,
+}
+
+impl PlayerSnapshot {
+    pub fn from_view(state: &ViewState) -> Self {
+        Self {
+            status: state.player.status,
+            shuffle: state.player.shuffle,
+            current: state.player.current.as_ref().map(|t| (t.id, t.liked)),
+        }
+    }
+}
+
 /// Direct runtime hook allowing player & audio-focus events to execute even
 /// when the UI surface is suspended (screen off / app in background).
 pub trait RuntimeDispatch: Send + Sync {
-    fn snapshot(&self) -> ViewState;
+    fn snapshot(&self) -> PlayerSnapshot;
     fn send_all(&self, commands: Vec<Command>);
 }
 
@@ -383,12 +418,16 @@ impl SystemBridge {
             std::mem::take(&mut g.pending_player)
         };
         if !pending.is_empty() {
-            let state = dispatcher.snapshot();
+            let state = if pending.iter().any(event_needs_snapshot) {
+                dispatcher.snapshot()
+            } else {
+                PlayerSnapshot::default()
+            };
             let mut cmds = Vec::new();
             {
                 let mut g = lock(&self.inner);
                 for ev in pending {
-                    apply_player_event(&mut g.focus, ev, &state, &mut cmds);
+                    apply_player_event(&mut g.focus, ev, state, &mut cmds);
                 }
             }
             if !cmds.is_empty() {
@@ -399,19 +438,19 @@ impl SystemBridge {
 
     /// Pushes an OS event from any thread (Binder, AudioManager, UI).
     pub fn push(&self, event: SystemEvent) {
-        let (dispatcher, wake, ui_wake) = match event {
+        let wake = match event {
             SystemEvent::InsetsChanged(insets) => {
                 let mut g = lock(&self.inner);
                 if g.insets == insets {
                     return;
                 }
                 g.insets = insets;
-                (None, g.wake.clone(), true)
+                g.wake.clone()
             }
             SystemEvent::BackPressed => {
                 let mut g = lock(&self.inner);
                 g.back_pressed = true;
-                (None, g.wake.clone(), true)
+                g.wake.clone()
             }
             SystemEvent::ReducedMotion(on) => {
                 let mut g = lock(&self.inner);
@@ -419,42 +458,41 @@ impl SystemBridge {
                     return;
                 }
                 g.reduced_motion = on;
-                (None, g.wake.clone(), true)
+                g.wake.clone()
             }
             SystemEvent::LowMemory => {
                 let mut g = lock(&self.inner);
                 g.trim_memory = true;
-                (None, g.wake.clone(), true)
+                g.wake.clone()
             }
             other => {
                 let mut g = lock(&self.inner);
                 if let SystemEvent::AppForeground(fg) = other {
                     g.foreground = fg;
                 }
-                let disp = g.dispatcher.clone();
                 let wake = g.wake.clone();
-                if disp.is_none() {
-                    g.pending_player.push_back(other);
-                    (None, wake, true)
-                } else {
+                if let Some(d) = g.dispatcher.clone() {
                     drop(g);
-                    if let Some(d) = disp {
-                        let state = d.snapshot();
-                        let mut cmds = Vec::new();
-                        {
-                            let mut g = lock(&self.inner);
-                            apply_player_event(&mut g.focus, other, &state, &mut cmds);
-                        }
-                        if !cmds.is_empty() {
-                            d.send_all(cmds);
-                        }
+                    let state = if event_needs_snapshot(&other) {
+                        d.snapshot()
+                    } else {
+                        PlayerSnapshot::default()
+                    };
+                    let mut cmds = Vec::new();
+                    {
+                        let mut g = lock(&self.inner);
+                        apply_player_event(&mut g.focus, other, state, &mut cmds);
                     }
-                    (None::<Arc<dyn RuntimeDispatch>>, wake, true)
+                    if !cmds.is_empty() {
+                        d.send_all(cmds);
+                    }
+                } else {
+                    g.pending_player.push_back(other);
                 }
+                wake
             }
         };
-        let _ = dispatcher;
-        if ui_wake && let Some(w) = wake {
+        if let Some(w) = wake {
             w();
         }
     }
@@ -462,6 +500,7 @@ impl SystemBridge {
     /// Drains any queued player/audio-focus events into `out` (used when no
     /// [`RuntimeDispatch`] is attached, e.g. in tests or lightweight hosts).
     pub fn drain_commands(&self, state: &ViewState, out: &mut Vec<Command>) {
+        let state = PlayerSnapshot::from_view(state);
         let mut g = lock(&self.inner);
         while let Some(ev) = g.pending_player.pop_front() {
             apply_player_event(&mut g.focus, ev, state, out);
@@ -492,13 +531,24 @@ impl SystemBridge {
     }
 }
 
+fn event_needs_snapshot(event: &SystemEvent) -> bool {
+    matches!(
+        event,
+        SystemEvent::TogglePlay
+            | SystemEvent::ToggleLike
+            | SystemEvent::SetShuffle(_)
+            | SystemEvent::AudioFocusLost { .. }
+            | SystemEvent::AudioBecomingNoisy
+    )
+}
+
 fn apply_player_event(
     focus: &mut AudioFocusState,
     event: SystemEvent,
-    state: &ViewState,
+    state: PlayerSnapshot,
     out: &mut Vec<Command>,
 ) {
-    let is_active_play = matches!(state.player.status, Status::Playing | Status::Buffering);
+    let is_active_play = matches!(state.status, Status::Playing | Status::Buffering);
     match event {
         SystemEvent::Play => {
             focus.paused_by_focus = false;
@@ -529,12 +579,12 @@ fn apply_player_event(
         SystemEvent::SeekTo(pos) => out.push(Command::Seek(pos)),
         SystemEvent::SeekBy(ms) => out.push(Command::SeekBy(ms)),
         SystemEvent::ToggleLike => {
-            if let Some(t) = &state.player.current {
-                out.push(Command::Like(LikeTarget::Track(t.id), !t.liked));
+            if let Some((id, liked)) = state.current {
+                out.push(Command::Like(LikeTarget::Track(id), !liked));
             }
         }
         SystemEvent::SetShuffle(on) => {
-            if on != state.player.shuffle {
+            if on != state.shuffle {
                 out.push(Command::ToggleShuffle);
             }
         }
@@ -714,12 +764,14 @@ mod tests {
     #[test]
     fn attached_runtime_handles_background_events_immediately() {
         struct MockRuntime {
-            state: Mutex<ViewState>,
+            state: PlayerSnapshot,
+            snapshots: AtomicUsize,
             sent: Mutex<Vec<Command>>,
         }
         impl RuntimeDispatch for MockRuntime {
-            fn snapshot(&self) -> ViewState {
-                self.state.lock().unwrap().clone()
+            fn snapshot(&self) -> PlayerSnapshot {
+                self.snapshots.fetch_add(1, Ordering::Relaxed);
+                self.state
             }
             fn send_all(&self, commands: Vec<Command>) {
                 self.sent.lock().unwrap().extend(commands);
@@ -729,7 +781,8 @@ mod tests {
         let track = sample_track("Кукушка", false);
         let tid = track.id;
         let mock = Arc::new(MockRuntime {
-            state: Mutex::new(playing_state(track)),
+            state: PlayerSnapshot::from_view(&playing_state(track)),
+            snapshots: AtomicUsize::new(0),
             sent: Mutex::new(Vec::new()),
         });
         let wakes = Arc::new(AtomicUsize::new(0));
@@ -741,10 +794,12 @@ mod tests {
         }));
         bridge.push(SystemEvent::Next);
         bridge.attach_runtime(mock.clone());
+        assert_eq!(mock.snapshots.load(Ordering::Relaxed), 0);
         bridge.push(SystemEvent::ToggleLike);
         bridge.push(SystemEvent::SeekTo(Duration::from_secs(42)));
         bridge.push(SystemEvent::OpenUrl("nikgob://open?url=https%3A%2F%2Fmusic.nikgob.com%2Fs%2FsAfDzH0d".into()));
 
+        assert_eq!(mock.snapshots.load(Ordering::Relaxed), 1);
         let sent = mock.sent.lock().unwrap().clone();
         assert_eq!(
             sent,
@@ -756,6 +811,13 @@ mod tests {
             ]
         );
         assert!(wakes.load(Ordering::Relaxed) >= 3);
+
+        let pending = SystemBridge::new();
+        pending.push(SystemEvent::SetShuffle(true));
+        pending.push(SystemEvent::AudioBecomingNoisy);
+        pending.attach_runtime(mock.clone());
+        assert_eq!(mock.snapshots.load(Ordering::Relaxed), 2);
+        assert!(mock.sent.lock().unwrap().ends_with(&[Command::ToggleShuffle, Command::Pause]));
     }
 
     #[test]
@@ -773,7 +835,6 @@ mod tests {
             entry: 1,
             track: sample_track("Закрой за мной дверь", false),
             why: None,
-            guest: false,
         });
 
         let mut tracker = NoticeTracker::default();

@@ -84,6 +84,12 @@ struct Inner {
     repaint_asked: AtomicBool,
 }
 
+#[derive(Clone)]
+struct OfflineGate {
+    inner: Arc<Inner>,
+    rt: tokio::runtime::Handle,
+}
+
 pub struct WebImages {
     inner: Arc<Inner>,
     rt: tokio::runtime::Handle,
@@ -153,7 +159,12 @@ impl WebImages {
             offline: Arc::clone(&offline),
             repaint_asked: AtomicBool::new(false),
         });
-        ctx.data_mut(|d| d.insert_temp(egui::Id::new(Self::ID), offline));
+        ctx.data_mut(|d| {
+            d.insert_temp(
+                egui::Id::new(Self::ID),
+                OfflineGate { inner: Arc::clone(&inner), rt: rt.handle().clone() },
+            );
+        });
         // The folder is counted (and cleaned up) off the UI thread.
         let me = Arc::clone(&inner);
         rt.spawn_blocking(move || {
@@ -169,12 +180,14 @@ impl WebImages {
     }
 
     /// Updates the desktop offline gate (`offline_mode || network_offline`).
-    /// Returning online wakes a repaint so visible placeholders start loading.
+    /// Returning online pumps any queued covers and wakes a repaint so visible
+    /// placeholders start loading immediately.
     pub fn set_offline(ctx: &egui::Context, offline: bool) {
-        let flag = ctx.data(|d| d.get_temp::<Arc<AtomicBool>>(egui::Id::new(Self::ID)));
-        if let Some(flag) = flag {
-            let was_offline = flag.swap(offline, Ordering::AcqRel);
+        let gate = ctx.data(|d| d.get_temp::<OfflineGate>(egui::Id::new(Self::ID)));
+        if let Some(gate) = gate {
+            let was_offline = gate.inner.offline.swap(offline, Ordering::AcqRel);
             if was_offline && !offline {
+                gate.inner.pump(&gate.rt);
                 ctx.request_repaint();
             }
         }
@@ -362,6 +375,11 @@ impl BytesLoader for WebImages {
                     return Err(LoadError::Loading("offline".to_owned()));
                 }
                 *seen = Instant::now();
+                let kick = s.running < PARALLEL;
+                drop(s);
+                if kick {
+                    inner.pump(&self.rt);
+                }
                 return Ok(BytesPoll::Pending { size: None });
             }
             Some(Slot::Reading | Slot::Fetching) => return Ok(BytesPoll::Pending { size: None }),
@@ -681,9 +699,14 @@ mod tests {
             offline: Arc::clone(&offline),
             repaint_asked: AtomicBool::new(false),
         });
-        let loader = WebImages { inner: Arc::clone(&inner), rt };
+        let loader = WebImages { inner: Arc::clone(&inner), rt: rt.clone() };
         let ctx = egui::Context::default();
-        ctx.data_mut(|d| d.insert_temp(egui::Id::new(WebImages::ID), Arc::clone(&offline)));
+        ctx.data_mut(|d| {
+            d.insert_temp(
+                egui::Id::new(WebImages::ID),
+                OfflineGate { inner: Arc::clone(&inner), rt: rt.clone() },
+            );
+        });
 
         let url = "https://example.invalid/offline-cover.jpg";
         assert!(loader.load(&ctx, url).is_err());
@@ -693,9 +716,50 @@ mod tests {
             assert!(matches!(s.slots.get(url), Some(Slot::Offline)));
         }
 
-        // Going back online clears the offline gate and queues the cover on next load.
+        // Pre-seed a stalled Queued cover (e.g. from an offline transition race)
+        // and verify set_offline(false) immediately pumps it into Fetching.
+        let (stalled_url, _) = serve("HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\n", Some(4));
+        {
+            let mut s = lock(&inner.state);
+            s.slots.insert(stalled_url.clone(), Slot::Queued { seen: Instant::now() });
+            s.queue.push(stalled_url.clone());
+        }
+
+        // Going back online clears the offline gate, pumps stalled queued covers,
+        // and queues previously Offline covers on next load.
         WebImages::set_offline(&ctx, false);
         assert!(!offline.load(Ordering::Acquire));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            let done = matches!(lock(&inner.state).slots.get(&stalled_url), Some(Slot::Ready { .. }));
+            if done {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            matches!(lock(&inner.state).slots.get(&stalled_url), Some(Slot::Ready { .. })),
+            "queued cover must drain immediately after returning online"
+        );
+
+        // A queued entry left idle with running == 0 is also kicked on load().
+        let (kicked_url, _) = serve("HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\n", Some(4));
+        {
+            let mut s = lock(&inner.state);
+            s.slots.insert(kicked_url.clone(), Slot::Queued { seen: Instant::now() });
+            s.queue.push(kicked_url.clone());
+        }
+        assert!(matches!(loader.load(&ctx, &kicked_url), Ok(BytesPoll::Pending { .. })));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if matches!(lock(&inner.state).slots.get(&kicked_url), Some(Slot::Ready { .. })) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(matches!(lock(&inner.state).slots.get(&kicked_url), Some(Slot::Ready { .. })));
+
+        // Previously Offline cover can now be queued on next load.
         assert!(matches!(loader.load(&ctx, url), Ok(BytesPoll::Pending { .. })));
     }
 }

@@ -23,21 +23,21 @@ fn web_image(images: &[String]) -> Option<v::Cover> {
 
 type CoverCache = HashMap<String, (i64, String)>;
 
-pub struct Resolver {
-    collages: playlist_cover::Collages,
+/// Shared lookup caches across a [`Resolver`] and all of its [`Resolver::fork`]
+/// handles so background threads (`nikgob-home`, `nikgob-library`,
+/// `nikgob-search`) reuse one warm copy instead of duplicating 11 maps each.
+#[derive(Default)]
+struct ResolverCache {
+    covers: HashMap<ReleaseId, Option<v::Cover>>,
+    /// Palette seeds of every release, read in one query on the first cover
+    /// miss and dropped with `covers`. Some is exhaustive, including missing rows.
+    seeds: Option<HashMap<ReleaseId, u32>>,
     releases_can_get_better: Option<HashSet<ReleaseId>>,
     better: Option<CoverCache>,
     hd: Option<CoverCache>,
     web_covers: Option<CoverCache>,
     yt_release_covers: Option<HashMap<ReleaseId, String>>,
-    hd_seen: u64,
     copies: Option<HashMap<String, PathBuf>>,
-    lib: Library,
-    root: PathBuf,
-    covers: HashMap<ReleaseId, Option<v::Cover>>,
-    /// Palette seeds of every release, read in one query on the first cover
-    /// miss and dropped with `covers`. Some is exhaustive, including missing rows.
-    seeds: Option<HashMap<ReleaseId, u32>>,
     /// Artist photos on disk, and whether the user chose each; loaded on
     /// first use.
     photos: Option<HashMap<ArtistId, (v::Cover, bool)>>,
@@ -46,12 +46,21 @@ pub struct Resolver {
     names: Option<HashMap<ArtistId, (Option<String>, bool)>>,
     /// Fallback local release cover for artists without a portrait photo.
     artist_covers: Option<HashMap<ArtistId, (ReleaseId, String)>>,
+    /// Invalidation generations last applied to this shared cache.
+    seen_hd: u64,
+    seen_covers: u64,
+    seen_photos: u64,
+}
+
+pub struct Resolver {
+    collages: playlist_cover::Collages,
+    lib: Library,
+    root: PathBuf,
+    cache: Arc<parking_lot::RwLock<ResolverCache>>,
     /// How many times the covers and the photos were invalidated, shared
     /// with every resolver forked from this one ([`Self::fork`]): one
-    /// invalidated anywhere drops its caches before it reads them next.
+    /// invalidated anywhere drops the shared caches before next read.
     stale: Arc<Stale>,
-    /// The counts of `stale` this resolver's caches are of.
-    seen: (u64, u64),
     /// What the files played lately say of their sound (shared with the
     /// forks and with the threads that read them ahead).
     facts: FactsCache,
@@ -183,12 +192,12 @@ fn read_facts(path: &Path) -> FileFacts {
         gain_db: tags
             .r128_track_gain
             .map(|q| f32::from(q) / 256.0 + 5.0)
-            .or(tags.replaygain_track_gain_db)
+            .or(tags.replaygain_track_gain_db.filter(|v| v.is_finite()))
             .unwrap_or(0.0),
         album_gain_db: tags
             .r128_album_gain
             .map(|q| f32::from(q) / 256.0 + 5.0)
-            .or(tags.replaygain_album_gain_db),
+            .or(tags.replaygain_album_gain_db.filter(|v| v.is_finite())),
         channels: info.channels,
         tags: Some(Arc::new(tags)),
     }
@@ -200,45 +209,22 @@ impl Resolver {
             collages: playlist_cover::Collages::default(),
             lib,
             root,
-            covers: HashMap::new(),
-            seeds: None,
-            releases_can_get_better: None,
-            better: None,
-            hd: None,
-            web_covers: None,
-            yt_release_covers: None,
-            hd_seen: 0,
-            copies: None,
-            photos: None,
-            names: None,
-            artist_covers: None,
+            cache: Arc::new(parking_lot::RwLock::new(ResolverCache::default())),
             stale: Arc::new(Stale::default()),
-            seen: (0, 0),
             facts: FactsCache::default(),
         }
     }
 
-    /// A resolver with caches of its own for another thread (the home's
-    /// builder): an invalidation of either drops the caches of both.
+    /// A resolver handle for another thread (`nikgob-home`, `nikgob-library`,
+    /// `nikgob-search`) sharing the same synchronized cache and invalidation
+    /// counters as this resolver.
     pub(crate) fn fork(&self) -> Self {
         Self {
             collages: self.collages.clone(),
             lib: self.lib.clone(),
             root: self.root.clone(),
-            covers: HashMap::new(),
-            seeds: None,
-            releases_can_get_better: None,
-            better: None,
-            hd: None,
-            web_covers: None,
-            yt_release_covers: None,
-            hd_seen: 0,
-            copies: None,
-            photos: None,
-            names: None,
-            artist_covers: None,
-            stale: self.stale.clone(),
-            seen: self.stale_now(),
+            cache: Arc::clone(&self.cache),
+            stale: Arc::clone(&self.stale),
             facts: self.facts.clone(),
         }
     }
@@ -257,30 +243,46 @@ impl Resolver {
         &self.facts
     }
 
-    fn stale_now(&self) -> (u64, u64) {
-        (self.stale.covers.load(Ordering::Acquire), self.stale.photos.load(Ordering::Acquire))
+    fn stale_now(&self) -> (u64, u64, u64) {
+        (
+            self.stale.hd.load(Ordering::Acquire),
+            self.stale.covers.load(Ordering::Acquire),
+            self.stale.photos.load(Ordering::Acquire),
+        )
     }
 
     /// Drops what an invalidation (here or in a fork) made stale.
-    fn sync(&mut self) {
-        let now = self.stale_now();
-        if now.0 != self.seen.0 {
-            self.covers.clear();
-            self.seeds = None;
-            self.releases_can_get_better = None;
-            self.better = None;
-            self.hd = None;
-            self.web_covers = None;
-            self.yt_release_covers = None;
-            self.copies = None;
-            self.artist_covers = None;
+    fn sync(&self) {
+        let (hd, covers, photos) = self.stale_now();
+        {
+            let r = self.cache.read();
+            if r.seen_hd == hd && r.seen_covers == covers && r.seen_photos == photos {
+                return;
+            }
         }
-        if now.1 != self.seen.1 {
-            self.photos = None;
-            self.names = None;
-            self.artist_covers = None;
+        let mut c = self.cache.write();
+        if c.seen_covers != covers {
+            c.covers.clear();
+            c.seeds = None;
+            c.releases_can_get_better = None;
+            c.better = None;
+            c.hd = None;
+            c.web_covers = None;
+            c.yt_release_covers = None;
+            c.copies = None;
+            c.artist_covers = None;
+            c.seen_covers = covers;
+            c.seen_hd = hd;
+        } else if c.seen_hd != hd {
+            c.hd = None;
+            c.seen_hd = hd;
         }
-        self.seen = now;
+        if c.seen_photos != photos {
+            c.photos = None;
+            c.names = None;
+            c.artist_covers = None;
+            c.seen_photos = photos;
+        }
     }
 
     /// The library root relative locators are under.
@@ -304,26 +306,119 @@ impl Resolver {
 
     fn hd_url(&mut self, id: ReleaseId) -> Option<String> {
         self.sync();
-        let now = self.stale.hd.load(Ordering::Acquire);
-        if now != self.hd_seen {
-            self.hd = None;
-            self.hd_seen = now;
+        let key = crate::hd_covers::key(id);
+        {
+            let r = self.cache.read();
+            if let Some(cache) = &r.hd {
+                return cache.get(&key).and_then(|(_, url)| (!url.is_empty()).then(|| url.clone()));
+            }
         }
-        let cache = self.hd.get_or_insert_with(|| self.lib.cache_prefix(crate::hd_covers::PREFIX).unwrap_or_default());
-        let (_, url) = cache.get(&crate::hd_covers::key(id))?;
-        (!url.is_empty()).then(|| url.clone())
+        let stamp = self.stale_now();
+        let loaded = self.lib.cache_prefix(crate::hd_covers::PREFIX).unwrap_or_default();
+        let found = loaded.get(&key).and_then(|(_, url)| (!url.is_empty()).then(|| url.clone()));
+        let mut c = self.cache.write();
+        let cur = self.stale_now();
+        if cur.0 == stamp.0 && cur.1 == stamp.1 && c.seen_hd == stamp.0 && c.seen_covers == stamp.1 {
+            c.hd.get_or_insert(loaded);
+        }
+        found
     }
 
     fn web_cover_url(&mut self, id: ReleaseId) -> Option<String> {
+        self.sync();
         let prefix = nikgob_library::RELEASE_WEB_COVER_PREFIX;
-        let cache = self.web_covers.get_or_insert_with(|| self.lib.cache_prefix(prefix).unwrap_or_default());
-        let (_, url) = cache.get(&format!("{prefix}{id}"))?;
-        nikgob_library::is_web_ref(url).then(|| url.clone())
+        let key = format!("{prefix}{id}");
+        {
+            let r = self.cache.read();
+            if let Some(cache) = &r.web_covers {
+                return cache.get(&key).and_then(|(_, url)| nikgob_library::is_web_ref(url).then(|| url.clone()));
+            }
+        }
+        let covers_gen = self.stale_now().1;
+        let loaded = self.lib.cache_prefix(prefix).unwrap_or_default();
+        let found = loaded.get(&key).and_then(|(_, url)| nikgob_library::is_web_ref(url).then(|| url.clone()));
+        let mut c = self.cache.write();
+        if self.stale_now().1 == covers_gen && c.seen_covers == covers_gen {
+            c.web_covers.get_or_insert(loaded);
+        }
+        found
     }
 
     fn yt_release_cover_url(&mut self, id: ReleaseId) -> Option<String> {
-        let cache = self.yt_release_covers.get_or_insert_with(|| self.lib.release_youtube_covers().unwrap_or_default());
-        cache.get(&id).map(|video| format!("https://i.ytimg.com/vi/{video}/hqdefault.jpg"))
+        self.sync();
+        {
+            let r = self.cache.read();
+            if let Some(cache) = &r.yt_release_covers {
+                return cache.get(&id).map(|video| format!("https://i.ytimg.com/vi/{video}/hqdefault.jpg"));
+            }
+        }
+        let covers_gen = self.stale_now().1;
+        let loaded = self.lib.release_youtube_covers().unwrap_or_default();
+        let found = loaded.get(&id).map(|video| format!("https://i.ytimg.com/vi/{video}/hqdefault.jpg"));
+        let mut c = self.cache.write();
+        if self.stale_now().1 == covers_gen && c.seen_covers == covers_gen {
+            c.yt_release_covers.get_or_insert(loaded);
+        }
+        found
+    }
+
+    fn better_cover_url(&mut self, id: ReleaseId, cover_ref: Option<&str>) -> Option<String> {
+        self.sync();
+        let key = crate::better_covers::Target::Release(id).key();
+        {
+            let r = self.cache.read();
+            if let Some(cache) = &r.better {
+                return cache
+                    .get(&key)
+                    .and_then(|(_, value)| crate::better_covers::cached_url(value, cover_ref));
+            }
+        }
+        let covers_gen = self.stale_now().1;
+        let loaded = self.lib.cache_prefix(crate::better_covers::RELEASE_PREFIX).unwrap_or_default();
+        let found = loaded
+            .get(&key)
+            .and_then(|(_, value)| crate::better_covers::cached_url(value, cover_ref));
+        let mut c = self.cache.write();
+        if self.stale_now().1 == covers_gen && c.seen_covers == covers_gen {
+            c.better.get_or_insert(loaded);
+        }
+        found
+    }
+
+    fn palette_seed(&mut self, id: ReleaseId) -> Option<u32> {
+        self.sync();
+        {
+            let r = self.cache.read();
+            if let Some(seeds) = &r.seeds {
+                return seeds.get(&id).copied();
+            }
+        }
+        let covers_gen = self.stale_now().1;
+        let loaded = self.lib.palette_seeds().unwrap_or_default();
+        let found = loaded.get(&id).copied();
+        let mut c = self.cache.write();
+        if self.stale_now().1 == covers_gen && c.seen_covers == covers_gen {
+            c.seeds.get_or_insert(loaded);
+        }
+        found
+    }
+
+    fn can_release_get_better(&mut self, id: ReleaseId) -> bool {
+        self.sync();
+        {
+            let r = self.cache.read();
+            if let Some(set) = &r.releases_can_get_better {
+                return set.contains(&id);
+            }
+        }
+        let covers_gen = self.stale_now().1;
+        let loaded = self.lib.releases_can_get_better().unwrap_or_default();
+        let found = loaded.contains(&id);
+        let mut c = self.cache.write();
+        if self.stale_now().1 == covers_gen && c.seen_covers == covers_gen {
+            c.releases_can_get_better.get_or_insert(loaded);
+        }
+        found
     }
 
     fn fallback_cover(&mut self, id: ReleaseId, better: Option<String>) -> Option<v::Cover> {
@@ -338,21 +433,35 @@ impl Resolver {
         if path.is_file() {
             return Some(path);
         }
-        let copies = self.copies.get_or_insert_with(|| self.lib.local_pictures("release").unwrap_or_default());
-        copies.get(&id.to_string()).filter(|p| p.exists()).cloned()
+        self.sync();
+        let key = id.to_string();
+        {
+            let r = self.cache.read();
+            if let Some(copies) = &r.copies {
+                return copies.get(&key).filter(|p| p.exists()).cloned();
+            }
+        }
+        let covers_gen = self.stale_now().1;
+        let loaded = self.lib.local_pictures("release").unwrap_or_default();
+        let found = loaded.get(&key).filter(|p| p.exists()).cloned();
+        let mut c = self.cache.write();
+        if self.stale_now().1 == covers_gen && c.seen_covers == covers_gen {
+            c.copies.get_or_insert(loaded);
+        }
+        found
     }
 
     fn cover_for(&mut self, release: Option<ReleaseId>, cover_ref: Option<&str>) -> Option<v::Cover> {
         let id = release?;
         self.sync();
-        if let Some(c) = self.covers.get(&id) {
-            return c.clone();
+        {
+            let r = self.cache.read();
+            if let Some(c) = r.covers.get(&id) {
+                return c.clone();
+            }
         }
-        let cache = self.better.get_or_insert_with(|| {
-            self.lib.cache_prefix(crate::better_covers::RELEASE_PREFIX).unwrap_or_default()
-        });
-        let better = cache.get(&crate::better_covers::Target::Release(id).key())
-            .and_then(|(_, value)| crate::better_covers::cached_url(value, cover_ref));
+        let covers_gen = self.stale_now().1;
+        let better = self.better_cover_url(id, cover_ref);
         let cover = match cover_ref {
             None => self.fallback_cover(id, better),
             // A stream album's cover (or real art found for a poor thumbnail) until a file brings one.
@@ -367,15 +476,18 @@ impl Resolver {
                         let ambient = [path.with_extension("ambient.png"), path.with_file_name("ambient.png")]
                             .into_iter()
                             .find(|a| a.exists());
-                        let seeds = self.seeds.get_or_insert_with(|| self.lib.palette_seeds().unwrap_or_default());
-                        Some(v::Cover { ambient, path, seed: seeds.get(&id).copied() })
+                        let seed = self.palette_seed(id);
+                        Some(v::Cover { ambient, path, seed })
                     }
                 } else {
                     self.fallback_cover(id, better)
                 }
             }
         };
-        self.covers.insert(id, cover.clone());
+        let mut c = self.cache.write();
+        if self.stale_now().1 == covers_gen && c.seen_covers == covers_gen {
+            c.covers.insert(id, cover.clone());
+        }
         cover
     }
 
@@ -383,35 +495,64 @@ impl Resolver {
     /// A role (an anime character) shows only a photo the user chose.
     pub fn photo(&mut self, id: ArtistId) -> Option<v::Cover> {
         self.sync();
-        if self.photos.is_none() {
-            let stored = self.lib.artist_photos().unwrap_or_default();
-            let locked = self.lib.locked_artist_photos().unwrap_or_default();
-            // Photos whose file is not on this device: the copies taken from
-            // another one by their hash.
-            let copies = self.lib.local_pictures("artist").unwrap_or_default();
-            let map = stored
-                .into_iter()
-                .filter_map(|(id, p)| {
-                    let path = self.path(&p);
-                    if path.exists() {
-                        return Some((id, path));
-                    }
-                    let copy = copies.get(&id.to_string()).filter(|p| p.exists())?;
-                    Some((id, copy.clone()))
-                })
-                .map(|(id, path)| (id, (v::Cover { path, seed: None, ambient: None }, locked.contains(&id))))
-                .collect();
-            self.photos = Some(map);
-        }
-        let (cover, chosen) = self.photos.as_ref().and_then(|m| m.get(&id)).cloned()?;
+        let entry = {
+            let r = self.cache.read();
+            r.photos.as_ref().map(|m| m.get(&id).cloned())
+        };
+        let entry = match entry {
+            Some(found) => found,
+            None => {
+                let photos_gen = self.stale_now().2;
+                let stored = self.lib.artist_photos().unwrap_or_default();
+                let locked = self.lib.locked_artist_photos().unwrap_or_default();
+                // Photos whose file is not on this device: the copies taken from
+                // another one by their hash.
+                let copies = self.lib.local_pictures("artist").unwrap_or_default();
+                let map: HashMap<ArtistId, (v::Cover, bool)> = stored
+                    .into_iter()
+                    .filter_map(|(id, p)| {
+                        let path = self.path(&p);
+                        if path.exists() {
+                            return Some((id, path));
+                        }
+                        let copy = copies.get(&id.to_string()).filter(|p| p.exists())?;
+                        Some((id, copy.clone()))
+                    })
+                    .map(|(id, path)| (id, (v::Cover { path, seed: None, ambient: None }, locked.contains(&id))))
+                    .collect();
+                let found = map.get(&id).cloned();
+                let mut c = self.cache.write();
+                if self.stale_now().2 == photos_gen && c.seen_photos == photos_gen {
+                    c.photos.get_or_insert(map);
+                }
+                found
+            }
+        };
+        let (cover, chosen) = entry?;
         (chosen || !self.is_role(id)).then_some(cover)
+    }
+
+    fn artist_latin_entry(&mut self, id: ArtistId) -> Option<(Option<String>, bool)> {
+        self.sync();
+        {
+            let r = self.cache.read();
+            if let Some(names) = &r.names {
+                return names.get(&id).cloned();
+            }
+        }
+        let photos_gen = self.stale_now().2;
+        let loaded = self.lib.artist_latin_names().unwrap_or_default();
+        let found = loaded.get(&id).cloned();
+        let mut c = self.cache.write();
+        if self.stale_now().2 == photos_gen && c.seen_photos == photos_gen {
+            c.names.get_or_insert(loaded);
+        }
+        found
     }
 
     /// The artist is a role ([`nikgob_library::Library::mark_voice_roles`]).
     fn is_role(&mut self, id: ArtistId) -> bool {
-        self.sync();
-        let names = self.names.get_or_insert_with(|| self.lib.artist_latin_names().unwrap_or_default());
-        names.get(&id).is_some_and(|(_, role)| *role)
+        self.artist_latin_entry(id).is_some_and(|(_, role)| role)
     }
 
     /// What an artist's card shows: its downloaded portrait photo, else a
@@ -427,23 +568,36 @@ impl Resolver {
 
     fn artist_fallback_cover(&mut self, id: ArtistId) -> Option<v::Cover> {
         self.sync();
-        if self.artist_covers.is_none() {
-            self.artist_covers = Some(self.lib.artist_fallback_covers().unwrap_or_default());
-        }
-        let (rid, cover_ref) = self.artist_covers.as_ref()?.get(&id).cloned()?;
+        let hit = {
+            let r = self.cache.read();
+            r.artist_covers.as_ref().map(|m| m.get(&id).cloned())
+        };
+        let (rid, cover_ref) = match hit {
+            Some(found) => found?,
+            None => {
+                let stamp = self.stale_now();
+                let loaded = self.lib.artist_fallback_covers().unwrap_or_default();
+                let found = loaded.get(&id).cloned();
+                let mut c = self.cache.write();
+                let cur = self.stale_now();
+                if cur.1 == stamp.1 && cur.2 == stamp.2 && c.seen_covers == stamp.1 && c.seen_photos == stamp.2 {
+                    c.artist_covers.get_or_insert(loaded);
+                }
+                found?
+            }
+        };
         self.cover_for(Some(rid), Some(&cover_ref))
     }
 
     /// The Latin name to show beside `name` (only a name in a foreign
     /// script has one) and whether the artist is a role.
     pub fn latin_name(&mut self, id: ArtistId, name: &str) -> (Option<String>, bool) {
-        self.sync();
-        let names = self.names.get_or_insert_with(|| self.lib.artist_latin_names().unwrap_or_default());
-        let Some((latin, role)) = names.get(&id) else { return (None, false) };
+        let Some((latin, role)) = self.artist_latin_entry(id) else {
+            return (None, false);
+        };
         let shown = latin
-            .clone()
             .filter(|l| nikgob_core::names::foreign_script(name) && nikgob_core::names::name_key(l) != nikgob_core::names::name_key(name));
-        (shown, *role)
+        (shown, role)
     }
 
     /// Reload artist photos (and readable names) from the library on next
@@ -462,8 +616,11 @@ impl Resolver {
     /// The cover of a release (its file, or a service's https url).
     pub fn release_cover(&mut self, id: ReleaseId) -> Option<v::Cover> {
         self.sync();
-        if let Some(c) = self.covers.get(&id) {
-            return c.clone();
+        {
+            let r = self.cache.read();
+            if let Some(c) = r.covers.get(&id) {
+                return c.clone();
+            }
         }
         // Only callers with an id alone need a lookup. A row with a NULL
         // cover reference already tells us the album has no cover.
@@ -588,9 +745,7 @@ impl Resolver {
             total_tracks: total,
             liked,
             added_at: r.added_at,
-            better: local > 0 && self.releases_can_get_better
-                .get_or_insert_with(|| self.lib.releases_can_get_better().unwrap_or_default())
-                .contains(&r.id),
+            better: local > 0 && self.can_release_get_better(r.id),
             mine: None,
             mine_local: local,
             whole: false,

@@ -30,9 +30,6 @@ pub(crate) struct Session {
     /// (`release:<id>`, `playlist:<id>`, `artist:<id>`): the header of Now
     /// Playing links it after a restart too.
     pub page: Option<String>,
-    /// What each entry of a playlist's queue is to «✦ С дополнением».
-    #[serde(default)]
-    pub plus: Option<crate::recs::PlusSave>,
     /// The places (play order) and tracks of the entries «Автовоспроизведение»
     /// added to continue an album's world (its radio's are the radio's).
     #[serde(default)]
@@ -259,9 +256,6 @@ impl Worker {
         if let Some(radio) = saved.radio {
             self.radio_restore(radio);
         }
-        if let Some(plus) = saved.plus {
-            self.plus_restore(plus);
-        }
         if self.queue.repeat != nikgob_view::Repeat::Off {
             self.autoplay_on_repeat_changed();
         }
@@ -305,12 +299,10 @@ impl Worker {
             return;
         };
         let radio = self.radio_save();
-        let plus = self.plus_save();
         let autoplay_at = self.autoplay_save();
         let page = self.context_page_id().filter(|id| crate::context_page(id).is_some()).map(str::to_owned);
         let session = Session {
             radio,
-            plus,
             autoplay_at,
             page,
             volume: Some(self.volume),

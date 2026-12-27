@@ -99,11 +99,10 @@ pub fn show(
 }
 
 /// A queue row: cover, title, the artists and the album, each a link to
-/// its page as in a track row (the pages they open, by link); a guest of
-/// «✦ С дополнением» has ✦ before its artist.
-fn queue_item<'a>(t: &'a TrackRow, guest: bool, salt: impl egui::AsId) -> (ListItem<'a>, Vec<Route>) {
+/// its page as in a track row (the pages they open, by link).
+fn queue_item<'a>(t: &'a TrackRow, salt: impl egui::AsId) -> (ListItem<'a>, Vec<Route>) {
     let uri = t.cover.as_ref().map(|c| c.uri());
-    let (line, links, routes) = queue_line(t, guest);
+    let (line, links, routes) = queue_line(t);
     let item = ListItem::new(&t.title)
         .supporting(line)
         .supporting_links(links)
@@ -113,7 +112,7 @@ fn queue_item<'a>(t: &'a TrackRow, guest: bool, salt: impl egui::AsId) -> (ListI
 }
 
 /// The second line of a queue row ([`queue_item`]) with its links.
-fn queue_line(t: &TrackRow, guest: bool) -> (String, Vec<std::ops::Range<usize>>, Vec<Route>) {
+fn queue_line(t: &TrackRow) -> (String, Vec<std::ops::Range<usize>>, Vec<Route>) {
     let mut line = t.artist.clone();
     let (mut links, mut routes) = super::artist_links::library_spans(&t.artists, &t.artist);
     if let Some(a) = &t.album {
@@ -123,18 +122,8 @@ fn queue_line(t: &TrackRow, guest: bool) -> (String, Vec<std::ops::Range<usize>>
             routes.push(Route::Release(r));
         }
     }
-    if guest {
-        let mark = format!("{GUEST_MARK} ");
-        line.insert_str(0, &mark);
-        for l in &mut links {
-            *l = l.start + mark.len()..l.end + mark.len();
-        }
-    }
     (line, links, routes)
 }
-
-/// The mark of a guest of «✦ С дополнением» in its queue row.
-pub(super) const GUEST_MARK: &str = "✦";
 
 /// What a queue row's menu does: the queue's own rows, or a track's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -215,7 +204,7 @@ fn queue_row(ui: &mut Ui, e: &QueueEntry, played: bool, state: &ViewState, chrom
             ui.multiply_opacity(0.6);
         }
         let mut more = None;
-        let (item, links) = queue_item(&e.track, e.guest, ("q", entry));
+        let (item, links) = queue_item(&e.track, ("q", entry));
         let o = item
             .muted(played)
             .drag_handle(true)
@@ -515,7 +504,7 @@ fn queue_ghosts(ui: &mut Ui, q: &nikgob_view::QueueView, lm: &ListMotion, anchor
             }
             (_, Some((prev, i))) => {
                 let e = if *prev { &q.prev[*i] } else { &q.next[*i] };
-                queue_item(&e.track, e.guest, ("q-ghost", e.entry)).0.muted(g.played).show(&mut gui);
+                queue_item(&e.track, ("q-ghost", e.entry)).0.muted(g.played).show(&mut gui);
             }
             _ => {}
         }
@@ -731,7 +720,7 @@ fn queue_list(
                     .max_rect(slot.translate(egui::vec2(0.0, drag_dy)))
                     .id_salt("q-current-slot"),
             );
-            let (item, links) = queue_item(t, q.current_guest, "q-current");
+            let (item, links) = queue_item(t, "q-current");
             let o = item.selected(true).drag_handle(can_drag_current).show(&mut cui);
             let unshifted = o.rect.translate(egui::vec2(0.0, -drag_dy));
             ui.advance_cursor_after_rect(unshifted);
@@ -743,7 +732,9 @@ fn queue_list(
             // The player's menu (the same as the bar's ⋮). Done after
             // the rows: they hold `chrome` and `out` meanwhile.
             if !Menu::context_idle(&o.response, "q-ctx-current") {
-                let rows = Chrome::player_rows(ui.ctx(), t, state, &[], true, false);
+                let top = (state.karaoke.available && state.player.current.is_some())
+                    .then_some(super::chrome::Act::Karaoke);
+                let rows = Chrome::player_rows(ui.ctx(), t, state, top.as_slice(), true, false);
                 let (menu, acts) = super::pages::widgets::menu_of("q-ctx-current", rows);
                 current_pick = menu.context_menu(&o.response).and_then(|i| acts.get(i).copied()).map(|a: PlayerAct| (a, t));
             }
@@ -897,7 +888,7 @@ fn queue_list(
             LiftedKind::Current => {
                 if let Some(t) = &q.current {
                     let mut cui = ui.new_child(egui::UiBuilder::new().max_rect(float_rect).id_salt("q-current-slot"));
-                    let (item, links) = queue_item(t, q.current_guest, "q-current");
+                    let (item, links) = queue_item(t, "q-current");
                     let o = item.selected(true).drag_handle(true).show(&mut cui);
                     current_link = o.link_clicked.and_then(|k| links.get(k).cloned());
                     if let Some(h) = o.handle.as_ref() {
@@ -1478,12 +1469,9 @@ mod tests {
             in_library: true,
             temporary: false,
         };
-        for guest in [false, true] {
-            let (line, links, routes) = queue_line(&t, guest);
-            assert_eq!(&line[links.last().unwrap().clone()], "Группа крови", "{line}");
-            assert_eq!(routes.last(), Some(&Route::Release(r)));
-            assert_eq!(line.starts_with(GUEST_MARK), guest);
-        }
+        let (line, links, routes) = queue_line(&t);
+        assert_eq!(&line[links.last().unwrap().clone()], "Группа крови", "{line}");
+        assert_eq!(routes.last(), Some(&Route::Release(r)));
     }
 
     #[cfg(unix)]
@@ -1526,8 +1514,8 @@ mod tests {
         };
         let mut state = ViewState::default();
         state.queue.current_entry = Some(1);
-        let first = QueueEntry { entry: 2, track: song("Звезда"), why: None, guest: false };
-        let later = QueueEntry { entry: 3, track: song("Группа крови"), why: None, guest: false };
+        let first = QueueEntry { entry: 2, track: song("Звезда"), why: None };
+        let later = QueueEntry { entry: 3, track: song("Группа крови"), why: None };
         state.queue.next = vec![first.clone(), later.clone()];
         let ctx = egui::Context::default();
         let acts = crate::screens::pages::widgets::row_acts(&queue_menu_rows(&ctx, &later, &state));

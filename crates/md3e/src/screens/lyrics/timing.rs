@@ -185,17 +185,23 @@ pub(super) fn timing_of(ctx: &egui::Context, l: &LyricLine, g: &Galley, look: Lo
     }
     let key = h.finish();
     let id = egui::Id::new("lyrics-timings");
-    let kept = ctx.data_mut(|d| d.get_temp_mut_or_default::<Timings>(id).0.iter().find(|(k, _)| *k == key).map(|(_, t)| t.clone()));
+    let kept = ctx.data(|d| {
+        d.get_temp::<Arc<Timings>>(id)
+            .and_then(|t| t.0.iter().find(|(k, _)| *k == key).map(|(_, v)| v.clone()))
+    });
     if kept.is_some() {
         return kept;
     }
     let timing = Arc::new(Timing::of(l, g, look, pace, size)?);
     ctx.data_mut(|d| {
-        let kept = &mut d.get_temp_mut_or_default::<Timings>(id).0;
-        if kept.len() >= TIMINGS {
-            kept.remove(0);
+        let mut next = d
+            .get_temp::<Arc<Timings>>(id)
+            .map_or_else(Timings::default, |t| (*t).clone());
+        if next.0.len() >= TIMINGS {
+            next.0.remove(0);
         }
-        kept.push((key, timing.clone()));
+        next.0.push((key, timing.clone()));
+        d.insert_temp(id, Arc::new(next));
     });
     Some(timing)
 }

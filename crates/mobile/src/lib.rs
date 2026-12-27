@@ -25,6 +25,7 @@ mod home;
 #[cfg(feature = "host")]
 pub mod host;
 mod library;
+mod karaoke;
 mod mcp_pair;
 mod menu;
 mod mesh;
@@ -277,6 +278,7 @@ pub struct MobileUi {
     output: output::OutputSheet,
     sleep: sheets::SleepSheet,
     lyrics_sheet: sheets::LyricsSheet,
+    karaoke: karaoke::KaraokeSheet,
     tv_pair: tv_pair::TvPairSheet,
     mesh: mesh::MeshPage,
     settings: settings::Settings,
@@ -313,6 +315,7 @@ impl MobileUi {
             output: output::OutputSheet::default(),
             sleep: sheets::SleepSheet::default(),
             lyrics_sheet: sheets::LyricsSheet::default(),
+            karaoke: karaoke::KaraokeSheet::default(),
             tv_pair: tv_pair::TvPairSheet::default(),
             mesh: mesh::MeshPage::default(),
             settings: settings::Settings::default(),
@@ -341,6 +344,13 @@ impl MobileUi {
         self.search.focus = true;
     }
 
+    fn open_karaoke(&mut self, state: &ViewState, out: &mut Vec<Command>) {
+        if !state.karaoke.active && state.player.current.is_some() {
+            out.push(Command::KaraokeToggle);
+        }
+        self.karaoke.open();
+    }
+
     /// Cancels any active touch gesture (e.g. when Android sends the activity
     /// into Recents / background mid-swipe) so no sheet stays stuck mid-air.
     pub fn cancel_gestures(&mut self, ctx: &Context, state: &ViewState) {
@@ -349,6 +359,7 @@ impl MobileUi {
         self.queue.cancel_drag(ctx);
         self.menu.cancel_drag(ctx);
         self.lyrics_sheet.cancel_drag(ctx);
+        self.karaoke.cancel_drag(ctx);
         self.sleep.cancel_drag();
         nikgob_md3e::components::sheet::cancel_sheet_drags(ctx);
     }
@@ -359,6 +370,7 @@ impl MobileUi {
             || self.mesh.has_overlay()
             || self.library.has_overlay()
             || self.lyrics_sheet.is_open()
+            || self.karaoke.is_open()
             || self.sleep.is_open()
             || self.menu.is_open()
             || self.output.is_open()
@@ -370,6 +382,7 @@ impl MobileUi {
             || self.queue.is_visible(now)
             || self.menu.is_visible(now)
             || self.lyrics_sheet.is_visible(now)
+            || self.karaoke.is_visible(now)
             || self.shell.has_overlay(ctx)
             || nikgob_md3e::components::sheet::any_overlay_visible(ctx)
     }
@@ -443,6 +456,9 @@ impl MobileUi {
             true
         } else if self.lyrics_sheet.is_open() {
             self.lyrics_sheet.close();
+            true
+        } else if self.karaoke.is_open() {
+            self.karaoke.close();
             true
         } else if self.sleep.is_open() {
             self.sleep.close();
@@ -603,6 +619,10 @@ impl MobileUi {
                     self.player.lyrics = true;
                 }
                 self.lyrics_sheet.open();
+                45
+            }
+            "karaoke" => {
+                self.open_karaoke(state, out);
                 45
             }
             "downloads" => {
@@ -1193,6 +1213,9 @@ impl MobileUi {
         if po.lyrics_menu {
             self.lyrics_sheet.open();
         }
+        if po.karaoke {
+            self.open_karaoke(state, out);
+        }
         if po.menu
             && let Some(t) = state.player.current.clone()
         {
@@ -1216,10 +1239,14 @@ impl MobileUi {
         if let Some((t, here)) = self.queue.show(&ctx, state, sheet_top, out) {
             self.menu.open(t, here);
         }
-        if let Some(r) = self.menu.show(&ctx, &mut self.shell, state, sheet_top, out) {
-            self.queue.close(&ctx);
-            self.player.close(now, state);
-            self.go(r, now, out);
+        match self.menu.show(&ctx, &mut self.shell, state, sheet_top, out) {
+            menu::TrackMenuOut::Nav(r) => {
+                self.queue.close(&ctx);
+                self.player.close(now, state);
+                self.go(r, now, out);
+            }
+            menu::TrackMenuOut::OpenKaraoke => self.open_karaoke(state, out),
+            menu::TrackMenuOut::None => {}
         }
         if self.output.show(&ctx, state, out) {
             self.player.close(now, state);
@@ -1228,10 +1255,21 @@ impl MobileUi {
         self.sleep.show(&ctx, state, out);
         self.mesh.show_overlays(&ctx, state, out);
         let tv_copy_text = self.tv_pair.show(&ctx, state, out);
-        if self.lyrics_sheet.show(&ctx, state, sheet_top, out) {
-            self.player.close(now, state);
-            self.select(Tab::Settings, now, out);
-            self.settings.open_sub(settings::SubPage::Lyrics);
+        match self.lyrics_sheet.show(&ctx, state, sheet_top, out) {
+            sheets::LyricsSheetAction::OpenSettings => {
+                self.player.close(now, state);
+                self.select(Tab::Settings, now, out);
+                self.settings.open_sub(settings::SubPage::Lyrics);
+            }
+            sheets::LyricsSheetAction::OpenKaraoke => self.open_karaoke(state, out),
+            sheets::LyricsSheetAction::None => {}
+        }
+        match self.karaoke.show(&ctx, state, sheet_top, out) {
+            karaoke::KaraokeSheetAction::OpenMesh => {
+                self.player.close(now, state);
+                self.select(Tab::Mesh, now, out);
+            }
+            karaoke::KaraokeSheetAction::None => {}
         }
         mcp_pair::overlay(&ctx, state, out);
         let overlay_visible = self.overlay_visible(&ctx);

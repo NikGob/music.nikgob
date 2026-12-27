@@ -10,7 +10,9 @@ use crossbeam_channel::Sender;
 use nikgob_core::lyrics::LyricsSource;
 use nikgob_core::i18n::status::StoredLine;
 use nikgob_core::model::{SourceOrigin, TrackId, WishlistId};
-use nikgob_import::{ImportConfig, ImportEvent, Importer, InboxWatcher, ItemId, Stage};
+#[cfg(feature = "watch")]
+use nikgob_import::InboxWatcher;
+use nikgob_import::{ImportConfig, ImportEvent, Importer, ItemId, Stage};
 use nikgob_metadata::{Http, Metadata, MetadataConfig};
 use nikgob_view::{self as v, Command};
 
@@ -42,6 +44,7 @@ impl Internal {
             Self::Analysis(_) => "the sound analysis".into(),
             Self::Recs(m) => format!("the recommendations ({})", m.turn_name()),
             Self::LyricsFetched(..) | Self::CaptionLanguagesLoaded(..) | Self::LyricsEmbedded(..) | Self::Align(_) => "lyrics".into(),
+            Self::Karaoke(_) => "karaoke stems".into(),
             other => format!("a background answer ({:?})", std::mem::discriminant(other)),
         }
     }
@@ -61,6 +64,8 @@ pub(crate) enum Internal {
     LyricsEmbedded(TrackId, Result<String, String>),
     /// From the lyrics aligner's thread.
     Align(crate::align::Msg),
+    /// From the karaoke stem separation thread ([`crate::stems`]).
+    Karaoke(crate::stems::Msg),
     Enrich(crate::enrich::Event),
     /// The next likes of a large import take their wishlist items.
     WishesLater,
@@ -73,6 +78,7 @@ pub(crate) enum Internal {
     Placed(TrackId, Result<(), String>),
     TorrentResults(String, Result<Vec<nikgob_core::indexer::Candidate>, String>),
     IndexerChecked(Result<usize, nikgob_core::indexer::IndexerError>),
+    #[cfg(feature = "downloads")]
     TorrentStarted(Result<nikgob_torrent::TorrentClient, String>),
     TorrentError(String),
     #[allow(clippy::type_complexity)]
@@ -81,6 +87,7 @@ pub(crate) enum Internal {
         Result<nikgob_core::indexer::TorrentPayload, String>,
         Box<dyn FnOnce(&mut Worker, nikgob_core::indexer::TorrentPayload) + Send>,
     ),
+    #[cfg(feature = "downloads")]
     TorrentFilesListed(usize, Result<nikgob_torrent::TorrentMeta, String>),
     TorrentAdded(Result<crate::torrents::Added, crate::torrents::NotAdded>),
     /// Streaming (stage 3), see [`crate::streams`].
@@ -99,6 +106,7 @@ pub(crate) enum Internal {
     /// «Обновить обложку» of an album came back, see
     /// [`crate::cover_refresh`].
     CoverRefreshed(nikgob_core::model::ReleaseId, Result<crate::cover_refresh::Refreshed, String>),
+    #[cfg(feature = "downloads")]
     SeedStopped(Vec<nikgob_torrent::TorrentStatus>),
     /// A stopped-torrent cleanup job ended: the files it left, by torrent.
     TorrentCleanupDone(Vec<(String, Vec<PathBuf>)>),
@@ -320,6 +328,7 @@ pub(crate) struct ImportService {
     http: Option<(String, Http)>,
     metadata: Option<Metadata>,
     watch_inbox: bool,
+    #[cfg(feature = "watch")]
     watcher: Option<InboxWatcher>,
     internal: Sender<Internal>,
     jobs: BTreeMap<u64, Progress>,
@@ -428,6 +437,7 @@ impl ImportService {
             http,
             metadata,
             watch_inbox: setup.watch_inbox,
+            #[cfg(feature = "watch")]
             watcher: None,
             internal,
             jobs: BTreeMap::new(),
@@ -502,6 +512,7 @@ impl ImportService {
                 }
             }
         });
+        #[cfg(feature = "watch")]
         if self.watch_inbox {
             let _guard = self.rt.enter();
             self.watcher = self
@@ -581,7 +592,10 @@ impl ImportService {
             return;
         }
         let Some(cfg) = self.reconfigure.take() else { return };
-        self.watcher = None;
+        #[cfg(feature = "watch")]
+        {
+            self.watcher = None;
+        }
         let lib = self.importer.library().clone();
         let clients = if self.import_online { self.metadata.clone() } else { None };
         self.importer = Importer::new(cfg, lib, clients);
@@ -755,16 +769,27 @@ impl Worker {
         let loc = self.state.read().prefs.resolved_locale();
         let Some(svc) = &self.import else { return };
         let (active, confirm, history) = svc.view_in(loc);
-        self.publish(|s| {
+        let (next_active, next_confirm, next_history) = {
+            let s = self.state.read();
             // Cold-start jobs of the streaming part share the id space.
             let others = |id: u64| id & IMPORT_ID == 0 || id & crate::streams::STREAM_JOB != 0;
-            crate::running::put_jobs(&mut s.downloads.active, crate::running::JobKind::Import, active);
-            s.downloads.confirm.retain(|c| c.id & IMPORT_ID == 0);
-            s.downloads.confirm.extend(confirm);
-            s.downloads.history.retain(|j| others(j.id));
-            s.downloads.history.extend(history);
-            sort_history(&mut s.downloads.history);
+            let mut a = s.downloads.active.clone();
+            crate::running::put_jobs(&mut a, crate::running::JobKind::Import, active);
+            let mut c: Vec<_> = s.downloads.confirm.iter().filter(|x| x.id & IMPORT_ID == 0).cloned().collect();
+            c.extend(confirm);
+            let mut h: Vec<_> = s.downloads.history.iter().filter(|j| others(j.id)).cloned().collect();
+            h.extend(history);
+            sort_history(&mut h);
+            (a, c, h)
+        };
+        let mut old = None;
+        self.publish(|s| {
+            let oa = std::mem::replace(&mut s.downloads.active, next_active);
+            let oc = std::mem::replace(&mut s.downloads.confirm, next_confirm);
+            let oh = std::mem::replace(&mut s.downloads.history, next_history);
+            old = Some((oa, oc, oh));
         });
+        drop(old);
     }
 
     pub(crate) fn import_paths(&mut self, paths: Vec<PathBuf>) {
@@ -982,12 +1007,14 @@ impl Worker {
             }
             Internal::TorrentResults(q, r) => self.torrent_results(q, r),
             Internal::IndexerChecked(r) => self.indexer_checked(r),
+            #[cfg(feature = "downloads")]
             Internal::TorrentStarted(r) => self.torrent_started(r),
             Internal::TorrentError(e) => {
                 log::warn!("torrent: {e}");
                 self.toast_err(format!("{}: {e}", nikgob_core::i18n::errors_in(self.locale()).torrent), None);
             }
             Internal::PayloadFetched(i, r, then) => self.payload_fetched(i, r, then),
+            #[cfg(feature = "downloads")]
             Internal::TorrentFilesListed(i, r) => self.files_listed(i, r),
             Internal::TorrentAdded(r) => self.torrent_added(r),
             Internal::Stream(m) => self.stream_msg(m),
@@ -997,6 +1024,7 @@ impl Worker {
             Internal::Recs(m) => self.recs_msg(m),
             Internal::StreamCover(f) => self.real_cover_found(f),
             Internal::CoverRefreshed(id, result) => self.release_cover_refreshed(id, result),
+            #[cfg(feature = "downloads")]
             Internal::SeedStopped(list) => self.seed_stopped(list),
             Internal::TorrentCleanupDone(left) => self.torrent_cleanup_done(left),
             Internal::MastersMoveProgress {
@@ -1089,6 +1117,7 @@ impl Worker {
             Internal::CaptionLanguagesLoaded(track, langs) => self.caption_languages_loaded(track, langs),
             Internal::LyricsEmbedded(track, result) => self.lyrics_embedded(track, result),
             Internal::Align(m) => self.align_msg(m),
+            Internal::Karaoke(m) => self.karaoke_msg(m),
             Internal::Sharing(p) => self.share_polled(p),
         }
     }
@@ -1438,10 +1467,15 @@ impl Worker {
         if tracks.is_empty() {
             return;
         }
-        let restore_all = |lib: &nikgob_library::Library, tracks: &[TrackId]| -> bool {
+        let Some(svc) = &self.import else {
+            self.toast_err(nikgob_core::i18n::errors_in(self.locale()).deleting_unavailable, None);
+            return;
+        };
+        let cfg = svc.config().clone();
+        let restore_all = |lib: &nikgob_library::Library, cfg: &nikgob_import::ImportConfig, tracks: &[TrackId]| -> bool {
             let mut ok = true;
             for &t in tracks {
-                match nikgob_import::restore_track(lib, t) {
+                match nikgob_import::restore_track_in(lib, &cfg.trash_dir, &cfg.library_dir, t) {
                     Ok(r) => ok &= r.files_failed == 0,
                     Err(e) => {
                         log::error!("restore {t}: {e}");
@@ -1452,30 +1486,15 @@ impl Worker {
             ok
         };
         if self.api.in_run {
-            let ok = restore_all(&self.lib, &tracks);
+            let ok = restore_all(&self.lib, &cfg, &tracks);
             self.tracks_restored(ok);
             return;
         }
         let (lib, later) = (self.lib.clone(), self.later_tx.clone());
-        if let Some(svc) = &self.import {
-            svc.spawn_blocking(move || {
-                let ok = restore_all(&lib, &tracks);
-                let _ = later.send(crate::Later::new("the restore", move |w| w.tracks_restored(ok)));
-            });
-        } else {
-            let (lib2, tracks2, later2) = (lib.clone(), tracks.clone(), later.clone());
-            if std::thread::Builder::new()
-                .name("nikgob-restore".into())
-                .spawn(move || {
-                    let ok = restore_all(&lib2, &tracks2);
-                    let _ = later2.send(crate::Later::new("the restore", move |w| w.tracks_restored(ok)));
-                })
-                .is_err()
-            {
-                let ok = restore_all(&lib, &tracks);
-                self.tracks_restored(ok);
-            }
-        }
+        svc.spawn_blocking(move || {
+            let ok = restore_all(&lib, &cfg, &tracks);
+            let _ = later.send(crate::Later::new("the restore", move |w| w.tracks_restored(ok)));
+        });
     }
 
     /// [`Self::restore_tracks`] is done.

@@ -5,14 +5,139 @@
 //! shared [`ViewState`]. The UI reads that state each frame under a short
 //! read lock and never calls the library or the audio engine itself.
 
+#[cfg(feature = "align")]
 mod align;
+#[cfg(not(feature = "align"))]
+#[allow(dead_code)]
+mod align {
+    use std::collections::HashMap;
+    use std::path::PathBuf;
+    use std::time::Duration;
+
+    use nikgob_core::lyrics::{LyricLine, LyricsSource, LyricsSync};
+    use nikgob_core::model::TrackId;
+
+    use crate::Worker;
+    use crate::lyrics::Text;
+
+    pub(crate) const MADE_BY: &str = "align-8";
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum Timing {
+        None,
+        Fits,
+        Shifted,
+        Elsewhere,
+    }
+
+    pub(crate) fn plain_lines(text: &str) -> Vec<LyricLine> {
+        text.lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .filter(|l| !(l.starts_with('[') && l.ends_with(']')))
+            .map(|l| LyricLine::new(Duration::ZERO, l))
+            .collect()
+    }
+
+    pub(crate) fn to_lines(lines: &[LyricLine]) -> Vec<LyricLine> {
+        lines.iter().map(|l| LyricLine { words: Vec::new(), ..l.clone() }).collect()
+    }
+
+    pub(crate) struct AlignText {
+        pub(crate) source: LyricsSource,
+        pub(crate) lines: Vec<LyricLine>,
+        pub(crate) timed: bool,
+        pub(crate) hash: String,
+    }
+
+    pub(crate) enum Msg {
+        Kept { track: TrackId, result: Result<Text, String> },
+        KeptOwn { track: TrackId, result: Result<Text, String> },
+        SongSaved { track: TrackId, result: Result<PathBuf, String> },
+    }
+
+    #[derive(Default)]
+    pub(crate) struct AlignService {
+        pub(crate) tag_later: HashMap<TrackId, (PathBuf, crate::lyrics_keep::Keep)>,
+        pub(crate) after_import: HashMap<TrackId, crate::lyrics_keep::Keep>,
+        pub(crate) saved_audio: HashMap<PathBuf, TrackId>,
+        pub(crate) own_trashed: HashMap<TrackId, (PathBuf, PathBuf)>,
+    }
+
+    impl AlignService {
+        pub(crate) fn shutdown(&mut self) {}
+    }
+
+    impl Worker {
+        pub(crate) fn start_align(&mut self) {}
+        pub(crate) fn align_settings(&mut self) {}
+        pub(crate) fn align_playing(&mut self, _playing: bool) {}
+        pub(crate) fn clip_audio(&self, _track: TrackId) -> Option<String> {
+            None
+        }
+        pub(crate) fn check_lyrics(&mut self, _track: TrackId) {}
+        pub(crate) fn align_msg(&mut self, m: Msg) {
+            match m {
+                Msg::Kept { track, result } => self.lyrics_kept(track, result),
+                Msg::KeptOwn { track, result } => self.own_lyrics_kept(track, result),
+                Msg::SongSaved { track, result } => self.song_saved(track, result),
+            }
+        }
+        pub(crate) fn craft_lyrics(&mut self, _track: TrackId, _source: LyricsSource, _target: LyricsSync, _deep: bool) {}
+        pub(crate) fn cancel_craft(&mut self) {}
+        pub(crate) fn clear_craft(&mut self) {}
+        pub(crate) fn align_model(&mut self, _key: &str, _download: bool) {}
+    }
+}
 mod analysis;
 mod api;
 mod artist_names;
 mod quality;
 mod same_audio;
 mod better_covers;
+#[cfg(feature = "cloud-backup")]
 mod cloud_backup;
+#[cfg(not(feature = "cloud-backup"))]
+#[allow(dead_code)]
+mod cloud_backup {
+    use nikgob_core::settings::CloudProvider;
+
+    use crate::Worker;
+
+    #[derive(Default)]
+    pub(crate) struct CloudBackupKeep;
+
+    impl Worker {
+        pub(crate) fn cloud_backup_load(&mut self) {}
+        pub(crate) fn cloud_backup_tick(&mut self) {}
+        pub(crate) fn cloud_inactive_nodes(&self) -> Vec<String> {
+            Vec::new()
+        }
+        pub(crate) fn cloud_active_node(&self) -> Option<&'static str> {
+            None
+        }
+        pub(crate) fn cloud_active_target_identity(&self) -> Option<String> {
+            None
+        }
+        pub(crate) fn cloud_set_enabled(&mut self, _on: bool) {}
+        pub(crate) fn cloud_set_provider(&mut self, _provider: CloudProvider) {}
+        pub(crate) fn cloud_set_upload_limit(&mut self, _kbps: u32) {}
+        pub(crate) fn cloud_set_rclone_remote(&mut self, _remote: String) {}
+        pub(crate) fn cloud_gdrive_sign_in(&mut self, _client_id: String, _client_secret: Option<String>) {}
+        pub(crate) fn cloud_gdrive_cancel_sign_in(&mut self) {}
+        pub(crate) fn cloud_gdrive_disconnect(&mut self) {}
+        pub(crate) fn cloud_backup_cancel(&mut self) {}
+        pub(crate) fn cloud_backup_sync_now(&mut self) {}
+        pub(crate) fn cloud_backup_restore(&mut self, _hash: String) {}
+        pub(crate) fn cloud_verify_for_release(
+            &mut self,
+            _hashes: Vec<String>,
+            done: impl FnOnce(&mut Worker, std::collections::HashSet<String>, Option<String>) + Send + 'static,
+        ) {
+            done(self, std::collections::HashSet::new(), None);
+        }
+    }
+}
 mod cover_refresh;
 mod stream_covers;
 mod convert;
@@ -26,6 +151,7 @@ mod home_build;
 mod home_feed;
 mod home_v2;
 mod import;
+#[cfg(feature = "downloads")]
 mod inbox_torrents;
 mod library_load;
 mod library_search;
@@ -39,21 +165,232 @@ mod playlist_cover;
 mod recs;
 mod running;
 mod search;
+#[cfg(feature = "downloads")]
 mod soulseek;
+#[cfg(not(feature = "downloads"))]
+#[allow(dead_code)]
+mod soulseek {
+    use std::collections::HashMap;
+    use std::path::PathBuf;
+
+    use nikgob_core::source::Offer;
+    use nikgob_view as v;
+
+    use crate::Worker;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum SlskPhase {
+        Queued(Option<u32>),
+        Connecting,
+        Transferring { bps: u64 },
+    }
+
+    pub(crate) struct SoulseekService;
+
+    impl SoulseekService {
+        pub(crate) fn new(_library_dir: PathBuf, _state_dir: Option<PathBuf>) -> Self {
+            Self
+        }
+        pub(crate) fn phases(&self) -> HashMap<PathBuf, SlskPhase> {
+            HashMap::new()
+        }
+        pub(crate) fn shutdown(&mut self) {}
+    }
+
+    pub(crate) fn folder_listing(_offer: &Offer) -> Option<Vec<(String, Option<u32>)>> {
+        None
+    }
+
+    impl Worker {
+        pub(crate) fn soulseek_apply(&mut self) {}
+        pub(crate) fn set_soulseek(&mut self, _form: v::SoulseekForm) {}
+        pub(crate) fn set_soulseek_slots(&mut self, _n: u32) {}
+        pub(crate) fn set_soulseek_share(&mut self, _share: bool, _upload_limit_kbps: u32) {}
+    }
+}
 mod quiet;
 pub use quiet::set_enabled as set_background_quiet;
 mod tags;
+#[cfg(feature = "downloads")]
 mod torrents;
+#[cfg(not(feature = "downloads"))]
+#[allow(dead_code)]
+mod torrents {
+    use std::collections::{HashMap, HashSet};
+    use std::path::PathBuf;
+
+    use nikgob_core::indexer::TorrentPayload;
+    use nikgob_core::model::{Download, WishlistId};
+    use nikgob_view::{self as v, Command};
+
+    use crate::Worker;
+
+    pub(crate) struct Added;
+    pub(crate) type NotAdded = (String, Option<PathBuf>, Option<WishlistId>);
+
+    pub(crate) struct TorrentFile {
+        pub(crate) index: usize,
+        pub(crate) path: String,
+        pub(crate) size: u64,
+    }
+
+    pub(crate) struct TorrentMeta {
+        pub(crate) info_hash: String,
+        pub(crate) files: Vec<TorrentFile>,
+    }
+
+    pub(crate) struct Torrents {
+        pub(crate) cleaning: bool,
+        pub(crate) imports_after: Vec<crate::import::LaterImport>,
+        pub(crate) move_after: Option<PathBuf>,
+        pub(crate) shown: bool,
+    }
+
+    impl Torrents {
+        pub(crate) fn new(_state_dir: PathBuf, _offline: bool) -> Self {
+            Self { cleaning: false, imports_after: Vec::new(), move_after: None, shown: false }
+        }
+        pub(crate) fn is_starting(&self) -> bool {
+            false
+        }
+        pub(crate) fn has_pending_add(&self, _id: WishlistId) -> bool {
+            false
+        }
+        pub(crate) fn live_torrent_hashes(
+            &self,
+            _downloads: &HashMap<String, Download>,
+        ) -> Option<(HashSet<String>, HashSet<String>)> {
+            None
+        }
+    }
+
+    impl Worker {
+        pub(crate) fn resume_torrents(&mut self) {}
+        pub(crate) fn resume_online_torrents(&mut self) {}
+        pub(crate) fn quiet_torrents_if_not_downloading(&mut self) {}
+        pub(crate) fn torrent_command(&mut self, _c: Command) {}
+        pub(crate) fn payload_fetched(
+            &mut self,
+            _result: usize,
+            _r: Result<TorrentPayload, String>,
+            _then: Box<dyn FnOnce(&mut Worker, TorrentPayload) + Send>,
+        ) {}
+        pub(crate) fn add_payload_for(
+            &mut self,
+            _p: TorrentPayload,
+            _files: Option<Vec<usize>>,
+            _magnet: Option<String>,
+            _wish: Option<WishlistId>,
+        ) {}
+        pub(crate) fn torrent_added(&mut self, _r: Result<Added, NotAdded>) {}
+        pub(crate) fn poll_torrents(&mut self) {}
+        pub(crate) fn relocalize_torrents(&mut self) {}
+        pub(crate) fn load_torrent_history(&mut self) {}
+        pub(crate) fn torrent_cleanup_done(&mut self, _left: Vec<(String, Vec<PathBuf>)>) {}
+        pub(crate) fn torrent_prefs(&mut self, _p: &v::Prefs) {}
+        pub(crate) fn shutdown_torrents(&mut self) {}
+    }
+}
 pub mod queue;
 mod session;
+#[cfg(feature = "downloads")]
 mod sharing;
+#[cfg(not(feature = "downloads"))]
+#[allow(dead_code)]
+mod sharing {
+    use std::path::Path;
+
+    use crate::Worker;
+
+    pub(crate) struct SlskPoll;
+
+    pub(crate) struct Sharing;
+
+    impl Sharing {
+        pub(crate) fn new(_dir: Option<&Path>) -> Self {
+            Self
+        }
+        pub(crate) fn save(&mut self, _force: bool) {}
+    }
+
+    impl Worker {
+        pub(crate) fn poll_share(&mut self) {}
+        pub(crate) fn share_polled(&mut self, _p: SlskPoll) {}
+    }
+}
 mod sleep;
 mod stats;
+#[cfg(feature = "align")]
+mod stems;
+#[cfg(not(feature = "align"))]
+#[path = "stems_remote.rs"]
+mod stems;
 mod storage;
 mod db_copy;
 mod duck;
 pub use duck::DUCK_RESTORE_FADE;
+#[cfg(feature = "align")]
 mod sound_model;
+#[cfg(not(feature = "align"))]
+#[allow(dead_code)]
+mod sound_model {
+    use std::path::PathBuf;
+    use std::sync::atomic::AtomicBool;
+
+    use nikgob_recs::{AnalysisError, EMBEDDED_WITH, SoundModel};
+    use nikgob_view as v;
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub(crate) enum ModelState {
+        Idle,
+        Downloading(f32),
+        Ready,
+        Failed,
+    }
+
+    pub(crate) struct Effnet;
+
+    impl Effnet {
+        pub(crate) fn new(_models: PathBuf) -> Self {
+            Self
+        }
+        pub(crate) fn ready(&self) -> bool {
+            false
+        }
+        pub(crate) fn state(&self) -> ModelState {
+            ModelState::Idle
+        }
+        pub(crate) fn resting(&self) -> bool {
+            false
+        }
+        pub(crate) fn set_device(&self, _device: v::SoundDevice) {}
+        pub(crate) fn download(&self, _stop: &AtomicBool, _tick: &mut dyn FnMut()) -> bool {
+            false
+        }
+        pub(crate) fn loaded(&self) -> Option<bool> {
+            None
+        }
+        pub(crate) fn unload(&self) {}
+    }
+
+    impl SoundModel for Effnet {
+        fn name(&self) -> &str {
+            EMBEDDED_WITH
+        }
+        fn dim(&self) -> usize {
+            1280
+        }
+        fn sample_rate(&self) -> u32 {
+            16_000
+        }
+        fn embed(&self, _mono: &[f32]) -> Result<Vec<f32>, AnalysisError> {
+            Err(AnalysisError::Model("sound model disabled".into()))
+        }
+        fn embed_with_styles(&self, _mono: &[f32]) -> Result<(Vec<f32>, Option<Vec<f32>>), AnalysisError> {
+            Err(AnalysisError::Model("sound model disabled".into()))
+        }
+    }
+}
 mod editions;
 mod engine;
 mod streams;
@@ -86,6 +423,78 @@ use parking_lot::RwLock;
 pub use api_types::*;
 pub use convert::Resolver;
 pub use storage::free_bytes;
+
+#[cfg(feature = "perf-bench")]
+#[doc(hidden)]
+pub mod bench_hooks {
+    //! Opt-in hooks for the offline `perf_bench` suite. Never compiled into
+    //! normal or release player builds.
+
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    use parking_lot::Mutex;
+
+    /// One recorded `Worker::publish` lock acquisition: wait to acquire
+    /// `RwLock<ViewState>::write()` and duration held before dropping the guard.
+    #[derive(Clone, Copy, Debug)]
+    pub struct PublishSample {
+        pub acquire_us: f64,
+        pub hold_us: f64,
+    }
+
+    static RECORDING: AtomicBool = AtomicBool::new(false);
+    static SAMPLES: Mutex<Vec<PublishSample>> = Mutex::new(Vec::new());
+
+    #[inline]
+    pub(crate) fn is_recording() -> bool {
+        RECORDING.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn record_publish(acquire: Duration, hold: Duration) {
+        SAMPLES.lock().push(PublishSample {
+            acquire_us: acquire.as_secs_f64() * 1e6,
+            hold_us: hold.as_secs_f64() * 1e6,
+        });
+    }
+
+    /// Clears previous samples and starts recording every `Worker::publish` call.
+    pub fn start_publish_recording() {
+        let mut guard = SAMPLES.lock();
+        guard.clear();
+        if guard.capacity() < 4096 {
+            guard.reserve(4096);
+        }
+        drop(guard);
+        RECORDING.store(true, Ordering::Release);
+    }
+
+    /// Stops recording and returns all `Worker::publish` samples collected.
+    pub fn stop_publish_recording() -> Vec<PublishSample> {
+        RECORDING.store(false, Ordering::Release);
+        std::mem::take(&mut *SAMPLES.lock())
+    }
+}
+
+/// Safety margin kept free on disk beyond an immediate write size (64 MiB).
+pub const DISK_HEADROOM_MARGIN: u64 = 64 * 1024 * 1024;
+
+/// Returns `true` when the filesystem holding `path` (walking up to the
+/// nearest existing ancestor) has at least `need_bytes + DISK_HEADROOM_MARGIN`
+/// free, or when the OS cannot report free space for `path`.
+pub fn has_disk_headroom(path: &std::path::Path, need_bytes: u64) -> bool {
+    let mut cur = Some(path);
+    while let Some(p) = cur {
+        if p.exists() {
+            return match storage::free_bytes(p) {
+                Some(free) => free >= need_bytes.saturating_add(DISK_HEADROOM_MARGIN),
+                None => true,
+            };
+        }
+        cur = p.parent().filter(|parent| !parent.as_os_str().is_empty());
+    }
+    true
+}
 pub use import::ImportSetup;
 pub use lyrics::memory as lyrics_memory;
 pub use nikgob_sources::khinsider::PageBrowser;
@@ -274,9 +683,11 @@ struct Worker {
     prefs_writing: bool,
     /// The last write of the prefs failed (its error was said once).
     prefs_failing: bool,
+    prefs_saver: prefs_ops::PrefsSaver,
     prefs_path: Option<PathBuf>,
     settings_path: Option<PathBuf>,
     log_dir: Option<PathBuf>,
+    cache_dir: PathBuf,
     exported_rev: u64,
     last_export: Instant,
     /// Coalescing background userdata exporter (`prefs_ops::UserdataExporter`).
@@ -373,6 +784,8 @@ struct Worker {
     /// Where its models are downloaded.
     models_dir: Option<PathBuf>,
     align_was_playing: bool,
+    /// Session-only karaoke («Караоке») state and stem separation worker.
+    karaoke: stems::KaraokeState,
     /// New likes of a large import that wait for their wishlist items
     /// ([`Worker::wish_for_likes`]), and how many items they made so far.
     wishes_later: std::collections::VecDeque<(TrackId, nikgob_core::model::WishlistOrigin)>,
@@ -434,8 +847,8 @@ struct Worker {
     updater: update::Updater,
     /// Cloud backup worker for lossless FLAC masters ([`cloud_backup`]).
     cloud: cloud_backup::CloudBackupKeep,
-    /// Monotonic generation bumped on every user playback/route intent so stale
-    /// asynchronous sonic-route or open-link resolutions never hijack newer choices.
+    /// Monotonic generation bumped on every user playback intent so stale
+    /// asynchronous open-link resolutions never hijack newer choices.
     play_intent_gen: u64,
     /// Monotonic generation for Quick Connect TV pairing requests.
     tv_pair_gen: u64,
@@ -511,6 +924,8 @@ fn adds_to_queue(c: &Command) -> bool {
     )
 }
 
+pub(crate) type StemLink = Arc<dyn Fn(nikgob_view::StemOffloadJob) -> bool + Send + Sync>;
+
 enum Msg {
     Cmd(Command),
     Service(Box<dyn Service>),
@@ -528,6 +943,8 @@ enum Msg {
     /// The mesh service does the network part of playing on another device
     /// from now on.
     ConnectLink(connect::ConnectLink),
+    /// The mesh service handles karaoke stem offload jobs from now on.
+    StemLink(StemLink),
     Shutdown,
     /// The kind of device this runs on ([`Runtime::set_device_kind`]).
     DeviceKind(nikgob_view::MeshKind),
@@ -568,12 +985,33 @@ impl Worker {
         let same_audio = same_audio::SameAudioJob::new(internal.clone());
         let recs = recs::RecsState::new(internal.clone());
         let models_dir = config.import.as_ref().and_then(|i| i.models_dir.clone());
-        let updates_dir = config
-            .prefs_path
-            .as_ref()
-            .and_then(|p| p.parent())
-            .map(|p| p.join("updates"))
-            .unwrap_or_else(|| config.library_dir.join(".musiclib").join("updates"));
+        let data_dir = options
+            .data_dir
+            .clone()
+            .unwrap_or_else(|| config.library_dir.join(".musiclib"));
+        let cache_dir = options
+            .cache_dir
+            .clone()
+            .unwrap_or_else(|| data_dir.join("cache"));
+        let karaoke_models_dir = models_dir.clone().unwrap_or_else(|| data_dir.join("models"));
+        let updates_dir = cache_dir.join("updates");
+        let home_keep_path = if options.cache_dir.is_some() || config.prefs_path.is_some() {
+            Some(cache_dir.join("home.json"))
+        } else {
+            None
+        };
+        let stems_dir = cache_dir.join("stems");
+        if let Some(config_dir) = config.prefs_path.as_deref().and_then(std::path::Path::parent)
+            && config_dir != data_dir
+            && config_dir != cache_dir
+        {
+            migrate_legacy_config_caches(config_dir, &stems_dir, &updates_dir, home_keep_path.as_deref());
+        }
+        // Clean up any stale RustyPipe debug dump folder from earlier versions.
+        let stale_rp_reports = data_dir.join("youtube").join("rustypipe_reports");
+        if stale_rp_reports.is_dir() {
+            let _ = std::fs::remove_dir_all(&stale_rp_reports);
+        }
         let (upd_etag, upd_skipped) = update::load_updater_meta(&config.library);
         let updater = update::Updater::new(updates_dir, upd_etag, upd_skipped);
         let internal_tx = internal.clone();
@@ -593,6 +1031,9 @@ impl Worker {
         playback.set_volume(if saved.muted { 0.0 } else { volume });
         playback.configure(crossfade(&config.prefs), config.prefs.normalization);
         playback.set_equalizer(config.prefs.eq_on, config.prefs.eq_gains);
+        playback.set_vocal_level(1.0);
+        playback.set_vocal_solo(false);
+        let karaoke = stems::KaraokeState::new(stems_dir, karaoke_models_dir, internal_tx.clone());
         {
             // The versions chosen for tracks («Скорость»).
             let chosen: std::collections::HashMap<TrackId, nikgob_view::SpeedVariant> = config
@@ -612,6 +1053,7 @@ impl Worker {
             let enabled = st.prefs.speed_enabled;
             st.speeds = nikgob_view::TrackSpeeds { enabled, chosen: Arc::new(chosen) };
             st.speed_names = Arc::new(names);
+            st.karaoke = karaoke.view();
 
         }
         config.library.set_album_likes_tracks(config.prefs.album_like_tracks);
@@ -635,7 +1077,7 @@ impl Worker {
         let (later_tx, later_rx) = crossbeam_channel::unbounded();
         let mut res = Resolver::new(config.library.clone(), config.library_dir);
         res.notify_collages(later_tx.clone());
-        let home_build = home_build::HomeBuild::start(&res, config.prefs_path.as_deref());
+        let home_build = home_build::HomeBuild::start(&res, home_keep_path);
         let library_search = library_search::LibrarySearch::start(&res, later_tx.clone());
         let library_load = library_load::LibraryLoad::start(&res, later_tx.clone());
         Self {
@@ -685,9 +1127,11 @@ impl Worker {
             prefs_unsaved: false,
             prefs_writing: false,
             prefs_failing: false,
+            prefs_saver: prefs_ops::PrefsSaver::default(),
             prefs_path: config.prefs_path,
             settings_path: config.settings_path.clone(),
             log_dir: options.log_dir,
+            cache_dir,
             exported_rev: 0,
             last_export: Instant::now(),
             userdata_exporter: prefs_ops::UserdataExporter::default(),
@@ -735,6 +1179,7 @@ impl Worker {
             align: Default::default(),
             models_dir,
             align_was_playing: false,
+            karaoke,
             wishes_later: Default::default(),
             wishes_made: 0,
             internal_tx,
@@ -817,7 +1262,18 @@ impl Worker {
     }
 
     fn background_enrichment(&self) -> bool {
-        self.background_ready() && self.window_visible() && self.allow_bg_enrichment()
+        if self.autostart_deferred
+            || self.offline
+            || self.status == Status::Buffering
+            || !self.window_visible()
+        {
+            return false;
+        }
+        let s = self.state.read();
+        !s.network_offline
+            && !s.prefs.offline_mode
+            && !s.network_metered
+            && s.prefs.allow_bg_enrichment()
     }
 
     pub(crate) fn update_enrichment(&self) {
@@ -932,6 +1388,7 @@ impl Worker {
         }
         self.dislikes_load(false);
         self.discord_sync_prefs();
+        self.karaoke_startup();
         loop {
             // What this turn of the loop does, for [`SLOW_TURN`].
             self.turn = Turn::default();
@@ -945,6 +1402,10 @@ impl Worker {
             let track_settle_due = self
                 .track_settle
                 .map_or_else(crossbeam_channel::never, |(_, at)| crossbeam_channel::at(at));
+            let karaoke_poll_due = self
+                .karaoke
+                .poll_deadline()
+                .map_or_else(crossbeam_channel::never, crossbeam_channel::at);
             select! {
                 recv(transport_due) -> _ => {
                     self.turn.begin(|| "transport reconcile".to_owned());
@@ -953,6 +1414,10 @@ impl Worker {
                 recv(track_settle_due) -> _ => {
                     self.turn.begin(|| "track settle".to_owned());
                     self.run_track_settle();
+                },
+                recv(karaoke_poll_due) -> _ => {
+                    self.turn.begin(|| "karaoke buffer poll".to_owned());
+                    self.karaoke_poll_buffer();
                 },
                 recv(mesh_reload) -> _ => {
                     self.turn.begin(|| "mesh refresh".to_owned());
@@ -994,6 +1459,7 @@ impl Worker {
                     }
                     Ok(Msg::MeshLink(f)) => self.mesh.link = Some(f),
                     Ok(Msg::ConnectLink(f)) => self.connect.link = Some(f),
+                    Ok(Msg::StemLink(f)) => self.karaoke.set_stem_link(f),
                     Ok(Msg::MeshFlush(done)) => {
                         self.mesh_flush_now();
                         let _ = done.send(());
@@ -1090,6 +1556,7 @@ impl Worker {
         self.event_writer.flush();
         self.save_session(true);
         self.flush_prefs_now();
+        self.prefs_saver.shutdown();
         self.api_flush();
         self.mesh_flush();
         self.session_saved.flush();
@@ -1106,6 +1573,7 @@ impl Worker {
         self.quality.shutdown();
         self.same_audio.shutdown();
         self.align.shutdown();
+        self.karaoke.shutdown();
         self.discord.shutdown();
         self.event_writer.shutdown();
     }
@@ -1156,12 +1624,54 @@ impl Worker {
     /// resolver and files are never touched inside `f`).
     fn publish(&mut self, f: impl FnOnce(&mut ViewState)) {
         {
+            #[cfg(feature = "perf-bench")]
+            let record = bench_hooks::is_recording();
+            #[cfg(feature = "perf-bench")]
+            let t0 = record.then(Instant::now);
             let mut st = self.state.write();
+            #[cfg(feature = "perf-bench")]
+            let t_held = record.then(Instant::now);
             f(&mut st);
             self.revision += 1;
             st.revision = self.revision;
+            drop(st);
+            #[cfg(feature = "perf-bench")]
+            if let (Some(t0), Some(t_held)) = (t0, t_held) {
+                let hold = t_held.elapsed();
+                let acquire = t_held.saturating_duration_since(t0);
+                bench_hooks::record_publish(acquire, hold);
+            }
         }
         (self.wake)();
+    }
+
+    /// Applies a lightweight playback-clock-only update (`position`/`at`/`rate`)
+    /// under the write lock without bumping `st.revision`, so UI caches keyed on
+    /// `state.revision` (Home, Library albums, pinned covers, prefetch keys) are
+    /// never invalidated by periodic position ticks. Only wakes the UI when
+    /// `wake` is true (skipped while paused or hidden/cloaked).
+    pub(crate) fn publish_clock_only(&mut self, f: impl FnOnce(&mut ViewState), wake: bool) {
+        {
+            #[cfg(feature = "perf-bench")]
+            let record = bench_hooks::is_recording();
+            #[cfg(feature = "perf-bench")]
+            let t0 = record.then(Instant::now);
+            let mut st = self.state.write();
+            #[cfg(feature = "perf-bench")]
+            let t_held = record.then(Instant::now);
+            f(&mut st);
+            st.clock_revision = st.clock_revision.wrapping_add(1);
+            drop(st);
+            #[cfg(feature = "perf-bench")]
+            if let (Some(t0), Some(t_held)) = (t0, t_held) {
+                let hold = t_held.elapsed();
+                let acquire = t_held.saturating_duration_since(t0);
+                bench_hooks::record_publish(acquire, hold);
+            }
+        }
+        if wake {
+            (self.wake)();
+        }
     }
 
     pub(crate) fn locale(&self) -> nikgob_core::i18n::Locale {
@@ -1320,6 +1830,52 @@ fn speed_name(lib: &Library, track: TrackId) -> Option<nikgob_view::DislikedTrac
 
 fn crossfade(p: &nikgob_view::Prefs) -> Option<Duration> {
     (p.crossfade_s > 0.0).then(|| Duration::from_secs_f32(p.crossfade_s))
+}
+
+/// One-time best-effort migration of caches that older versions accidentally
+/// wrote inside `config/` (`config/cache/stems`, `config/updates`, `config/home.json`).
+fn migrate_legacy_config_caches(
+    config_dir: &std::path::Path,
+    new_stems_dir: &std::path::Path,
+    new_updates_dir: &std::path::Path,
+    new_home_path: Option<&std::path::Path>,
+) {
+    let old_stems = config_dir.join("cache").join("stems");
+    if old_stems != new_stems_dir && old_stems.is_dir() {
+        if !new_stems_dir.exists() {
+            if let Some(parent) = new_stems_dir.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            if let Err(e) = std::fs::rename(&old_stems, new_stems_dir) {
+                log::debug!("cache migration: could not move {} -> {}: {e}", old_stems.display(), new_stems_dir.display());
+            }
+        }
+        let _ = std::fs::remove_dir(config_dir.join("cache"));
+    }
+    let old_updates = config_dir.join("updates");
+    if old_updates != new_updates_dir && old_updates.is_dir() && !new_updates_dir.exists() {
+        if let Some(parent) = new_updates_dir.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::rename(&old_updates, new_updates_dir);
+    }
+    let old_home = config_dir.join("home.json");
+    if let Some(new_home) = new_home_path
+        && old_home != new_home
+        && old_home.is_file()
+    {
+        if !new_home.exists() {
+            if let Some(parent) = new_home.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            if std::fs::rename(&old_home, new_home).is_err() {
+                let _ = std::fs::remove_file(&old_home);
+            }
+        } else {
+            let _ = std::fs::remove_file(&old_home);
+        }
+        let _ = std::fs::remove_file(config_dir.join("home.json.tmp"));
+    }
 }
 
 /// Which tracks the library lists ([`nikgob_view::Prefs::library_only_downloaded`]).

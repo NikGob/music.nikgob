@@ -60,8 +60,9 @@ impl Equalizer {
         )
         .clamp(0.0, 1.0);
         // Out of sight (a row below the window) it asks for no frames.
+        // Max sine frequency is ~2.2 Hz, so 30 Hz stays smooth without waking 144 Hz monitors.
         if live && ui.is_rect_visible(rect) {
-            ctx.request_repaint();
+            ctx.request_repaint_after(std::time::Duration::from_millis(33));
         }
         let t = anim::now(ctx) as f32;
         let n = REST.len() as f32;

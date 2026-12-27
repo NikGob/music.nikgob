@@ -1368,19 +1368,26 @@ impl Worker {
     }
 
     fn wish_inspect(&mut self, id: WishlistId, offer: Offer, payload: TorrentPayload) {
-        let tx = self.streaming.internal.clone();
-        self.with_client(Box::new(move |w, c| {
-            let Some(svc) = &w.import else { return };
-            svc.spawn(async move {
-                let result = c.inspect(payload.clone()).await.map_err(|e| e.to_string());
-                let _ = tx.send(crate::import::Internal::Stream(Msg::Wish(WishMsg::Inspected {
-                    item: id,
-                    offer: Box::new(offer),
-                    payload,
-                    result,
-                })));
-            });
-        }));
+        #[cfg(feature = "downloads")]
+        {
+            let tx = self.streaming.internal.clone();
+            self.with_client(Box::new(move |w, c| {
+                let Some(svc) = &w.import else { return };
+                svc.spawn(async move {
+                    let result = c.inspect(payload.clone()).await.map_err(|e| e.to_string());
+                    let _ = tx.send(crate::import::Internal::Stream(Msg::Wish(WishMsg::Inspected {
+                        item: id,
+                        offer: Box::new(offer),
+                        payload,
+                        result,
+                    })));
+                });
+            }));
+        }
+        #[cfg(not(feature = "downloads"))]
+        {
+            let _ = (id, offer, payload);
+        }
     }
 
     fn wish_inspected(
@@ -1388,7 +1395,7 @@ impl Worker {
         id: WishlistId,
         offer: Offer,
         payload: TorrentPayload,
-        result: Result<nikgob_torrent::TorrentMeta, String>,
+        result: Result<crate::torrents::TorrentMeta, String>,
     ) {
         let Some(item) = self.lib.get_wishlist_item(id).ok().flatten() else { return };
         if matches!(item.status, WishlistStatus::Dismissed | WishlistStatus::Done) {

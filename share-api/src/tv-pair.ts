@@ -1,9 +1,13 @@
 import { randomBytes, randomInt, timingSafeEqual } from 'node:crypto';
+import { isIPv4 } from 'node:net';
+import { expandIpv6Hextets } from './ratelimit.js';
 
 export const MAX_TV_PAIR_SESSIONS = 2_000;
 export const TV_PAIR_PENDING_TTL_MS = 5 * 60 * 1000;
 export const TV_PAIR_APPROVED_TTL_MS = 60 * 1000;
 export const MAX_TV_PAIR_BODY_BYTES = 4 * 1024;
+export const MAX_TV_PAIR_CODE_ATTEMPTS = 5;
+export const MAX_TV_PAIR_POLL_FAILURES = 5;
 export const TV_PAIR_SLOTS = ['pc', 'pi', 'phone'] as const;
 export type TvPairSlot = (typeof TV_PAIR_SLOTS)[number];
 
@@ -35,12 +39,17 @@ interface TvPairSession {
 	createdAt: number;
 	expiresAt: number;
 	payload?: TvPairApprovedPayload;
+	infoAttempts: number;
+	failedApproveAttempts: number;
+	pollFailures: number;
 }
 
 export interface TvPairStoreOptions {
 	maxSessions?: number;
 	pendingTtlMs?: number;
 	approvedTtlMs?: number;
+	maxCodeAttempts?: number;
+	maxPollFailures?: number;
 	now?: () => number;
 }
 
@@ -50,16 +59,16 @@ export type TvPairStartResult =
 
 export type TvPairInfoResult =
 	| { ok: true; valid: true; device: string; expires_in: number }
-	| { ok: false; status: 404; error: string };
+	| { ok: false; status: 404 | 429; error: string };
 
 export type TvPairApproveResult =
 	| { ok: true }
-	| { ok: false; status: 400 | 404 | 409; error: string };
+	| { ok: false; status: 400 | 404 | 409 | 429; error: string };
 
 export type TvPairPollResult =
 	| { ok: true; status: 'pending'; expires_in: number }
 	| ({ ok: true; status: 'approved' } & TvPairApprovedPayload)
-	| { ok: false; status: 400 | 403; error: string }
+	| { ok: false; status: 400 | 403 | 429; error: string }
 	| { ok: false; status: 404; body: { status: 'expired' } };
 
 function constantTimeEquals(a: string, b: string): boolean {
@@ -83,20 +92,43 @@ function sanitizeShortText(raw: unknown, fallback: string, maxLen = 64): string 
 	return cleaned.slice(0, maxLen);
 }
 
+function validDomain(name: string): boolean {
+	const labels = name.split('.');
+	return labels.length > 1 && labels.every((label) => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label));
+}
+
 export function validatePairHost(raw: unknown): string | null {
-	if (typeof raw !== 'string') return null;
-	if (CONTROL_CHARS_RE.test(raw)) return null;
-	const trimmed = raw.trim();
-	if (!trimmed || trimmed.length > 256 || CONTROL_OR_SPACE_RE.test(trimmed)) return null;
+	if (typeof raw !== 'string' || raw.length > 256 || CONTROL_OR_SPACE_RE.test(raw)) return null;
+	// Reject userinfo, escapes and paths before URL can normalize them away.
+	const authority = /^https?:\/\/(\[[a-f\d:.]+\]|[a-z\d.-]+)(?::\d{1,5})?\/?$/i.exec(raw);
+	if (!authority) return null;
 	let parsed: URL;
 	try {
-		parsed = new URL(trimmed);
+		parsed = new URL(raw);
 	} catch {
 		return null;
 	}
-	if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
-	if (!parsed.hostname || parsed.username || parsed.password) return null;
-	return trimmed.replace(/\/+$/, '');
+	if (parsed.port === '0') return null;
+	const host = parsed.hostname;
+	if (isIPv4(host)) {
+		// Exclude alternate numeric forms such as octal or abbreviated addresses.
+		if (host !== authority[1]) return null;
+		const [a, b] = host.split('.').map(Number);
+		const lan = a === 10 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168);
+		return lan ? parsed.origin : null;
+	}
+	if (host.startsWith('[')) {
+		const [first] = expandIpv6Hextets(host.slice(1, -1));
+		return (first & 0xfe00) === 0xfc00 ? parsed.origin : null;
+	}
+	if (!validDomain(host) || host.endsWith('.localhost')) return null;
+	if (/\.(?:local|lan|home|home\.arpa)$/.test(host)) return parsed.origin;
+	if (parsed.protocol !== 'https:') return null;
+	for (const entry of (process.env.TV_PAIR_ALLOWED_HOST_DOMAINS ?? '').split(',')) {
+		const domain = entry.trim().toLowerCase().replace(/^\./, '');
+		if (validDomain(domain) && (host === domain || host.endsWith('.' + domain))) return parsed.origin;
+	}
+	return null;
 }
 
 export function validatePairToken(raw: unknown): string | null {
@@ -108,6 +140,21 @@ export function validatePairToken(raw: unknown): string | null {
 	return trimmed;
 }
 
+export function validatePairStart(input: unknown): { ok: true; device: string } | { ok: false; status: 400; error: string } {
+	if (input === undefined) return { ok: true, device: DEFAULT_DEVICE_NAME };
+	if (!input || typeof input !== 'object' || Array.isArray(input)) {
+		return { ok: false, status: 400, error: 'Invalid request body' };
+	}
+	const device = (input as Record<string, unknown>).device;
+	if (device == null) return { ok: true, device: DEFAULT_DEVICE_NAME };
+	if (typeof device !== 'string' || CONTROL_CHARS_RE.test(device)) {
+		return { ok: false, status: 400, error: 'Invalid device name' };
+	}
+	return { ok: true, device: device.trim().slice(0, 64) || DEFAULT_DEVICE_NAME };
+}
+
+const CODE_LOCKED = { ok: false, status: 429, error: 'Too many attempts for this code' } as const;
+
 export class TvPairStore {
 	private readonly byId = new Map<string, TvPairSession>();
 	private readonly byCode = new Map<string, TvPairSession>();
@@ -115,17 +162,26 @@ export class TvPairStore {
 	private readonly pendingTtlMs: number;
 	private readonly approvedTtlMs: number;
 	private readonly now: () => number;
+	private readonly maxCodeAttempts: number;
+	private readonly maxPollFailures: number;
+	private readonly lockedCodes = new Map<string, number>();
 
 	constructor(options: TvPairStoreOptions = {}) {
 		this.maxSessions = Math.max(1, options.maxSessions ?? MAX_TV_PAIR_SESSIONS);
 		this.pendingTtlMs = Math.max(1_000, options.pendingTtlMs ?? TV_PAIR_PENDING_TTL_MS);
 		this.approvedTtlMs = Math.max(1_000, options.approvedTtlMs ?? TV_PAIR_APPROVED_TTL_MS);
 		this.now = options.now ?? (() => Date.now());
+		this.maxCodeAttempts = Math.max(1, options.maxCodeAttempts ?? MAX_TV_PAIR_CODE_ATTEMPTS);
+		this.maxPollFailures = Math.max(1, options.maxPollFailures ?? MAX_TV_PAIR_POLL_FAILURES);
 	}
 
 	get size(): number {
 		this.pruneExpired();
 		return this.byId.size;
+	}
+
+	get capacity(): number {
+		return this.maxSessions;
 	}
 
 	private deleteSession(session: TvPairSession): void {
@@ -146,26 +202,30 @@ export class TvPairStore {
 				removed++;
 			}
 		}
+		for (const [code, expiresAt] of this.lockedCodes) {
+			if (expiresAt <= ts) this.lockedCodes.delete(code);
+		}
 		return removed;
 	}
 
-	start(input?: unknown): TvPairStartResult {
-		this.pruneExpired();
+	private isLocked(code: string): boolean {
+		return (this.lockedCodes.get(code) ?? 0) > this.now();
+	}
 
-		let device = DEFAULT_DEVICE_NAME;
-		if (input !== undefined && input !== null) {
-			if (typeof input !== 'object' || Array.isArray(input)) {
-				return { ok: false, status: 400, error: 'Invalid request body' };
-			}
-			const rec = input as Record<string, unknown>;
-			if (rec.device !== undefined && rec.device !== null) {
-				if (typeof rec.device !== 'string' || CONTROL_CHARS_RE.test(rec.device)) {
-					return { ok: false, status: 400, error: 'Invalid device name' };
-				}
-				const cleaned = rec.device.trim().slice(0, 64);
-				if (cleaned) device = cleaned;
-			}
+	private lockCode(session: TvPairSession): typeof CODE_LOCKED {
+		if (this.lockedCodes.size >= this.maxSessions * 2) {
+			const oldest = this.lockedCodes.keys().next().value;
+			if (oldest !== undefined) this.lockedCodes.delete(oldest);
 		}
+		this.lockedCodes.set(session.code, session.expiresAt);
+		this.deleteSession(session);
+		return CODE_LOCKED;
+	}
+
+	start(input?: unknown): TvPairStartResult {
+		const validated = validatePairStart(input);
+		if (!validated.ok) return validated;
+		this.pruneExpired();
 
 		if (this.byId.size >= this.maxSessions) {
 			return { ok: false, status: 503, error: 'Too many active pairing sessions' };
@@ -174,7 +234,7 @@ export class TvPairStore {
 		let code = '';
 		for (let attempt = 0; attempt < 32; attempt++) {
 			const candidate = randomInt(0, 1_000_000).toString().padStart(6, '0');
-			if (!this.byCode.has(candidate)) {
+			if (!this.byCode.has(candidate) && !this.lockedCodes.has(candidate)) {
 				code = candidate;
 				break;
 			}
@@ -201,10 +261,13 @@ export class TvPairStore {
 			code,
 			pairId,
 			pollSecret,
-			device,
+			device: validated.device,
 			status: 'pending',
 			createdAt: ts,
-			expiresAt: ts + this.pendingTtlMs
+			expiresAt: ts + this.pendingTtlMs,
+			infoAttempts: 0,
+			failedApproveAttempts: 0,
+			pollFailures: 0
 		};
 
 		this.byId.set(pairId, session);
@@ -224,6 +287,7 @@ export class TvPairStore {
 		if (!code) {
 			return { ok: false, status: 404, error: 'Code not found or expired' };
 		}
+		if (this.isLocked(code)) return CODE_LOCKED;
 		const session = this.byCode.get(code);
 		const ts = this.now();
 		if (!session || session.expiresAt <= ts) {
@@ -233,6 +297,7 @@ export class TvPairStore {
 		if (session.status !== 'pending') {
 			return { ok: false, status: 404, error: 'Code not found or expired' };
 		}
+		if (++session.infoAttempts > this.maxCodeAttempts) return this.lockCode(session);
 		return {
 			ok: true,
 			valid: true,
@@ -246,42 +311,33 @@ export class TvPairStore {
 			return { ok: false, status: 400, error: 'Invalid request body' };
 		}
 		const rec = input as Record<string, unknown>;
-
 		const code = normalizePairCode(rec.code);
-		if (!code) {
-			return { ok: false, status: 400, error: 'Invalid pairing code' };
+		if (!code) return { ok: false, status: 400, error: 'Invalid pairing code' };
+		if (this.isLocked(code)) return CODE_LOCKED;
+		const session = this.byCode.get(code);
+		const ts = this.now();
+		if (!session || session.expiresAt <= ts) {
+			if (session) this.deleteSession(session);
+			return { ok: false, status: 404, error: 'Code not found or expired' };
 		}
+		if (session.status !== 'pending') return { ok: false, status: 409, error: 'Code already approved' };
 
+		const failure = (error: string): TvPairApproveResult => {
+			if (++session.failedApproveAttempts >= this.maxCodeAttempts) return this.lockCode(session);
+			return { ok: false, status: 400, error };
+		};
 		const host = validatePairHost(rec.host);
-		if (!host) {
-			return { ok: false, status: 400, error: 'Invalid host URL' };
-		}
-
+		if (!host) return failure('Invalid host URL');
 		const token = validatePairToken(rec.token);
-		if (!token) {
-			return { ok: false, status: 400, error: 'Invalid guest token' };
+		if (!token) return failure('Invalid guest token');
+		const slot = rec.slot ?? 'pc';
+		if (typeof slot !== 'string' || !(TV_PAIR_SLOTS as readonly string[]).includes(slot)) {
+			return failure('Invalid device slot');
 		}
-
-		let slot: TvPairSlot = 'pc';
-		if (rec.slot !== undefined && rec.slot !== null) {
-			if (typeof rec.slot !== 'string' || !(TV_PAIR_SLOTS as readonly string[]).includes(rec.slot)) {
-				return { ok: false, status: 400, error: 'Invalid device slot' };
-			}
-			slot = rec.slot as TvPairSlot;
-		}
-
 		const label = sanitizeShortText(rec.label, '', 64);
-		if (label === null) {
-			return { ok: false, status: 400, error: 'Invalid label' };
-		}
-
-		let remote = false;
-		if (rec.remote !== undefined && rec.remote !== null) {
-			if (typeof rec.remote !== 'boolean') {
-				return { ok: false, status: 400, error: 'Invalid remote flag' };
-			}
-			remote = rec.remote;
-		}
+		if (label === null) return failure('Invalid label');
+		const remote = rec.remote ?? false;
+		if (typeof remote !== 'boolean') return failure('Invalid remote flag');
 
 		let hosts: TvPairHostEntry[] | undefined;
 		if (Array.isArray(rec.hosts)) {
@@ -295,27 +351,14 @@ export class TvPairStore {
 					typeof hrec.slot === 'string' && (TV_PAIR_SLOTS as readonly string[]).includes(hrec.slot)
 						? (hrec.slot as TvPairSlot)
 						: 'pc';
-				const hl = sanitizeShortText(hrec.label, '', 64) ?? '';
-				parsed.push({ host: h, label: hl, slot: hs });
+				parsed.push({ host: h, label: sanitizeShortText(hrec.label, '', 64) ?? '', slot: hs });
 			}
-			if (parsed.length > 0) hosts = parsed;
-		}
-
-		const session = this.byCode.get(code);
-		const ts = this.now();
-		if (!session || session.expiresAt <= ts) {
-			if (session) this.deleteSession(session);
-			return { ok: false, status: 404, error: 'Code not found or expired' };
-		}
-
-		if (session.status !== 'pending') {
-			return { ok: false, status: 409, error: 'Code already approved' };
+			if (parsed.length) hosts = parsed;
 		}
 
 		session.status = 'approved';
-		session.payload = hosts ? { host, hosts, token, label, slot, remote } : { host, token, label, slot, remote };
+		session.payload = { host, ...(hosts && { hosts }), token, label, slot: slot as TvPairSlot, remote };
 		session.expiresAt = ts + this.approvedTtlMs;
-
 		return { ok: true };
 	}
 
@@ -339,6 +382,11 @@ export class TvPairStore {
 		}
 
 		if (!constantTimeEquals(pollSecret, session.pollSecret)) {
+			session.pollFailures++;
+			if (session.pollFailures >= this.maxPollFailures) {
+				this.deleteSession(session);
+				return { ok: false, status: 429, error: 'Too many invalid poll attempts' };
+			}
 			return { ok: false, status: 403, error: 'Invalid poll secret' };
 		}
 

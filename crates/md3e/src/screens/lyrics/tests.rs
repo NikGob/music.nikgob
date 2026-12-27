@@ -2240,7 +2240,10 @@
             for size in 10..40 {
                 timing_of(ctx, &l, &fixed_layout(painter, &l.text, size as f32), look, pace, size as f32);
             }
-            let count = ctx.data_mut(|d| d.get_temp_mut_or_default::<Timings>(egui::Id::new("lyrics-timings")).0.len());
+            let count = ctx.data(|d| {
+                d.get_temp::<Arc<Timings>>(egui::Id::new("lyrics-timings"))
+                    .map_or(0, |t| t.0.len())
+            });
             assert_eq!(count, TIMINGS);
             assert!(timing_of(ctx, &line(1.0, None, "no words"), &g, look, pace, 26.0).is_none());
         });

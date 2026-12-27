@@ -1,8 +1,183 @@
+use std::io::Write as _;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 
 use super::*;
+
+static PREFS_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+struct PrefsWriteReq {
+    seq: u64,
+    path: PathBuf,
+    prefs: nikgob_view::Prefs,
+    say: bool,
+    notify: Option<Sender<Later>>,
+    sync_done: Option<Sender<std::io::Result<()>>>,
+}
+
+#[derive(Default)]
+struct PrefsSaverState {
+    pending: Option<PrefsWriteReq>,
+    shutdown: bool,
+}
+
+struct PrefsSaverShared {
+    state: Mutex<PrefsSaverState>,
+    cv: Condvar,
+}
+
+/// Single-threaded coalescing writer for `prefs.json`: guarantees that async
+/// saves and shutdown `flush_prefs_now()` never race on the same temp file or
+/// overwrite newer settings with a stale snapshot.
+#[derive(Default)]
+pub(crate) struct PrefsSaver {
+    shared: Option<Arc<PrefsSaverShared>>,
+    handle: Option<std::thread::JoinHandle<()>>,
+    seq: u64,
+}
+
+impl PrefsSaver {
+    fn ensure_started(&mut self) -> Option<&Arc<PrefsSaverShared>> {
+        if self.shared.is_none() {
+            let shared = Arc::new(PrefsSaverShared {
+                state: Mutex::new(PrefsSaverState::default()),
+                cv: Condvar::new(),
+            });
+            let bg = Arc::clone(&shared);
+            match std::thread::Builder::new()
+                .name("nikgob-prefs-saver".into())
+                .spawn(move || prefs_writer_loop(bg))
+            {
+                Ok(h) => {
+                    self.shared = Some(shared);
+                    self.handle = Some(h);
+                }
+                Err(e) => {
+                    log::warn!("prefs saver: failed to spawn background thread: {e}");
+                    return None;
+                }
+            }
+        }
+        self.shared.as_ref()
+    }
+
+    pub(crate) fn enqueue_async(
+        &mut self,
+        path: PathBuf,
+        prefs: nikgob_view::Prefs,
+        say: bool,
+        later: Sender<Later>,
+    ) -> Result<u64, (PathBuf, nikgob_view::Prefs)> {
+        let Some(shared) = self.ensure_started().cloned() else {
+            return Err((path, prefs));
+        };
+        self.seq = self.seq.wrapping_add(1).max(1);
+        let seq = self.seq;
+        let mut st = shared.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if st.shutdown {
+            return Err((path, prefs));
+        }
+        // Preserve any prior synchronous waiter if one somehow existed; coalesce
+        // all async snapshots so only the newest state is written.
+        let prev_sync = st.pending.take().and_then(|p| p.sync_done);
+        st.pending = Some(PrefsWriteReq {
+            seq,
+            path,
+            prefs,
+            say,
+            notify: Some(later),
+            sync_done: prev_sync,
+        });
+        shared.cv.notify_one();
+        Ok(seq)
+    }
+
+    pub(crate) fn flush_now(&mut self, path: PathBuf, prefs: nikgob_view::Prefs) -> std::io::Result<()> {
+        let Some(shared) = self.shared.as_ref() else {
+            return write_prefs(&path, &prefs);
+        };
+        self.seq = self.seq.wrapping_add(1).max(1);
+        let seq = self.seq;
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        {
+            let mut st = shared.state.lock().unwrap_or_else(PoisonError::into_inner);
+            if st.shutdown {
+                drop(st);
+                return write_prefs(&path, &prefs);
+            }
+            st.pending = Some(PrefsWriteReq {
+                seq,
+                path,
+                prefs,
+                say: false,
+                notify: None,
+                sync_done: Some(tx),
+            });
+            shared.cv.notify_one();
+        }
+        match rx.recv() {
+            Ok(res) => res,
+            Err(_) => Err(std::io::Error::other("prefs writer thread stopped unexpectedly")),
+        }
+    }
+
+    pub(crate) fn shutdown(&mut self) {
+        if let Some(shared) = self.shared.take() {
+            {
+                let mut st = shared.state.lock().unwrap_or_else(PoisonError::into_inner);
+                st.shutdown = true;
+                shared.cv.notify_all();
+            }
+            if let Some(h) = self.handle.take() {
+                let _ = h.join();
+            }
+        }
+    }
+}
+
+impl Drop for PrefsSaver {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+fn prefs_writer_loop(shared: Arc<PrefsSaverShared>) {
+    loop {
+        let req = {
+            let mut st = shared.state.lock().unwrap_or_else(PoisonError::into_inner);
+            loop {
+                if let Some(req) = st.pending.take() {
+                    break req;
+                }
+                if st.shutdown {
+                    return;
+                }
+                st = shared.cv.wait(st).unwrap_or_else(PoisonError::into_inner);
+            }
+        };
+        let res = write_prefs(&req.path, &req.prefs);
+        if let Some(done) = req.sync_done {
+            let _ = done.send(res);
+        } else if let Some(tx) = req.notify {
+            let seq = req.seq;
+            let path = req.path;
+            let say = req.say;
+            let _ = tx.send(Later::new("save prefs", move |w| {
+                w.on_prefs_written(seq, &path, res, say);
+            }));
+        }
+    }
+}
+
+fn safe_settings_err(e: &nikgob_core::settings::SettingsError) -> String {
+    match e {
+        nikgob_core::settings::SettingsError::Parse { path, .. } => {
+            format!("invalid settings file {} (TOML parse error)", path.display())
+        }
+        other => other.to_string(),
+    }
+}
 
 #[derive(Clone)]
 struct ExportReq {
@@ -242,6 +417,7 @@ impl Worker {
     /// sets going.
     pub(crate) fn set_prefs(&mut self, mut p: Box<nikgob_view::Prefs>) {
         let old = self.state.read().prefs.clone();
+        p.karaoke_cache_mb = nikgob_view::clamp_karaoke_cache_mb(p.karaoke_cache_mb);
         if p.masters_dir.as_os_str().is_empty() && !old.masters_dir.as_os_str().is_empty() {
             p.masters_dir = old.masters_dir.clone();
         }
@@ -268,10 +444,13 @@ impl Worker {
         if !self.stream_only_downloads {
             self.torrent_prefs(&p);
         }
+        let next_prefs = *p.clone();
+        let mut old_prefs = None;
         self.publish(|s| {
-            s.prefs = *p.clone();
+            old_prefs = Some(std::mem::replace(&mut s.prefs, next_prefs));
             s.speeds.enabled = speed_enabled;
         });
+        drop(old_prefs);
         if old.normalization_mode != p.normalization_mode {
             self.refresh_playing_gain();
             self.preload_next();
@@ -384,8 +563,21 @@ impl Worker {
                 self.wish_tick();
             }
         }
-        if old.stream_cache_mb != p.stream_cache_mb {
+        if old.stream_cache_mb != p.stream_cache_mb
+            || old.service_enabled(nikgob_core::streaming::Service::Youtube)
+                != p.service_enabled(nikgob_core::streaming::Service::Youtube)
+            || old.service_enabled(nikgob_core::streaming::Service::Spotify)
+                != p.service_enabled(nikgob_core::streaming::Service::Spotify)
+        {
             self.apply_stream_cache();
+        }
+        if old.karaoke_cache_mb != p.karaoke_cache_mb {
+            self.karaoke_budget_changed(p.karaoke_cache_mb);
+        }
+        let karaoke_model_changed = old.karaoke_model != p.karaoke_model;
+        let karaoke_gpu_changed = old.lyrics_gpu != p.lyrics_gpu;
+        if karaoke_model_changed || karaoke_gpu_changed {
+            self.karaoke_prefs_changed(karaoke_model_changed, karaoke_gpu_changed);
         }
         if old.allow_bg_enrichment() != p.allow_bg_enrichment() && self.allow_bg_enrichment() {
             self.start_enrich();
@@ -611,31 +803,56 @@ fn source_defaults() -> nikgob_sources::config::Defaults<'static> {
     }
 }
 
-/// Opens `path` with the system editor (a folder opener on Windows selects
-/// the file when it has no editor of its own). A test never launches one.
+/// Opens `path` with the system editor without invoking a command shell.
+/// A test never launches one.
 fn open_file(path: &std::path::Path) -> std::io::Result<()> {
     if cfg!(test) {
         log::info!("sources.toml: not opened from a test ({})", path.display());
         return Ok(());
     }
-    let mut cmd = if cfg!(windows) {
-        let mut c = std::process::Command::new("cmd");
-        c.arg("/C").arg("start").arg("").arg(path);
-        c
-    } else {
+    #[cfg(windows)]
+    {
+        open_file_windows(path)
+    }
+    #[cfg(not(windows))]
+    {
         let mut c = std::process::Command::new("xdg-open");
         c.arg(path);
-        c
+        let child = c.spawn()?;
+        let _ = std::thread::Builder::new().name("opener".into()).spawn(move || {
+            let mut child = child;
+            let _ = child.wait();
+        });
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn open_file_windows(path: &std::path::Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::UI::Shell::ShellExecuteW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+    let verb: Vec<u16> = "open".encode_utf16().chain(std::iter::once(0)).collect();
+    let target: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    // SAFETY: `verb` and `target` are valid NUL-terminated UTF-16 buffers alive
+    // throughout the call; null pointers are documented defaults for optional params.
+    let rc = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            verb.as_ptr(),
+            target.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        )
     };
-    let child = cmd.spawn()?;
-    #[cfg(unix)]
-    let _ = std::thread::Builder::new().name("opener".into()).spawn(move || {
-        let mut child = child;
-        let _ = child.wait();
-    });
-    #[cfg(not(unix))]
-    drop(child);
-    Ok(())
+    if (rc as usize) > 32 {
+        Ok(())
+    } else {
+        Err(std::io::Error::other(format!("ShellExecuteW failed with code {}", rc as usize)))
+    }
 }
 
 impl Worker {
@@ -651,7 +868,7 @@ impl Worker {
         let mut settings = match nikgob_core::settings::Settings::load(&path) {
             Ok(s) => s,
             Err(e) => {
-                log::error!("loading settings: {e}");
+                log::error!("loading settings: {}", safe_settings_err(&e));
                 self.toast_err(err.settings_unreadable, None);
                 return;
             }
@@ -703,7 +920,7 @@ impl Worker {
         let mut settings = match nikgob_core::settings::Settings::load(&path) {
             Ok(s) => s,
             Err(e) => {
-                log::error!("loading settings: {e}");
+                log::error!("loading settings: {}", safe_settings_err(&e));
                 self.toast_err(err.settings_unreadable, None);
                 return;
             }
@@ -782,7 +999,7 @@ impl Worker {
         let mut settings = match nikgob_core::settings::Settings::load(&path) {
             Ok(s) => s,
             Err(e) => {
-                log::error!("loading settings: {e}");
+                log::error!("loading settings: {}", safe_settings_err(&e));
                 self.toast_err(err.settings_unreadable, None);
                 return None;
             }
@@ -815,14 +1032,23 @@ fn metadata_config(m: &nikgob_core::settings::MetadataSettings) -> MetadataConfi
     cfg
 }
 
-/// Puts `prefs` at `path` through a temporary file.
+/// Writes `prefs` to `path` atomically through a unique `.tmp` + `sync_all()` + `rename`.
 fn write_prefs(path: &std::path::Path, prefs: &nikgob_view::Prefs) -> std::io::Result<()> {
     let json = serde_json::to_vec_pretty(prefs).map_err(std::io::Error::other)?;
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, json)?;
-    std::fs::rename(&tmp, path).inspect_err(|_| {
+    let seq = PREFS_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let stem = path.file_name().and_then(|n| n.to_str()).unwrap_or("prefs.json");
+    let tmp = path.with_file_name(format!(".{stem}.{}.{seq}.tmp", std::process::id()));
+    let write_res = (|| -> std::io::Result<()> {
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(&json)?;
+        f.sync_all()?;
+        drop(f);
+        std::fs::rename(&tmp, path)
+    })();
+    if write_res.is_err() {
         let _ = std::fs::remove_file(&tmp);
-    })
+    }
+    write_res
 }
 
 impl Worker {
@@ -837,30 +1063,30 @@ impl Worker {
             self.prefs_unsaved = false;
             return;
         };
-        if self.prefs_writing {
-            self.prefs_unsaved = true;
-            return;
-        }
-        self.prefs_writing = true;
-        self.prefs_unsaved = false;
         let prefs = self.state.read().prefs.clone();
-        let tx = self.later_tx.clone();
-        self.streaming.rt.spawn_blocking(move || {
-            let res = write_prefs(&path, &prefs);
-            let _ = tx.send(Later::new("save prefs", move |w| {
-                w.on_prefs_written(&path, res, say);
-            }));
-        });
+        match self.prefs_saver.enqueue_async(path, prefs, say, self.later_tx.clone()) {
+            Ok(_seq) => {
+                self.prefs_writing = true;
+                self.prefs_unsaved = false;
+            }
+            Err((path, prefs)) => {
+                // Fallback synchronously only if OS thread creation fails.
+                let res = write_prefs(&path, &prefs);
+                self.on_prefs_written(self.prefs_saver.seq, &path, res, say);
+            }
+        }
     }
 
-    fn on_prefs_written(&mut self, path: &std::path::Path, res: std::io::Result<()>, say: bool) {
-        self.prefs_writing = false;
+    fn on_prefs_written(&mut self, seq: u64, path: &std::path::Path, res: std::io::Result<()>, say: bool) {
+        if seq == self.prefs_saver.seq {
+            self.prefs_writing = false;
+        }
         match res {
             Ok(()) => {
                 if std::mem::take(&mut self.prefs_failing) {
                     log::info!("{} written again", path.display());
                 }
-                if self.prefs_unsaved {
+                if self.prefs_unsaved && !self.prefs_writing {
                     self.save_prefs_async(true);
                 }
             }
@@ -879,16 +1105,18 @@ impl Worker {
         }
     }
 
-    /// Writes the prefs synchronously (used on shutdown flush and tests):
-    /// done, nothing left to write; failed, written again later, the error
-    /// said when `say`. True when written.
+    /// Writes the prefs synchronously through the single coalescing writer
+    /// (used on shutdown flush and tests): done, nothing left to write;
+    /// failed, written again later, the error said when `say`. True when written.
     pub(crate) fn write_prefs_now(&mut self, say: bool) -> bool {
         let Some(path) = self.prefs_path.clone() else {
             self.prefs_unsaved = false;
             return true;
         };
         let prefs = self.state.read().prefs.clone();
-        match write_prefs(&path, &prefs) {
+        let res = self.prefs_saver.flush_now(path.clone(), prefs);
+        self.prefs_writing = false;
+        match res {
             Ok(()) => {
                 if std::mem::take(&mut self.prefs_failing) {
                     log::info!("{} written again", path.display());

@@ -121,18 +121,24 @@ export class Artwork {
     const record = { image: url ? this.get({art:index}).image : paint(index) }
     if (this.cache.size >= 48) this.cache.delete(this.cache.keys().next().value)
     this.cache.set(key,record)
-    if (url) {
-      const image = new Image()
-      image.crossOrigin = 'anonymous'
-      image.referrerPolicy = 'no-referrer'
-      image.onload = () => {
-        const c = canvas(640,640)
-        c.getContext('2d').drawImage(image,0,0,640,640)
-        record.image = c
-        record.tint = null
-        this.revision++
-      }
-      image.src = url
+    if (url && typeof api?.fetchCover === 'function') {
+      api.fetchCover(item).then(blob => {
+        if (!blob) return
+        const objectUrl = URL.createObjectURL(blob)
+        const image = new Image()
+        const release = () => URL.revokeObjectURL(objectUrl)
+        image.onload = () => {
+          try {
+            const c = canvas(640,640)
+            c.getContext('2d').drawImage(image,0,0,640,640)
+            record.image = c
+            record.tint = null
+            this.revision++
+          } finally { release() }
+        }
+        image.onerror = release
+        image.src = objectUrl
+      }).catch(() => {})
     }
     return record
   }

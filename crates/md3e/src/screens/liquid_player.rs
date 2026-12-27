@@ -177,6 +177,7 @@ pub fn show(
         let output_on = super::output::available(state) && state.target.is_some() && room >= 78.0;
         let output_w = super::output::slot_width(ui, state, "bar-output", output_look, output_on);
         let sleep_w = super::sleep_ui::chip_width(ui, state, "bar-sleep", true);
+        let karaoke_avail = state.karaoke.available && current.is_some();
         let output_slot = if output_w > 0.0 { output_w + 4.0 } else { 0.0 };
         let sleep_slot = if sleep_w > 0.0 { sleep_w + 2.0 } else { 0.0 };
         let show_output = room >= 38.0 + output_slot;
@@ -338,8 +339,10 @@ pub fn show(
         top.extend((super::output::available(state) && !(output_on && show_output)).then_some(Act::Output));
         top.push(Act::Visualizer);
         top.push(Act::SleepMenu);
+        if karaoke_avail {
+            top.push(Act::Karaoke);
+        }
         if let Some(t) = current {
-            top.push(Act::SonicRoute);
             chrome.track_menu(&more, "bar-more", || Chrome::player_rows(&ctx, t, state, &top, true, false), t, state, Where::Bar, out);
             chrome.track_context_menu(&info, "bar-track", || Chrome::player_rows(&ctx, t, state, &top, true, false), t, state, Where::Bar, out);
         } else {

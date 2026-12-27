@@ -273,6 +273,9 @@ pub struct MeshNodeView {
     pub pins: MeshPins,
     /// The library's sync with it.
     pub sync: MeshSyncView,
+    /// True when this peer runs local ONNX vocal separation and can serve
+    /// `/v1/stems/...` offload requests for paired owner devices.
+    pub stems: bool,
 }
 
 /// «Забыть» of a device stopped by the check made at that moment: lossless

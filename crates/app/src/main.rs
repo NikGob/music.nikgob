@@ -22,6 +22,7 @@ mod links;
 mod logfile;
 mod memory;
 mod pacing;
+mod perf_hud;
 #[cfg(feature = "dev")]
 mod profile;
 mod quit;
@@ -58,6 +59,11 @@ struct Paths {
     root: PathBuf,
     prefs: PathBuf,
     settings: Option<PathBuf>,
+    /// Local (non-roaming) persistent data: ML models, torrent state.
+    local_data: PathBuf,
+    /// Local ephemeral caches: covers, stream audio cache, stems, updates,
+    /// home feed snapshot, and WebView profiles.
+    cache: PathBuf,
 }
 
 fn paths() -> Paths {
@@ -65,6 +71,12 @@ fn paths() -> Paths {
     let data = dirs
         .as_ref()
         .map_or_else(|| PathBuf::from("."), |d| d.data_dir().to_owned());
+    let local_data = dirs
+        .as_ref()
+        .map_or_else(|| data.clone(), |d| d.data_local_dir().to_owned());
+    let cache = dirs
+        .as_ref()
+        .map_or_else(|| local_data.join("cache"), |d| d.cache_dir().to_owned());
     let config = dirs
         .as_ref()
         .map_or_else(|| PathBuf::from("."), |d| d.config_dir().to_owned());
@@ -76,16 +88,107 @@ fn paths() -> Paths {
         root,
         prefs: config.join("prefs.json"),
         settings: nikgob_core::settings::Settings::default_path().ok(),
+        local_data,
+        cache,
+    }
+}
+
+/// Moves `src` to `dst` if `src` exists and `dst` does not yet exist, never
+/// clobbering destination data.
+fn move_path_if_missing(src: &std::path::Path, dst: &std::path::Path) {
+    if src == dst || !src.exists() || dst.exists() {
+        return;
+    }
+    if let Some(parent) = dst.parent()
+        && std::fs::create_dir_all(parent).is_err()
+    {
+        return;
+    }
+    match std::fs::rename(src, dst) {
+        Ok(()) => log::info!("migrated {} -> {}", src.display(), dst.display()),
+        Err(e) => log::debug!("migration skipped {} -> {}: {e}", src.display(), dst.display()),
+    }
+}
+
+/// One-time safe migration of heavy caches, ML models, updater packages, and
+/// WebView profiles out of `config/` and Roaming `data_dir` into Local
+/// `local_data` / `cache` directories, keeping Roaming small for prefs,
+/// settings, and `library.sqlite`.
+fn migrate_desktop_paths(paths: &Paths) {
+    if let Some(config_dir) = paths.prefs.parent() {
+        move_path_if_missing(&config_dir.join("cache").join("stems"), &paths.cache.join("stems"));
+        move_path_if_missing(&config_dir.join("updates"), &paths.cache.join("updates"));
+        move_path_if_missing(&config_dir.join("home.json"), &paths.cache.join("home.json"));
+        let _ = std::fs::remove_dir(config_dir.join("cache"));
+    }
+    let Some(roaming_data) = paths.db.parent() else {
+        return;
+    };
+    if roaming_data != paths.cache {
+        move_path_if_missing(&roaming_data.join("cache").join("covers"), &paths.cache.join("covers"));
+        move_path_if_missing(&roaming_data.join("cache").join("streams"), &paths.cache.join("streams"));
+        move_path_if_missing(&roaming_data.join("cache").join("stems"), &paths.cache.join("stems"));
+        let _ = std::fs::remove_dir(roaming_data.join("cache"));
+        move_path_if_missing(&roaming_data.join("youtube").join("webview"), &paths.cache.join("youtube").join("webview"));
+        move_path_if_missing(&roaming_data.join("soundcloud").join("webview"), &paths.cache.join("soundcloud").join("webview"));
+        move_path_if_missing(&roaming_data.join("soundcloud").join("widget"), &paths.cache.join("soundcloud").join("widget"));
+        move_path_if_missing(&roaming_data.join("khinsider").join("webview"), &paths.cache.join("khinsider").join("webview"));
+    }
+    if roaming_data != paths.local_data {
+        move_path_if_missing(&roaming_data.join("models"), &paths.local_data.join("models"));
+        move_path_if_missing(&roaming_data.join("torrents"), &paths.local_data.join("torrents"));
+    }
+}
+
+/// Hard cap on `crash.log` size (1 MiB) so repeated panics never grow the file without bound.
+const CRASH_LOG_MAX_BYTES: usize = 1024 * 1024;
+
+/// Appends `entry` to `path`, truncating oldest lines first if the resulting
+/// file would exceed `max_bytes`.
+fn append_capped_crash_log(path: &std::path::Path, entry: &str, max_bytes: usize) {
+    use std::io::Write;
+    let existing_len = std::fs::metadata(path).map_or(0, |m| m.len() as usize);
+    if existing_len.saturating_add(entry.len()) > max_bytes {
+        let keep_budget = max_bytes.saturating_sub(entry.len()).min(max_bytes / 2);
+        let mut combined = String::with_capacity(keep_budget.saturating_add(entry.len()));
+        if keep_budget > 0
+            && let Ok(old) = std::fs::read_to_string(path)
+        {
+            let mut start = old.len().saturating_sub(keep_budget);
+            while start < old.len() && !old.is_char_boundary(start) {
+                start += 1;
+            }
+            if start > 0
+                && let Some(nl) = old[start..].find('\n')
+            {
+                start += nl + 1;
+            }
+            combined.push_str(&old[start.min(old.len())..]);
+        }
+        let entry_tail = if entry.len() > max_bytes {
+            let mut s = entry.len() - max_bytes;
+            while s < entry.len() && !entry.is_char_boundary(s) {
+                s += 1;
+            }
+            &entry[s..]
+        } else {
+            entry
+        };
+        combined.push_str(entry_tail);
+        let _ = std::fs::write(path, combined.as_bytes());
+        return;
+    }
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        let _ = f.write_all(entry.as_bytes());
     }
 }
 
 /// A windowed app has no stderr: panics (thread, message, place, backtrace)
-/// are appended to `crash.log` next to the library, scrubbed as the log is
-/// ([`logfile::scrub`]), then handled as usual.
+/// are appended to `crash.log` (capped to 1 MiB) next to the log, scrubbed as
+/// the log is ([`logfile::scrub`]), then handled as usual.
 fn log_panics(dir: PathBuf) {
     let default = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        use std::io::Write;
         let at = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
@@ -96,13 +199,8 @@ fn log_panics(dir: PathBuf) {
             std::backtrace::Backtrace::force_capture(),
         );
         let _ = std::fs::create_dir_all(&dir);
-        if let Ok(mut f) = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(dir.join(logfile::CRASH))
-        {
-            let _ = f.write_all(logfile::scrub(&report).as_bytes());
-        }
+        let scrubbed = logfile::scrub(&report);
+        append_capped_crash_log(&dir.join(logfile::CRASH), &scrubbed, CRASH_LOG_MAX_BYTES);
         log::error!("{info}");
         default(info);
     }));
@@ -251,6 +349,20 @@ fn load_prefs(
     p
 }
 
+/// Acquires `runtime.state()` while timing lock wait only when the live perf HUD is open.
+macro_rules! read_state {
+    ($runtime:expr, $hud:expr) => {{
+        if ($hud).is_open() {
+            let _t0 = std::time::Instant::now();
+            let _guard = ($runtime).state();
+            ($hud).record_lock_wait(_t0.elapsed());
+            _guard
+        } else {
+            ($runtime).state()
+        }
+    }};
+}
+
 /// Everything that outlives a window.
 struct Core {
     ui: Md3eUi,
@@ -271,18 +383,23 @@ struct Core {
     /// `NIKGOB_FRAMES`: the frame-time log.
     #[cfg(feature = "dev")]
     frames: Option<frames::Frames>,
+    /// Built-in zero-overhead live performance HUD (`Ctrl+Shift+F12` / `NIKGOB_PERF_HUD=1`).
+    perf_hud: perf_hud::PerfHud,
     quit: bool,
     /// A screenshot run's `reopen`: the window closes and a new one opens.
     reopen: bool,
     wants_show: bool,
+    wants_toggle: bool,
     /// The window is kept but hidden in the tray (it draws nothing).
     hidden: bool,
     /// When the window was asked for from the tray: its first frame logs
     /// how long it took to show.
     show_at: Option<Instant>,
-    last_frame: Instant,
     /// The frame limit, kept to whole vblanks ([`pacing`]).
     pacer: pacing::Pacer,
+    /// High-res pacing sleep spent at the start of the current frame (reported
+    /// to PerfHud / Frames so it is excluded from active CPU time).
+    last_pacer_sleep: Duration,
     /// One clock for every window: each new window's egui starts its time
     /// at zero, and animations started in the old one would sit in the
     /// future (the page stayed blank until enough clicks repainted it).
@@ -322,12 +439,13 @@ impl Core {
     fn poll_desktop(&mut self) {
         let req = {
             let lock = nikgob_md3e::prof::scope("state-lock");
-            let state = self.runtime.state();
+            let state = read_state!(self.runtime, self.perf_hud);
             drop(lock);
             self.desktop.poll(&state, &mut self.commands)
         };
         self.quit |= req.quit || self.quit_asked.swap(false, Ordering::Relaxed);
-        self.wants_show |= req.show || req.toggle || self.show_asked.swap(false, Ordering::Relaxed);
+        self.wants_show |= req.show || self.show_asked.swap(false, Ordering::Relaxed);
+        self.wants_toggle |= req.toggle;
         {
             let mut urls = self.urls_asked.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             for url in urls.drain(..) {
@@ -335,7 +453,7 @@ impl Core {
             }
         }
         let release_launch = if let Some((_, svc, seen_busy, started)) = self.pending_launch_url.as_mut() {
-            let state = self.runtime.state();
+            let state = read_state!(self.runtime, self.perf_hud);
             let acc = state.accounts.iter().find(|a| a.service == *svc);
             let is_busy = acc.is_some_and(|a| a.busy);
             let is_usable = acc.is_some_and(|a| a.usable);
@@ -359,7 +477,7 @@ impl Core {
     /// Puts changed opt-in URL protocol handler switches into the OS.
     fn sync_protocols(&mut self) {
         let (nik_sys, sp_sys) = {
-            let state = self.runtime.state();
+            let state = read_state!(self.runtime, self.perf_hud);
             (
                 self.proto_nikgob.sync(state.prefs.protocol_nikgob),
                 self.proto_spotify.sync(state.prefs.protocol_spotify),
@@ -377,7 +495,7 @@ impl Core {
     /// flips back in Settings.
     fn sync_autostart(&mut self) {
         let system = {
-            let state = self.runtime.state();
+            let state = read_state!(self.runtime, self.perf_hud);
             self.autostart.sync(state.prefs.autostart)
         };
         if let Some(system) = system {
@@ -422,6 +540,8 @@ impl Resident for Core {
         self.report_window(false, false);
         self.geometry.flush();
         self.wants_show = false;
+        self.wants_toggle = false;
+        self.hidden = false;
         memory::log_now("tray");
         memory::collect();
     }
@@ -430,7 +550,9 @@ impl Resident for Core {
         self.poll_desktop();
         if self.quit {
             Headless::Quit
-        } else if self.wants_show {
+        } else if self.wants_show || self.wants_toggle {
+            self.wants_show = false;
+            self.wants_toggle = false;
             self.show_at = Some(Instant::now());
             Headless::Show
         } else {
@@ -463,6 +585,61 @@ const MAX_TEXTURE_SIDE: usize = 8192;
 /// is drawn.
 const SHOW_TRIES: Duration = Duration::from_secs(1);
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TrayAction {
+    None,
+    Show,
+    HideKept,
+    CloseToTray,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct TrayToggleInput {
+    wants_show: bool,
+    wants_toggle: bool,
+    hidden: bool,
+    shown: bool,
+    can_hide_tray: bool,
+    can_hide_window: bool,
+    keep_window: bool,
+    reopen: bool,
+}
+
+/// Decides what tray/raise requests should do while the window exists.
+///
+/// Clicking the Windows tray icon moves OS focus to the taskbar before the
+/// event arrives, so toggle checks `!hidden && shown` instead of `focused`.
+fn resolve_tray_action(input: TrayToggleInput) -> TrayAction {
+    if input.wants_show {
+        TrayAction::Show
+    } else if input.wants_toggle {
+        if !input.hidden && input.shown && !input.reopen && input.can_hide_tray {
+            if input.can_hide_window && input.keep_window {
+                TrayAction::HideKept
+            } else {
+                TrayAction::CloseToTray
+            }
+        } else {
+            TrayAction::Show
+        }
+    } else {
+        TrayAction::None
+    }
+}
+
+fn hide_kept_window(core: &mut Core, hiding: &mut bool, showing: &mut Option<Instant>, ctx: &egui::Context) {
+    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+    core.hidden = true;
+    *hiding = true;
+    *showing = None;
+    core.geometry.flush();
+    log::info!("window hidden to the tray (kept)");
+    // Hidden, only the playing cover stays on the card.
+    nikgob_md3e::covers::trim_to_current(ctx);
+    memory::log_now("tray");
+    memory::collect();
+}
+
 struct Window {
     core: fastframe_shell::Held<Core>,
     scrolling: fastframe_scroll::Scrolling,
@@ -484,14 +661,29 @@ struct Window {
 
 impl eframe::App for Window {
     fn raw_input_hook(&mut self, _ctx: &egui::Context, raw_input: &mut egui::RawInput) {
-        let wall = self.core.started.elapsed().as_secs_f64();
         // A screenshot run's own clock stays as it is; the window's frames
         // take their time on the display's vsync grid, so an animation
         // moves by whole refresh periods from one shown frame to the next.
         #[cfg(feature = "dev")]
-        let synthetic = self.core.shot.as_mut().and_then(|s| s.synthetic_time(wall));
+        let synthetic = self.core.shot.as_mut().and_then(|s| s.synthetic_time(self.core.started.elapsed().as_secs_f64()));
         #[cfg(not(feature = "dev"))]
         let synthetic: Option<f64> = None;
+        // Pace *between* frames (immediately after the previous frame's swap,
+        // before sampling `anim_time` or running UI/tessellate/paint) using a
+        // high-resolution waitable timer so Windows' 15.6 ms tick never misses vblanks.
+        if synthetic.is_none() {
+            let wait = self.core.pacer.take_wait();
+            if !wait.is_zero() {
+                memory::sleep_precise(wait);
+                self.core.last_pacer_sleep = wait;
+            } else {
+                self.core.last_pacer_sleep = Duration::ZERO;
+            }
+        } else {
+            self.core.pacer.idle();
+            self.core.last_pacer_sleep = Duration::ZERO;
+        }
+        let wall = self.core.started.elapsed().as_secs_f64();
         let time = match synthetic {
             Some(t) => {
                 self.core.pacer.resync();
@@ -518,6 +710,9 @@ impl eframe::App for Window {
 
     fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         self.core.pacer.begin();
+        if self.core.perf_hud.is_open() {
+            self.core.perf_hud.begin_logic(ctx, frame.info());
+        }
         #[cfg(feature = "dev")]
         if let Some(f) = self.core.frames.as_mut() {
             f.begin();
@@ -562,35 +757,54 @@ impl eframe::App for Window {
         // Hidden, eframe runs only this logic (no drawing, no animation),
         // and only when something wakes it: the tray, the runtime. Where a
         // window cannot hide (Wayland) it closes and is made again on show.
-        if close && !core.quit && !core.reopen && hides && core.desktop.can_hide() && core.runtime.state().prefs.tray_keep_window {
+        let hide_on_close = close
+            && !core.quit
+            && !core.reopen
+            && hides
+            && core.desktop.can_hide()
+            && core.runtime.state().prefs.tray_keep_window;
+        if hide_on_close {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
-            core.hidden = true;
-            self.hiding = true;
-            self.showing = None;
-            core.geometry.flush();
-            log::info!("window hidden to the tray (kept)");
-            // Hidden, only the playing cover stays on the card.
-            nikgob_md3e::covers::trim_to_current(ctx);
-            memory::log_now("tray");
-            memory::collect();
+            hide_kept_window(core, &mut self.hiding, &mut self.showing, ctx);
         }
         let shown = !minimized && !core.hidden;
         core.report_window(shown, focused && shown);
         core.poll_desktop();
+        let wants_show = std::mem::take(&mut core.wants_show);
+        let wants_toggle = std::mem::take(&mut core.wants_toggle);
         if core.quit {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-        }
-        if std::mem::take(&mut core.wants_show) {
-            // Tray "show/hide" while the window exists: bring it forward.
-            if std::mem::take(&mut core.hidden) {
-                core.show_at = Some(Instant::now());
-                // Drawn with what it had (no rebuild), once it is shown.
-                self.showing = Some(Instant::now());
+        } else if wants_show || wants_toggle {
+            let keep_window = wants_toggle && core.runtime.state().prefs.tray_keep_window;
+            match resolve_tray_action(TrayToggleInput {
+                wants_show,
+                wants_toggle,
+                hidden: core.hidden,
+                shown,
+                can_hide_tray: core.desktop.can_hide(),
+                can_hide_window: hides,
+                keep_window,
+                reopen: core.reopen,
+            }) {
+                TrayAction::None => {}
+                TrayAction::HideKept => {
+                    hide_kept_window(core, &mut self.hiding, &mut self.showing, ctx);
+                    core.report_window(false, false);
+                }
+                TrayAction::CloseToTray => {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+                TrayAction::Show => {
+                    if std::mem::take(&mut core.hidden) {
+                        core.show_at = Some(Instant::now());
+                        // Drawn with what it had (no rebuild), once it is shown.
+                        self.showing = Some(Instant::now());
+                    }
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                }
             }
-            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
         }
         // Frames until the window brought back has drawn one: `Visible(true)`
         // takes effect only after this pass, X11 maps the window a moment
@@ -606,6 +820,9 @@ impl eframe::App for Window {
                 self.showing = None;
             }
         }
+        if core.perf_hud.is_open() {
+            core.perf_hud.end_logic();
+        }
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
@@ -615,12 +832,29 @@ impl eframe::App for Window {
         // The pass that hides it still draws, so the window's last frame is
         // the interface and it comes back with that, not an empty frame.
         if self.core.hidden && !std::mem::take(&mut self.hiding) {
+            self.core.pacer.idle();
             return;
         }
         self.hiding = false;
         self.showing = None;
+        // A focused window cannot be cloaked on another virtual desktop, so skip
+        // the synchronous `DwmGetWindowAttribute` query while focused. When
+        // cloaked, skip analyzer/UI/GL work completely and re-check at 4 Hz.
+        let focused = ui.ctx().input(|i| i.focused);
+        if !focused && self.cloak.cloaked(frame) {
+            self.core.pacer.idle();
+            ui.ctx().request_repaint_after(windowing::CLOAKED_FRAME);
+            return;
+        }
         self.scrolling.apply(ui.ctx());
         let core = &mut *self.core;
+        // Toggle live perf HUD via Ctrl+Shift+F12 (plain F12 remains fullscreen visualizer).
+        if ui.ctx().input_mut(|i| i.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::F12)) {
+            core.perf_hud.toggle();
+        }
+        if core.perf_hud.is_open() {
+            core.perf_hud.begin_ui();
+        }
         #[cfg(feature = "dev")]
         let in_shot = core.shot.is_some();
         #[cfg(not(feature = "dev"))]
@@ -635,7 +869,9 @@ impl eframe::App for Window {
         let levels = nikgob_md3e::prof::scope("levels");
         let mut mobile_bass = 0.0_f32;
         if compact {
-            if let Some(slot) = &core.analyzer
+            let playing = read_state!(core.runtime, core.perf_hud).player.status == nikgob_view::Status::Playing;
+            if playing
+                && let Some(slot) = &core.analyzer
                 && let Some(a) = slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_mut()
             {
                 a.update_bass_only();
@@ -643,7 +879,7 @@ impl eframe::App for Window {
             }
         } else {
             let (wants_bands, wants_bass) = {
-                let state = core.runtime.state();
+                let state = read_state!(core.runtime, core.perf_hud);
                 (core.ui.wants_bands(&state), core.ui.wants_bass(&state))
             };
             if wants_bands {
@@ -677,7 +913,7 @@ impl eframe::App for Window {
         drop(levels);
         let (fps, theme_mode, pending_update) = {
             let lock = nikgob_md3e::prof::scope("state-lock");
-            let state = core.runtime.state();
+            let state = read_state!(core.runtime, core.perf_hud);
             drop(lock);
             // Screenshot runs may lay states the demo cannot reach over it.
             #[cfg(feature = "dev")]
@@ -772,32 +1008,38 @@ impl eframe::App for Window {
         if let Some(t) = core.show_at.take() {
             log::info!("window: shown from the tray, first frame drawn in {:.1} ms", t.elapsed().as_secs_f64() * 1000.0);
         }
+        let slept = std::mem::take(&mut core.last_pacer_sleep);
+        if core.perf_hud.is_open() {
+            #[cfg(feature = "dev")]
+            let frames_csv_active = core.frames.is_some();
+            #[cfg(not(feature = "dev"))]
+            let frames_csv_active = false;
+            core.perf_hud.end_ui(
+                ui.ctx(),
+                core.pacer.refresh_hz(),
+                core.pacer.is_unsynced(),
+                frames_csv_active,
+            );
+            if !slept.is_zero() {
+                core.perf_hud.record_sleep(slept);
+            }
+        }
         #[cfg(feature = "dev")]
         if let Some(f) = core.frames.as_mut() {
             let atlas = ui.ctx().fonts(|f| f.font_image_size());
             f.end(frame.info().cpu_usage, core.shot.as_ref().map_or("live", |s| s.label()), atlas);
-        }
-
-        // Frame limit: only matters while something animates continuously.
-        // A window Windows keeps out of sight (cloaked: on another virtual
-        // desktop) draws a few frames a second; one in sight, focused or
-        // not, keeps its full rate.
-        let wait = if self.cloak.cloaked(frame) {
-            core.pacer.idle();
-            windowing::CLOAKED_FRAME
-        } else {
-            core.pacer.wait(frame, fps, core.last_frame.elapsed())
-        };
-        if !ui.ctx().has_requested_repaint() {
-            core.pacer.idle();
-        } else if !wait.is_zero() {
-            std::thread::sleep(wait);
-            #[cfg(feature = "dev")]
-            if let Some(f) = core.frames.as_mut() {
-                f.slept(wait);
+            if !slept.is_zero() {
+                f.slept(slept);
             }
         }
-        core.last_frame = Instant::now();
+
+        // Frame limit: arm pacing for the next frame so this frame goes
+        // straight to tessellate, GL draw, and swap without sleeping mid-frame.
+        if ui.ctx().has_requested_repaint() {
+            core.pacer.arm(frame, fps);
+        } else {
+            core.pacer.idle();
+        }
     }
 }
 
@@ -830,44 +1072,47 @@ fn main() -> eframe::Result {
     memory::tune();
     let _ = rustls::crypto::ring::default_provider().install_default();
     LAUNCHED.get_or_init(Instant::now);
-    if std::env::args().nth(1).is_some_and(|a| a == "--version" || a == "-V") {
-        println!("music.nikgob {} (https://github.com/NikGob/music.nikgob)", env!("CARGO_PKG_VERSION"));
-        std::process::exit(0);
-    }
-    // `nikgob mcp`: only the MCP server on stdin/stdout for an agent on
-    // this computer; it talks to the running player over its API. No
-    // window, no lock, no log file; stdout is the protocol, logs go to
-    // stderr. A windowed exe gets the pipes its client hands it.
-    if std::env::args().nth(1).is_some_and(|a| a == "mcp") {
-        env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).target(env_logger::Target::Stderr).init();
-        std::process::exit(nikgob_mcp::stdio::main());
-    }
-    // `--youtube-login` / `--soundcloud-login`: this run is only a sign-in
-    // window; `--khinsider-page`: a hidden page read; `--sc-widget`: only
-    // SoundCloud's player host. They log to stderr, which the app copies
-    // into its own log; they must not write the app's log file themselves.
-    if std::env::args().any(|a| a == "--youtube-login" || a == "--soundcloud-login") {
-        env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
-        if let Some(code) = ytlogin::child_main() {
-            std::process::exit(code);
+    let open_url_launch = links::is_open_url_invocation();
+    if !open_url_launch {
+        if std::env::args().nth(1).is_some_and(|a| a == "--version" || a == "-V") {
+            println!("music.nikgob {} (https://github.com/NikGob/music.nikgob)", env!("CARGO_PKG_VERSION"));
+            std::process::exit(0);
         }
-    }
-    if std::env::args().any(|a| a == "--khinsider-page") {
-        env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
-        if let Some(code) = khpage::child_main() {
-            std::process::exit(code);
+        // `nikgob mcp`: only the MCP server on stdin/stdout for an agent on
+        // this computer; it talks to the running player over its API. No
+        // window, no lock, no log file; stdout is the protocol, logs go to
+        // stderr. A windowed exe gets the pipes its client hands it.
+        if std::env::args().nth(1).is_some_and(|a| a == "mcp") {
+            env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).target(env_logger::Target::Stderr).init();
+            std::process::exit(nikgob_mcp::stdio::main());
         }
-    }
-    if std::env::args().nth(1).is_some_and(|a| a == nikgob_sc_widget::protocol::FLAG) {
-        env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
-        if let Some(code) = scwidget::child_main() {
-            std::process::exit(code);
+        // `--youtube-login` / `--soundcloud-login`: this run is only a sign-in
+        // window; `--khinsider-page`: a hidden page read; `--sc-widget`: only
+        // SoundCloud's player host. Checked strictly at `args.nth(1)` so
+        // protocol-launched URLs can never activate internal helper modes.
+        if std::env::args().nth(1).is_some_and(|a| a == "--youtube-login" || a == "--soundcloud-login") {
+            env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
+            if let Some(code) = ytlogin::child_main() {
+                std::process::exit(code);
+            }
+        }
+        if std::env::args().nth(1).is_some_and(|a| a == "--khinsider-page") {
+            env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
+            if let Some(code) = khpage::child_main() {
+                std::process::exit(code);
+            }
+        }
+        if std::env::args().nth(1).is_some_and(|a| a == nikgob_sc_widget::protocol::FLAG) {
+            env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
+            if let Some(code) = scwidget::child_main() {
+                std::process::exit(code);
+            }
         }
     }
     // The developer profile (`--demo-profile`, `--features dev`): its own
     // folder, slot and library, beside the real player.
     #[cfg(feature = "dev")]
-    let profile = profile::requested();
+    let profile = !open_url_launch && profile::requested();
     #[cfg(not(feature = "dev"))]
     let profile = false;
     #[cfg(feature = "dev")]
@@ -877,10 +1122,11 @@ fn main() -> eframe::Result {
     // `--quit`: the running player (or profile) quits as from the tray's
     // «Выход» (its session saved) and this launch waits until it is gone,
     // so a script can replace the exe or restart it; nothing else starts.
-    if quit::requested() {
+    if !open_url_launch && quit::requested() {
         quit::run(&slot);
     }
     logfile::init();
+    updater::cleanup_old_exe();
     stage("log");
     memory::start();
     // `--sweep-list out.json`: the settings sweep's list of every row, from
@@ -1006,6 +1252,8 @@ fn main() -> eframe::Result {
         paths.prefs = dir.join("prefs.json");
         // The real services keep what is typed in next to the demo library.
         paths.settings = streams::real_in_demo().then(|| dir.join("settings.toml"));
+        paths.local_data = dir.clone();
+        paths.cache = dir.join("cache");
     }
     #[cfg(feature = "dev")]
     if profile {
@@ -1015,6 +1263,9 @@ fn main() -> eframe::Result {
         nikgob_view::dev::set_profile(true);
         nikgob_playback::play_missing_files_silent();
         log::info!("developer profile in {}", dir.display());
+    }
+    if !beside {
+        migrate_desktop_paths(&paths);
     }
     // A sweep or demo-profile staging run plays its file-less tracks silently,
     // so screenshots and recordings show active playback cleanly.
@@ -1071,24 +1322,24 @@ fn main() -> eframe::Result {
     }
     let start_hidden = at_sign_in && !beside && prefs.autostart_hidden;
 
-    // Streaming services: each keeps its state in its own folder of the
-    // data dir (the demo's own, in demo mode).
+    // Streaming services: small session state under `data_dir` (Roaming),
+    // heavy stream caches and WebView profiles under `paths.cache` (Local).
     let settings = settings.unwrap_or_default();
     let secrets = settings.streaming.clone();
     let data_dir = paths.db.parent().map_or_else(|| PathBuf::from("."), std::path::Path::to_path_buf);
     #[cfg(feature = "dev")]
     let streams = if demo {
-        streams::demo(&data_dir, &secrets)
+        streams::demo(&data_dir, &paths.cache, &secrets)
     } else {
-        streams::real(&data_dir, &secrets)
+        streams::real(&data_dir, &paths.cache, &secrets)
     };
     #[cfg(not(feature = "dev"))]
-    let streams = streams::real(&data_dir, &secrets);
+    let streams = streams::real(&data_dir, &paths.cache, &secrets);
     let relogin = streams::relogin(&streams, &secrets);
     stage("streams");
     prefs.first_run = first_run_at_start(&prefs, &library, &streams, &secrets, beside);
-    // Covers of the services, kept on disk between starts.
-    let covers_dir = data_dir.join("cache").join("covers");
+    // Covers of the services, kept in Local cache between starts.
+    let covers_dir = paths.cache.join("covers");
 
     // Audio: the real engine unless disabled.
     let (backend, links): (Box<dyn Playback>, _) = if std::env::var_os("NIKGOB_NO_AUDIO").is_some() {
@@ -1161,11 +1412,11 @@ fn main() -> eframe::Result {
             config: cfg,
             metadata: (!offline).then_some(meta),
             watch_inbox: !demo,
-            torrent_state_dir: paths.db.with_file_name("torrents"),
+            torrent_state_dir: paths.local_data.join("torrents"),
             // The profile neither downloads nor seeds torrents.
             torrent_offline: demo || profile,
             // A sweep neither downloads nor runs the lyrics models.
-            models_dir: (!sweeping).then(|| paths.db.with_file_name("models")),
+            models_dir: (!sweeping).then(|| paths.local_data.join("models")),
         }
     };
     // The demo's discovery and the services' suggestions ask the fake
@@ -1201,6 +1452,8 @@ fn main() -> eframe::Result {
         RuntimeOptions {
             autostart: at_sign_in && !beside,
             log_dir: Some(logfile::dir()),
+            data_dir: Some(paths.local_data.clone()),
+            cache_dir: Some(paths.cache.clone()),
             ..RuntimeOptions::default()
         },
     );
@@ -1249,19 +1502,19 @@ fn main() -> eframe::Result {
     if let Some(l) = &links {
         l.connect(runtime.playback_sender());
     }
-    // «Войти через Google»: the sign-in window, its profile in youtube/webview;
-    // SoundCloud's in soundcloud/webview.
-    if let Some(login) = ytlogin::WindowLogin::new(ytlogin::Site::Youtube, &data_dir.join("youtube")) {
+    // «Войти через Google»: the sign-in window, its profile in Local cache
+    // `youtube/webview`; SoundCloud's in `soundcloud/webview`.
+    if let Some(login) = ytlogin::WindowLogin::new(ytlogin::Site::Youtube, &paths.cache.join("youtube")) {
         runtime.set_web_login(nikgob_core::streaming::Service::Youtube, Arc::new(login));
     }
-    if let Some(login) = ytlogin::WindowLogin::new(ytlogin::Site::Soundcloud, &data_dir.join("soundcloud")) {
+    if let Some(login) = ytlogin::WindowLogin::new(ytlogin::Site::Soundcloud, &paths.cache.join("soundcloud")) {
         runtime.set_web_login(nikgob_core::streaming::Service::Soundcloud, Arc::new(login));
     }
     // khinsider's check, when the HTTP client still sees it: a hidden
-    // webview with its own profile. No WebView2 / WebKit: the source stays
-    // on the HTTP answer.
+    // webview with its own profile in Local cache. No WebView2 / WebKit:
+    // the source stays on the HTTP answer.
     #[cfg(any(windows, target_os = "linux"))]
-    if let Some(page) = khpage::HiddenPage::new(&data_dir.join("khinsider")) {
+    if let Some(page) = khpage::HiddenPage::new(&paths.cache.join("khinsider")) {
         runtime.set_khinsider_browser(Arc::new(page));
     }
     let relogin_service = match &relogin {
@@ -1315,13 +1568,15 @@ fn main() -> eframe::Result {
         shot,
         #[cfg(feature = "dev")]
         frames: frames::Frames::from_env(),
+        perf_hud: perf_hud::PerfHud::from_env_and_args(),
         quit: false,
         reopen: false,
         wants_show: false,
+        wants_toggle: false,
         hidden: false,
         show_at: None,
-        last_frame: Instant::now(),
         pacer: pacing::Pacer::default(),
+        last_pacer_sleep: Duration::ZERO,
         started: Instant::now(),
         // Screenshot runs get their own size and leave the real one alone.
         copied: 0,
@@ -1726,7 +1981,7 @@ mod prefs_tests {
         let used = nikgob_library::Library::open_in_memory().unwrap();
         demo::seed_with(&used, &dir.path().join("demo"), false);
         assert!(!at_start(&new, &used, &none, &no_secrets), "a library with music, its prefs file lost");
-        let signed = streams::demo(&dir.path().join("services"), &Default::default());
+        let signed = streams::demo(&dir.path().join("services"), &dir.path().join("cache"), &Default::default());
         assert!(signed.iter().any(|s| s.account().is_logged_in()));
         assert!(!at_start(&new, &empty, &signed, &no_secrets), "a service signed in");
         let cookies = StreamingSettings { youtube_cookies: Some("SID=1".into()), ..StreamingSettings::default() };
@@ -1784,5 +2039,34 @@ mod prefs_tests {
         assert!(!dir.path().join("library.sqlite").exists());
         assert!(!dir.path().join("prefs.json").exists());
         assert!(!dir.path().join("root").exists());
+    }
+
+    #[test]
+    fn tray_toggle_hides_visible_window_and_shows_hidden_or_minimized() {
+        let base = TrayToggleInput {
+            wants_show: false,
+            wants_toggle: true,
+            hidden: false,
+            shown: true,
+            can_hide_tray: true,
+            can_hide_window: true,
+            keep_window: true,
+            reopen: false,
+        };
+        // Visible (even when OS focus moved to taskbar on tray click): hides kept window.
+        assert_eq!(resolve_tray_action(base), TrayAction::HideKept);
+        // Wayland or `tray_keep_window == false`: closes window to tray instead of keeping it.
+        assert_eq!(resolve_tray_action(TrayToggleInput { can_hide_window: false, ..base }), TrayAction::CloseToTray);
+        assert_eq!(resolve_tray_action(TrayToggleInput { keep_window: false, ..base }), TrayAction::CloseToTray);
+        // Hidden in tray or minimized: restores and focuses the window.
+        assert_eq!(resolve_tray_action(TrayToggleInput { hidden: true, shown: false, ..base }), TrayAction::Show);
+        assert_eq!(resolve_tray_action(TrayToggleInput { hidden: false, shown: false, ..base }), TrayAction::Show);
+        // Explicit show/raise always shows, never hides.
+        assert_eq!(resolve_tray_action(TrayToggleInput { wants_show: true, wants_toggle: false, ..base }), TrayAction::Show);
+        assert_eq!(resolve_tray_action(TrayToggleInput { wants_show: true, wants_toggle: true, ..base }), TrayAction::Show);
+        // Without a live tray icon, toggle does not close/quit the app.
+        assert_eq!(resolve_tray_action(TrayToggleInput { can_hide_tray: false, ..base }), TrayAction::Show);
+        // Neither requested: no action.
+        assert_eq!(resolve_tray_action(TrayToggleInput { wants_toggle: false, ..base }), TrayAction::None);
     }
 }

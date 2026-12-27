@@ -34,8 +34,12 @@ stage="$(mktemp -d)"
 trap 'rm -rf "$stage"' EXIT
 src="$stage/src"
 mkdir -p "$src"
-for f in flake.nix flake.lock Cargo.toml Cargo.lock LICENSE.md assets crates packaging vendor; do
+for f in flake.nix flake.lock Cargo.toml Cargo.lock LICENSE.md crates packaging vendor; do
   [ -e "$root/$f" ] && cp -r "$root/$f" "$src/"
+done
+mkdir -p "$src/assets"
+for d in brand fonts icons logos; do
+  [ -e "$root/assets/$d" ] && cp -r "$root/assets/$d" "$src/assets/"
 done
 
 echo "music.nikgob $version: nix build"

@@ -233,11 +233,36 @@ fn spec(id: SettingId) -> Spec {
     const SECRET: &str = "kept in settings.toml, not in the prefs; typed in, never set by the sweep";
     const BUTTONS: &str = "buttons only; the sweep never presses them (they open folders, sign in or change files)";
     match id {
-        S::Theme | S::Contrast | S::NpVolume | S::CoverShape | S::CoverDir | S::RingStyle | S::Ambient | S::BgColors
-        | S::LyricsStyle | S::LyricsUnit | S::NpMotion | S::ToastTime | S::LyricsUi | S::LyricsGpu | S::LyricsStreamKeep
-        | S::OpusBitrate | S::RadioNewShare | S::ProfileNames | S::LikeDownload | S::AlbumLike | S::SingleLike
-        | S::LikedAlbumsPlace | S::UpgradeBar | S::UpgradeAuto | S::YoutubeFallback | S::PlaylistSync | S::AlbumDate
-        | S::DesignStyle | S::GlassVariant => Spec::Choice(Segments),
+        S::Theme
+        | S::Contrast
+        | S::NpVolume
+        | S::CoverShape
+        | S::CoverDir
+        | S::RingStyle
+        | S::Ambient
+        | S::BgColors
+        | S::LyricsStyle
+        | S::LyricsUnit
+        | S::NpMotion
+        | S::ToastTime
+        | S::LyricsUi
+        | S::LyricsGpu
+        | S::LyricsStreamKeep
+        | S::OpusBitrate
+        | S::RadioNewShare
+        | S::ProfileNames
+        | S::LikeDownload
+        | S::AlbumLike
+        | S::SingleLike
+        | S::LikedAlbumsPlace
+        | S::UpgradeBar
+        | S::UpgradeAuto
+        | S::YoutubeFallback
+        | S::PlaylistSync
+        | S::AlbumDate
+        | S::DesignStyle
+        | S::GlassVariant
+        | S::KaraokeModel => Spec::Choice(Segments),
         // Swatches, picked like segments.
         S::BgHue => Spec::Choice(Segments),
         S::Language | S::Scheme | S::WaveFallback | S::LyricsGap | S::DblClickShape | S::NewShareBy(_) | S::RadioNoRepeat | S::RadioExplore
@@ -320,6 +345,13 @@ fn spec(id: SettingId) -> Spec {
         S::LyricsFromStreams => Spec::Switch(|p| &mut p.lyrics_from_streams),
         S::LyricsStreams => Spec::Switch(|p| &mut p.lyrics_streams),
         S::LyricsModels => Spec::Fixed(List, "a «Модели» row that opens the list; the sweep never opens it and never presses «Скачать» / delete"),
+        S::KaraokeCache => Spec::Count(
+            |p| &mut p.karaoke_cache_mb,
+            v::KARAOKE_CACHE_MB_MIN as f32,
+            v::KARAOKE_CACHE_MB_MAX as f32,
+            128.0,
+        ),
+        S::KaraokeShowButton => Spec::Switch(|p| &mut p.karaoke_show_button),
         S::ShuffleRadio => Spec::Switch(|p| &mut p.shuffle_radio),
         S::OutputDevice => Spec::OutputDevice,
         S::Gapless => Spec::Switch(|p| &mut p.gapless),
@@ -879,6 +911,7 @@ impl Survey {
 /// download source available.
 pub fn survey_state() -> ViewState {
     let mut state = ViewState::default();
+    state.karaoke.available = true;
     state.downloads.sources = v::SourceKey::ALL
         .iter()
         .map(|k| v::SourceView { key: *k, name: k.display_name().to_owned(), available: true, status: None })
@@ -933,7 +966,10 @@ mod tests {
             | S::ApiTokens | S::MeshEnabled | S::MeshDevices | S::MeshNearby | S::MeshKeepMasters
             | S::LowBandwidth | S::NetBgRecs | S::NetBgEnrichment | S::NetBgUpgrades | S::NetBgPreviews | S::AppUpdates | S::DiagnosticLogs
             | S::CloudBackupEnabled | S::CloudBackupProvider | S::CloudBackupAccount | S::CloudBackupLimit
-            | S::LyricsKeepMisfits => pos(id),
+            | S::LyricsKeepMisfits
+            | S::KaraokeModel
+            | S::KaraokeCache
+            | S::KaraokeShowButton => pos(id),
         }
     }
 
@@ -1030,6 +1066,24 @@ mod tests {
             for r in &rows {
                 assert!(ALL.contains(&r.id), "{:?}", r.id);
                 assert!(!r.label.is_empty() && !r.group.is_empty(), "{:?}", r.id);
+                assert!(
+                    !r.label.to_lowercase().contains("минусов"),
+                    "{:?}: {}",
+                    r.id,
+                    r.label
+                );
+                assert!(
+                    !r.group.to_lowercase().contains("минусов"),
+                    "{:?}: {}",
+                    r.id,
+                    r.group
+                );
+            }
+            if tab == settings_help::TAB_LYRICS {
+                let ids: Vec<SettingId> = rows.iter().map(|r| r.id).collect();
+                assert!(ids.contains(&SettingId::KaraokeModel));
+                assert!(ids.contains(&SettingId::KaraokeCache));
+                assert!(ids.contains(&SettingId::KaraokeShowButton));
             }
         }
     }

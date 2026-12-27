@@ -280,6 +280,12 @@ pub(crate) struct OutputUi {
 }
 
 impl OutputUi {
+    pub(crate) fn is_open(&self) -> bool {
+        self.open
+    }
+}
+
+impl OutputUi {
     fn note(&mut self, id: Id, rect: Rect) {
         self.last_button = Some(rect);
         if self.from == Some(id) {

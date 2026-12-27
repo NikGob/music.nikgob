@@ -14,8 +14,65 @@ use crate::error::Result;
 use crate::migrations;
 use crate::util::{meta_get, meta_set};
 
-/// Read-only connections kept for UI-adjacent reads.
-const READ_POOL_SIZE: usize = 4;
+/// Maximum WAL file size retained after checkpoints (16 MiB).
+const WAL_JOURNAL_SIZE_LIMIT: i64 = 16 * 1024 * 1024;
+/// Auto-checkpoint threshold in pages (~4 MiB at 4 KiB pages).
+const WAL_AUTOCHECKPOINT_PAGES: i64 = 1000;
+/// Ephemeral `meta` key prefixes excluded from daily backups and pruned by TTL.
+const EPHEMERAL_CACHE_PREFIXES: &[&str] = &[
+    "cache.radio_new.",
+    "cache.discography.",
+    "cache.discover.",
+    "cache.releases.",
+    "cache.recs.",
+    "cache.niche.",
+];
+
+/// Adaptive SQLite connection pool and page cache budget sized to system RAM.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PoolTuning {
+    readers: usize,
+    writer_cache_kib: i64,
+    reader_cache_kib: i64,
+}
+
+fn system_ram_mib() -> u64 {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    if let Ok(text) = std::fs::read_to_string("/proc/meminfo") {
+        for line in text.lines() {
+            if let Some(rest) = line.strip_prefix("MemTotal:")
+                && let Some(kb) = rest.split_whitespace().next().and_then(|s| s.parse::<u64>().ok())
+            {
+                return kb / 1024;
+            }
+        }
+    }
+    // Desktop Windows/macOS fallback (8 GiB tier).
+    8192
+}
+
+const fn pool_tuning_for(ram_mib: u64, is_android: bool) -> PoolTuning {
+    if ram_mib <= 1024 {
+        PoolTuning { readers: 1, writer_cache_kib: 4_000, reader_cache_kib: 4_000 }
+    } else if ram_mib <= 2560 {
+        PoolTuning { readers: 2, writer_cache_kib: 6_000, reader_cache_kib: 8_000 }
+    } else if is_android {
+        if ram_mib <= 4608 {
+            PoolTuning { readers: 2, writer_cache_kib: 8_000, reader_cache_kib: 8_000 }
+        } else {
+            PoolTuning { readers: 2, writer_cache_kib: 8_000, reader_cache_kib: 12_000 }
+        }
+    } else if ram_mib <= 4608 {
+        PoolTuning { readers: 2, writer_cache_kib: 8_000, reader_cache_kib: 12_000 }
+    } else {
+        PoolTuning { readers: 4, writer_cache_kib: 16_000, reader_cache_kib: 24_000 }
+    }
+}
+
+fn pool_tuning() -> PoolTuning {
+    pool_tuning_for(system_ram_mib(), cfg!(target_os = "android"))
+}
+
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 /// Pages one step of [`Library::backup_to`] copies (4 MB of 4 KB pages).
 const BACKUP_STEP_PAGES: i32 = 1024;
@@ -69,8 +126,12 @@ struct Inner {
 
 impl Drop for Inner {
     fn drop(&mut self) {
+        // Close every read-only pooled connection BEFORE checkpointing so
+        // SQLite can truncate `-wal` cleanly instead of leaving stale frames.
+        drop(self.readers.take());
         if self.path.is_some() {
-            let _ = lock(&self.writer).execute_batch("PRAGMA optimize");
+            let conn = lock(&self.writer);
+            let _ = conn.execute_batch("PRAGMA optimize; PRAGMA wal_checkpoint(TRUNCATE);");
         }
     }
 }
@@ -171,23 +232,179 @@ pub fn register_functions(conn: &Connection) -> Result<()> {
     prepare_writer(conn).map(|_| ())
 }
 
-fn configure(conn: &Connection, writer: bool) -> Result<()> {
+fn configure(conn: &Connection, writer: bool, cache_kib: i64) -> Result<()> {
     conn.busy_timeout(BUSY_TIMEOUT)?;
     // Hot reads (queue rows, cards, likes) keep their statements prepared.
     conn.set_prepared_statement_cache_capacity(64);
     conn.pragma_update(None, "temp_store", "MEMORY")?;
-    // 16 MB of pages for the writer, 24 MB for each reader (LIFO checkout keeps
-    // 1–2 readers hot, covering the library/recs working set without repeated
-    // ReadFile cache thrashing). No memory mapping: on Windows a file mapped by
-    // the readers cannot be truncated by the writer's checkpoint, and an I/O
-    // error in a mapping ends the process instead of failing the query.
-    conn.pragma_update(None, "cache_size", if writer { -16_000 } else { -24_000 })?;
+    // Adaptive per-connection page cache sized by system RAM (LIFO checkout keeps
+    // 1–2 readers hot without oversubscribing low-RAM devices like Pi/Android).
+    // No memory mapping: on Windows a file mapped by readers cannot be truncated
+    // by the writer's checkpoint, and an I/O error in a mapping aborts the process.
+    conn.pragma_update(None, "cache_size", -cache_kib)?;
     if writer {
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
+        conn.pragma_update(None, "journal_size_limit", WAL_JOURNAL_SIZE_LIMIT)?;
+        conn.pragma_update(None, "wal_autocheckpoint", WAL_AUTOCHECKPOINT_PAGES)?;
     } else {
         conn.pragma_update(None, "query_only", "ON")?;
+    }
+    Ok(())
+}
+
+/// Ensures the auxiliary `lyrics_text_meta` and `lyrics_meta` index tables and
+/// their sync triggers exist (without bumping `SCHEMA_VERSION`), backfilling
+/// existing rows once so `track_facts()` and `lyrics_stamp()` never scan
+/// `lyrics` or `lyrics_text` text/JSON overflow pages.
+fn ensure_lyrics_text_meta(conn: &mut Connection) -> Result<()> {
+    // v3 adds `fetched_at` so `lyrics_stamp()` reads only tiny metadata rows
+    // instead of scanning `lyrics_text` overflow pages; keeps v2's `DELETE` +
+    // `INSERT` trigger pattern so `ON CONFLICT DO UPDATE` never collides.
+    const TEXT_META_KEY: &str = "lyrics_text_meta.v3";
+    if meta_get(conn, TEXT_META_KEY)?.is_none() {
+        let tx = conn.transaction()?;
+        tx.execute_batch(
+            "DROP TABLE IF EXISTS lyrics_text_meta;
+             CREATE TABLE lyrics_text_meta (
+                 track_id   TEXT NOT NULL,
+                 source     TEXT NOT NULL,
+                 has_words  INTEGER NOT NULL DEFAULT 0,
+                 has_lines  INTEGER NOT NULL DEFAULT 0,
+                 fetched_at INTEGER NOT NULL DEFAULT 0,
+                 PRIMARY KEY (track_id, source)
+             ) WITHOUT ROWID;
+             CREATE INDEX IF NOT EXISTS lyrics_text_meta_words
+                 ON lyrics_text_meta(track_id) WHERE has_words = 1;
+             CREATE INDEX IF NOT EXISTS lyrics_text_meta_lines
+                 ON lyrics_text_meta(track_id) WHERE has_lines = 1;
+             DROP TRIGGER IF EXISTS lyrics_text_meta_ai;
+             DROP TRIGGER IF EXISTS lyrics_text_meta_au;
+             DROP TRIGGER IF EXISTS lyrics_text_meta_ad;
+             CREATE TRIGGER lyrics_text_meta_ai AFTER INSERT ON lyrics_text
+             BEGIN
+                 DELETE FROM lyrics_text_meta
+                  WHERE track_id = NEW.track_id AND source = NEW.source;
+                 INSERT INTO lyrics_text_meta(track_id, source, has_words, has_lines, fetched_at)
+                 VALUES (
+                     NEW.track_id,
+                     NEW.source,
+                     CASE WHEN NEW.body IS NOT NULL AND instr(NEW.body, '\"words\":[{') > 0 THEN 1 ELSE 0 END,
+                     CASE WHEN NEW.body IS NOT NULL AND NEW.body != '[]' THEN 1 ELSE 0 END,
+                     NEW.fetched_at
+                 );
+             END;
+             CREATE TRIGGER lyrics_text_meta_au AFTER UPDATE OF body, fetched_at ON lyrics_text
+             BEGIN
+                 DELETE FROM lyrics_text_meta
+                  WHERE track_id = NEW.track_id AND source = NEW.source;
+                 INSERT INTO lyrics_text_meta(track_id, source, has_words, has_lines, fetched_at)
+                 VALUES (
+                     NEW.track_id,
+                     NEW.source,
+                     CASE WHEN NEW.body IS NOT NULL AND instr(NEW.body, '\"words\":[{') > 0 THEN 1 ELSE 0 END,
+                     CASE WHEN NEW.body IS NOT NULL AND NEW.body != '[]' THEN 1 ELSE 0 END,
+                     NEW.fetched_at
+                 );
+             END;
+             CREATE TRIGGER lyrics_text_meta_ad AFTER DELETE ON lyrics_text
+             BEGIN
+                 DELETE FROM lyrics_text_meta WHERE track_id = OLD.track_id AND source = OLD.source;
+             END;",
+        )?;
+        tx.execute(
+            "INSERT OR REPLACE INTO lyrics_text_meta(track_id, source, has_words, has_lines, fetched_at)
+             SELECT track_id,
+                    source,
+                    CASE WHEN body IS NOT NULL AND instr(body, '\"words\":[{') > 0 THEN 1 ELSE 0 END,
+                    CASE WHEN body IS NOT NULL AND body != '[]' THEN 1 ELSE 0 END,
+                    fetched_at
+               FROM lyrics_text",
+            [],
+        )?;
+        meta_set(&tx, TEXT_META_KEY, "1")?;
+        tx.commit()?;
+    }
+
+    const LYRICS_META_KEY: &str = "lyrics_meta.v1";
+    if meta_get(conn, LYRICS_META_KEY)?.is_none() {
+        let tx = conn.transaction()?;
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS lyrics_meta (
+                 track_id     TEXT PRIMARY KEY,
+                 instrumental INTEGER NOT NULL DEFAULT 0,
+                 has_synced   INTEGER NOT NULL DEFAULT 0,
+                 has_plain    INTEGER NOT NULL DEFAULT 0,
+                 fetched_at   INTEGER NOT NULL DEFAULT 0
+             ) WITHOUT ROWID;
+             DROP TRIGGER IF EXISTS lyrics_meta_ai;
+             DROP TRIGGER IF EXISTS lyrics_meta_au;
+             DROP TRIGGER IF EXISTS lyrics_meta_ad;
+             CREATE TRIGGER lyrics_meta_ai AFTER INSERT ON lyrics
+             BEGIN
+                 DELETE FROM lyrics_meta WHERE track_id = NEW.track_id;
+                 INSERT INTO lyrics_meta(track_id, instrumental, has_synced, has_plain, fetched_at)
+                 VALUES (
+                     NEW.track_id,
+                     CASE WHEN NEW.instrumental != 0 THEN 1 ELSE 0 END,
+                     CASE WHEN COALESCE(NEW.synced, '') != '' THEN 1 ELSE 0 END,
+                     CASE WHEN COALESCE(NEW.plain, '') != '' THEN 1 ELSE 0 END,
+                     NEW.fetched_at
+                 );
+             END;
+             CREATE TRIGGER lyrics_meta_au AFTER UPDATE OF synced, plain, instrumental, fetched_at ON lyrics
+             BEGIN
+                 DELETE FROM lyrics_meta WHERE track_id = NEW.track_id;
+                 INSERT INTO lyrics_meta(track_id, instrumental, has_synced, has_plain, fetched_at)
+                 VALUES (
+                     NEW.track_id,
+                     CASE WHEN NEW.instrumental != 0 THEN 1 ELSE 0 END,
+                     CASE WHEN COALESCE(NEW.synced, '') != '' THEN 1 ELSE 0 END,
+                     CASE WHEN COALESCE(NEW.plain, '') != '' THEN 1 ELSE 0 END,
+                     NEW.fetched_at
+                 );
+             END;
+             CREATE TRIGGER lyrics_meta_ad AFTER DELETE ON lyrics
+             BEGIN
+                 DELETE FROM lyrics_meta WHERE track_id = OLD.track_id;
+             END;",
+        )?;
+        tx.execute(
+            "INSERT OR REPLACE INTO lyrics_meta(track_id, instrumental, has_synced, has_plain, fetched_at)
+             SELECT track_id,
+                    CASE WHEN instrumental != 0 THEN 1 ELSE 0 END,
+                    CASE WHEN COALESCE(synced, '') != '' THEN 1 ELSE 0 END,
+                    CASE WHEN COALESCE(plain, '') != '' THEN 1 ELSE 0 END,
+                    fetched_at
+               FROM lyrics",
+            [],
+        )?;
+        meta_set(&tx, LYRICS_META_KEY, "1")?;
+        tx.commit()?;
+    }
+
+    // Idempotent hot-path indexes (no SCHEMA_VERSION bump).
+    const INDEXES_KEY: &str = "perf_indexes.v1";
+    if meta_get(conn, INDEXES_KEY)?.is_none() {
+        let tx = conn.transaction()?;
+        tx.execute_batch(
+            "CREATE INDEX IF NOT EXISTS event_type_ts
+                 ON event(type, ts, id);
+             CREATE INDEX IF NOT EXISTS source_kind_trashed
+                 ON source(kind, trashed_at, track_id);
+             CREATE INDEX IF NOT EXISTS track_active_quality
+                 ON track(active_quality, seq)
+                 WHERE deleted_at IS NULL AND in_library = 1;
+             CREATE INDEX IF NOT EXISTS source_quality_ok
+                 ON source_quality(source_id)
+                 WHERE failed IS NULL;
+             CREATE INDEX IF NOT EXISTS track_release_live
+                 ON track(release_id, in_library, has_local, active_quality)
+                 WHERE deleted_at IS NULL;",
+        )?;
+        meta_set(&tx, INDEXES_KEY, "1")?;
+        tx.commit()?;
     }
     Ok(())
 }
@@ -201,18 +418,39 @@ impl Library {
         {
             std::fs::create_dir_all(parent)?;
         }
+        let tuning = pool_tuning();
         let mut writer = Connection::open(path)?;
-        configure(&writer, true)?;
+        // Set INCREMENTAL auto_vacuum before the first table on brand-new databases.
+        if migrations::user_version(&writer)? == 0 {
+            let _ = writer.pragma_update(None, "auto_vacuum", "INCREMENTAL");
+        }
+        configure(&writer, true, tuning.writer_cache_kib)?;
         let shared = prepare_writer(&writer)?;
         migrations::migrate(&mut writer)?;
+        // Activate INCREMENTAL auto_vacuum once on existing databases before
+        // opening pooled readers; otherwise reclaim a small slice of freelist pages.
+        // Note: SQLite's `PRAGMA auto_vacuum` immediately reports the pending value
+        // in memory after `pragma_update`, so check `av != 2` *before* updating and
+        // run the one-time `VACUUM` directly to persist INCREMENTAL in the file header.
+        let av: i64 = writer.query_row("PRAGMA auto_vacuum", [], |r| r.get(0)).unwrap_or(0);
+        if av != 2 {
+            let _ = writer.pragma_update(None, "auto_vacuum", "INCREMENTAL");
+            if writer.query_row("PRAGMA page_count", [], |r| r.get::<_, i64>(0)).unwrap_or(0) > 0
+                && let Err(e) = writer.execute_batch("VACUUM")
+            {
+                log::warn!("library: one-time VACUUM for INCREMENTAL auto_vacuum skipped: {e}");
+            }
+        } else {
+            let _ = writer.execute_batch("PRAGMA incremental_vacuum(200)");
+        }
 
-        let mut readers = Vec::with_capacity(READ_POOL_SIZE);
-        for _ in 0..READ_POOL_SIZE {
+        let mut readers = Vec::with_capacity(tuning.readers);
+        for _ in 0..tuning.readers {
             let conn = Connection::open_with_flags(
                 path,
                 OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
             )?;
-            configure(&conn, false)?;
+            configure(&conn, false, tuning.reader_cache_kib)?;
             readers.push(conn);
         }
         Self::from_parts(
@@ -228,8 +466,9 @@ impl Library {
 
     /// A private in-memory database (tests). Reads share the writer connection.
     pub fn open_in_memory() -> Result<Self> {
+        let tuning = pool_tuning();
         let mut writer = Connection::open_in_memory()?;
-        configure(&writer, true)?;
+        configure(&writer, true, tuning.writer_cache_kib)?;
         let shared = prepare_writer(&writer)?;
         migrations::migrate(&mut writer)?;
         Self::from_parts(writer, None, None, shared)
@@ -242,6 +481,7 @@ impl Library {
         shared: Shared,
     ) -> Result<Self> {
         let Shared { album_likes_tracks, clock } = shared;
+        ensure_lyrics_text_meta(&mut writer)?;
         if let Some(pool) = &readers {
             for conn in pool.conns.lock().unwrap_or_else(PoisonError::into_inner).iter() {
                 add_functions(conn, &album_likes_tracks)?;
@@ -425,8 +665,74 @@ impl Library {
                 }
             }
         }
+        // Strip ephemeral recommendation/discovery JSON caches from the backup
+        // file so daily backups never duplicate megabytes of disposable caches.
+        let mut stripped = 0usize;
+        for prefix in EPHEMERAL_CACHE_PREFIXES {
+            if let Ok(n) = dst.execute("DELETE FROM meta WHERE key LIKE ?1", [format!("{prefix}%")]) {
+                stripped += n;
+            }
+        }
+        if stripped > 0 {
+            let _ = dst.execute_batch("PRAGMA incremental_vacuum;");
+        }
         dst.close().map_err(|(_, e)| e)?;
         Ok(())
+    }
+
+    /// Releases idle SQLite page-cache memory across the writer and every
+    /// currently idle pooled reader connection (`PRAGMA shrink_memory`),
+    /// reclaims a small slice of freelist pages, and clears cached listening
+    /// events. Non-blocking on the writer if a write is in progress; safe to
+    /// call from `LowMemory`, `detach_ui`, or tray-hide handlers.
+    pub fn shrink_memory(&self) {
+        *lock(&self.inner.listening) = None;
+        if let Ok(conn) = self.inner.writer.try_lock() {
+            let _ = conn.execute_batch("PRAGMA shrink_memory; PRAGMA incremental_vacuum(200);");
+        }
+        if let Some(pool) = &self.inner.readers {
+            let conns = lock(&pool.conns);
+            for conn in conns.iter() {
+                let _ = conn.execute_batch("PRAGMA shrink_memory;");
+            }
+        }
+    }
+
+    /// Deletes expired or excess ephemeral `cache.*` rows from `meta`
+    /// (`cache.radio_new.*`, `cache.discography.*`, `cache.discover.*`,
+    /// `cache.releases.*`, `cache.recs.*`, `cache.niche.*`). Keeps entries
+    /// newer than `max_age_ms` up to `max_per_prefix` newest entries per prefix.
+    pub fn prune_ephemeral_cache(&self, max_age_ms: i64, max_per_prefix: usize) -> Result<usize> {
+        let now = crate::util::now_ms();
+        let cutoff = now.saturating_sub(max_age_ms.max(0));
+        self.write(|tx| {
+            let mut removed = 0usize;
+            for prefix in EPHEMERAL_CACHE_PREFIXES {
+                let mut rows: Vec<(String, i64)> = {
+                    let mut stmt = tx.prepare_cached("SELECT key, value FROM meta WHERE key LIKE ?1")?;
+                    let mapped = stmt.query_map([format!("{prefix}%")], |r| {
+                        let key: String = r.get(0)?;
+                        let val: String = r.get(1)?;
+                        let ts = val
+                            .split_once('|')
+                            .and_then(|(t, _)| t.parse::<i64>().ok())
+                            .unwrap_or(0);
+                        Ok((key, ts))
+                    })?;
+                    mapped.collect::<rusqlite::Result<_>>()?
+                };
+                if rows.is_empty() {
+                    continue;
+                }
+                rows.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                for (idx, (key, ts)) in rows.into_iter().enumerate() {
+                    if ts < cutoff || idx >= max_per_prefix {
+                        removed += tx.execute("DELETE FROM meta WHERE key = ?1", [key])?;
+                    }
+                }
+            }
+            Ok(removed)
+        })
     }
 
     /// The listening events kept from the last read, with their stamp.
@@ -434,8 +740,8 @@ impl Library {
         lock(&self.inner.listening).clone()
     }
 
-    pub(crate) fn keep_listening(&self, stamp: (i64, i64, u64), events: &[Event]) {
-        *lock(&self.inner.listening) = Some((stamp, Arc::new(events.to_vec())));
+    pub(crate) fn keep_listening(&self, stamp: (i64, i64, u64), events: Arc<Vec<Event>>) {
+        *lock(&self.inner.listening) = Some((stamp, events));
     }
 
     /// Runs `f` against a read-only snapshot.
@@ -558,5 +864,76 @@ impl std::fmt::Debug for Library {
         f.debug_struct("Library")
             .field("pooled_reads", &self.inner.readers.is_some())
             .finish_non_exhaustive()
+    }
+}
+
+#[cfg(test)]
+mod hygiene_tests {
+    use super::*;
+
+    #[test]
+    fn pool_tuning_scales_down_for_low_ram_and_android() {
+        let pi = pool_tuning_for(1024, false);
+        assert_eq!((pi.readers, pi.writer_cache_kib, pi.reader_cache_kib), (1, 4_000, 4_000));
+        let android_4g = pool_tuning_for(4096, true);
+        assert_eq!((android_4g.readers, android_4g.writer_cache_kib, android_4g.reader_cache_kib), (2, 8_000, 8_000));
+        let android_8g = pool_tuning_for(8192, true);
+        assert_eq!((android_8g.readers, android_8g.writer_cache_kib, android_8g.reader_cache_kib), (2, 8_000, 12_000));
+        let desktop = pool_tuning_for(16384, false);
+        assert_eq!((desktop.readers, desktop.writer_cache_kib, desktop.reader_cache_kib), (4, 16_000, 24_000));
+    }
+
+    #[test]
+    fn db_enables_incremental_vacuum_truncates_wal_on_drop_and_prunes_ephemeral_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("library.sqlite");
+        {
+            let lib = Library::open(&db_path).unwrap();
+            let (av, limit): (i64, i64) = lib
+                .with_writer(|c| {
+                    Ok((
+                        c.query_row("PRAGMA auto_vacuum", [], |r| r.get(0))?,
+                        c.query_row("PRAGMA journal_size_limit", [], |r| r.get(0))?,
+                    ))
+                })
+                .unwrap();
+            assert_eq!(av, 2, "INCREMENTAL auto_vacuum must be active");
+            assert_eq!(limit, WAL_JOURNAL_SIZE_LIMIT);
+
+            // Populate ephemeral cache entries: 1 expired, 3 fresh (keep max 2).
+            let now = crate::util::now_ms();
+            let old = now - 30 * 86_400_000;
+            lib.set_meta_value("cache.radio_new.expired", &format!("{old}|{{}}")).unwrap();
+            lib.set_meta_value("cache.radio_new.fresh1", &format!("{}|{{}}", now - 3_000)).unwrap();
+            lib.set_meta_value("cache.radio_new.fresh2", &format!("{}|{{}}", now - 2_000)).unwrap();
+            lib.set_meta_value("cache.radio_new.fresh3", &format!("{}|{{}}", now - 1_000)).unwrap();
+            lib.set_meta_value("keep.permanent", "1").unwrap();
+
+            let pruned = lib.prune_ephemeral_cache(14 * 86_400_000, 2).unwrap();
+            assert_eq!(pruned, 2);
+            assert_eq!(lib.meta_value("cache.radio_new.expired").unwrap(), None);
+            assert_eq!(lib.meta_value("cache.radio_new.fresh1").unwrap(), None);
+            assert!(lib.meta_value("cache.radio_new.fresh2").unwrap().is_some());
+            assert!(lib.meta_value("cache.radio_new.fresh3").unwrap().is_some());
+            assert_eq!(lib.meta_value("keep.permanent").unwrap().as_deref(), Some("1"));
+
+            // Online backup strips remaining ephemeral cache.* keys while keeping durable meta.
+            let backup_path = dir.path().join("backup.sqlite");
+            lib.backup_to(&backup_path).unwrap();
+            let bconn = Connection::open(&backup_path).unwrap();
+            let eph_left: i64 = bconn
+                .query_row("SELECT COUNT(*) FROM meta WHERE key LIKE 'cache.radio_new.%'", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(eph_left, 0);
+            let perm: Option<String> = meta_get(&bconn, "keep.permanent").unwrap();
+            assert_eq!(perm.as_deref(), Some("1"));
+
+            lib.shrink_memory();
+        }
+        // After dropping `Library`, pooled readers were closed first and WAL was truncated.
+        let wal = dir.path().join("library.sqlite-wal");
+        if wal.exists() {
+            assert_eq!(std::fs::metadata(&wal).unwrap().len(), 0);
+        }
     }
 }

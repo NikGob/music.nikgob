@@ -10,7 +10,7 @@ export const load: PageServerLoad = async ({ params, url, fetch, locals }) => {
 		error(404, t.errorNotFound);
 	}
 	const from = url.searchParams.get('from');
-	const res = await fetchCardBySlug(fetch, slug, { view: true, from });
+	const res = await fetchCardBySlug(fetch, slug, { view: true, from, clientIp: locals.clientIp });
 	if (!res.data) {
 		throwForApiStatus(res.status, t.errorNotFound, locals.locale);
 	}

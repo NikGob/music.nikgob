@@ -10,7 +10,12 @@ homepage.workspace = true
 repository.workspace = true
 publish.workspace = true
 
+[features]
+# Minimal read-only & batch-seeding hooks for the offline `perf_bench` suite.
+perf-bench = []
+
 [dependencies]
+flate2 = "1"
 nikgob-core.workspace = true
 rusqlite = { version = "0.40", features = ["backup", "bundled", "functions"] }
 serde = { version = "1", features = ["derive"] }

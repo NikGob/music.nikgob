@@ -5,6 +5,10 @@
 //! its tab; albums under headers that follow the sort; a virtualized track
 //! table on «Треки».
 
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+use std::sync::Arc;
+
 use egui::{Align, Id, Rect, Sense, Stroke, Ui, UiBuilder, Widget as _, pos2, vec2};
 use nikgob_view::{
     ArtistCard, Command, LibraryTab, PlaylistCard, ReleaseCard, ReleaseSort, ReleaseType, Route, TrackRow,
@@ -489,33 +493,132 @@ fn playlists_tab(
     playlist_items(ui, &shown, pages, is_list, out)
 }
 
-fn albums_tab(
-    ui: &mut Ui,
-    state: &ViewState,
-    pages: &mut PageState,
-    out: &mut Vec<Command>,
-    words: &[String],
+const DAY_MS: i64 = 24 * 3600 * 1000;
+
+#[derive(Clone, PartialEq, Eq)]
+struct AlbumsCacheKey {
+    data_hash: u64,
+    sort: ReleaseSort,
+    release_filter: usize,
+    release_source: usize,
+    only_downloaded: bool,
+    query: String,
+    cols: usize,
     is_list: bool,
-) -> Option<Route> {
+    day_bucket: i64,
+    locale: i18n::Locale,
+}
+
+#[derive(Clone)]
+struct AlbumsTabCache {
+    last_revision: u64,
+    key: AlbumsCacheKey,
+    shown_indices: Arc<Vec<usize>>,
+    groups: Arc<Vec<shelf::Group>>,
+}
+
+/// Fast zero-allocation structural digest of `lib.releases` and `lib.liked_albums`
+/// so playback-tick `ViewState::revision` bumps never rebuild album grouping.
+fn albums_data_hash(lib: &nikgob_view::LibraryView, include_liked: bool) -> u64 {
+    let mut h = DefaultHasher::new();
+    lib.releases.len().hash(&mut h);
+    for r in &lib.releases {
+        r.id.hash(&mut h);
+        (r.release_type as u8).hash(&mut h);
+        r.local_tracks.hash(&mut h);
+        r.mine.hash(&mut h);
+        r.mine_local.hash(&mut h);
+        r.total_tracks.hash(&mut h);
+        r.year.hash(&mut h);
+        r.added_at.hash(&mut h);
+        r.title.as_bytes().hash(&mut h);
+        r.artist.as_bytes().hash(&mut h);
+    }
+    if include_liked {
+        lib.liked_albums.len().hash(&mut h);
+        for (_, l) in &lib.liked_albums {
+            l.id.hash(&mut h);
+        }
+    }
+    h.finish()
+}
+
+fn cached_albums(
+    ctx: &egui::Context,
+    state: &ViewState,
+    pages: &PageState,
+    words: &[String],
+    cols: usize,
+    is_list: bool,
+    now: i64,
+) -> Arc<AlbumsTabCache> {
     let lib = &state.library;
-    widgets::edition_offers(ui, state, None, out);
-    // Looked up once per release, not scanned for each.
+    let sort = lib.release_sort;
+    let day_bucket = if sort == ReleaseSort::Added { now / DAY_MS } else { 0 };
+    let locale = state.prefs.resolved_locale();
+    let cache_id = Id::new("lib-albums-tab-cache");
+
+    let prev = ctx.data(|d| d.get_temp::<Arc<AlbumsTabCache>>(cache_id));
+    if let Some(ref c) = prev
+        && c.last_revision == state.revision
+        && c.key.sort == sort
+        && c.key.release_filter == pages.release_filter
+        && c.key.release_source == pages.release_source
+        && c.key.only_downloaded == state.prefs.library_only_downloaded
+        && c.key.query == pages.library_filter
+        && c.key.cols == cols
+        && c.key.is_list == is_list
+        && c.key.day_bucket == day_bucket
+        && c.key.locale == locale
+    {
+        return Arc::clone(c);
+    }
+
+    let data_hash = albums_data_hash(lib, pages.release_filter == LIKED_FILTER);
+    let key = AlbumsCacheKey {
+        data_hash,
+        sort,
+        release_filter: pages.release_filter,
+        release_source: pages.release_source,
+        only_downloaded: state.prefs.library_only_downloaded,
+        query: pages.library_filter.clone(),
+        cols,
+        is_list,
+        day_bucket,
+        locale,
+    };
+
+    if let Some(ref c) = prev
+        && c.key == key
+    {
+        let refreshed = Arc::new(AlbumsTabCache {
+            last_revision: state.revision,
+            key: c.key.clone(),
+            shown_indices: Arc::clone(&c.shown_indices),
+            groups: Arc::clone(&c.groups),
+        });
+        ctx.data_mut(|d| d.insert_temp(cache_id, Arc::clone(&refreshed)));
+        return refreshed;
+    }
+
+    // Looked up once per rebuild, not scanned for each release.
     let liked: std::collections::HashSet<_> = if pages.release_filter == LIKED_FILTER {
         lib.liked_albums.iter().map(|(_, l)| l.id).collect()
     } else {
         std::collections::HashSet::new()
     };
-    let shown: Vec<&ReleaseCard> = lib
+    let shown_indices: Vec<usize> = lib
         .releases
         .iter()
-        .filter(|r| match pages.release_filter {
+        .enumerate()
+        .filter(|(_, r)| match pages.release_filter {
             1 => matches!(r.release_type, ReleaseType::Album | ReleaseType::Compilation),
             2 => r.release_type == ReleaseType::Single,
             3 => r.release_type == ReleaseType::Ep,
             LIKED_FILTER => liked.contains(&r.id),
             _ => true,
         })
-        .filter(|r| match pages.release_source {
+        .filter(|(_, r)| match pages.release_source {
             _ if state.prefs.library_only_downloaded => true,
             1 => r.local_tracks > 0,
             // An album only some songs of which are the user's lacks only
@@ -526,28 +629,58 @@ fn albums_tab(
             },
             _ => true,
         })
-        .filter(|r| shelf::release_matches(words, r))
+        .filter(|(_, r)| shelf::release_matches(words, r))
+        .map(|(i, _)| i)
         .collect();
-    album_chips(ui, state, pages, shown.len(), !lib.liked_albums.is_empty());
-    if shown.is_empty() {
+    let keys: Vec<String> = shown_indices
+        .iter()
+        .map(|&i| shelf::group_key(sort, &lib.releases[i], now))
+        .collect();
+    // Letters join into spans of two rows or more.
+    let groups = shelf::groups(sort, &keys, cols * 2);
+    let built = Arc::new(AlbumsTabCache {
+        last_revision: state.revision,
+        key,
+        shown_indices: Arc::new(shown_indices),
+        groups: Arc::new(groups),
+    });
+    ctx.data_mut(|d| d.insert_temp(cache_id, Arc::clone(&built)));
+    built
+}
+
+fn albums_tab(
+    ui: &mut Ui,
+    state: &ViewState,
+    pages: &mut PageState,
+    out: &mut Vec<Command>,
+    words: &[String],
+    is_list: bool,
+) -> Option<Route> {
+    let lib = &state.library;
+    widgets::edition_offers(ui, state, None, out);
+    let cols = if is_list { 4 } else { widgets::columns(ui.available_width(), widgets::CARD_W) };
+    let now = now_ms();
+    let cache = cached_albums(ui.ctx(), state, pages, words, cols, is_list, now);
+    album_chips(ui, state, pages, cache.shown_indices.len(), !lib.liked_albums.is_empty());
+    if cache.shown_indices.is_empty() {
         no_results(ui, pages);
         return None;
     }
-    // Headers that follow the sort: letters joined to fill a row, decades,
-    // or how long ago the albums came in.
-    let sort = lib.release_sort;
-    let cols = if is_list { 4 } else { widgets::columns(ui.available_width(), widgets::CARD_W) };
-    let now = now_ms();
-    let keys: Vec<String> = shown.iter().map(|r| shelf::group_key(sort, r, now)).collect();
-    // Letters join into spans of two rows or more.
-    let groups = shelf::groups(sort, &keys, cols * 2);
     let mut nav = None;
-    if !shelf::worth_headers(groups.len(), shown.len(), is_list, cols) {
-        return release_items(ui, &shown, is_list, "grid", out);
+    if !shelf::worth_headers(cache.groups.len(), cache.shown_indices.len(), is_list, cols) {
+        return release_items_indexed(ui, &lib.releases, &cache.shown_indices, is_list, "grid", out);
     }
-    for (n, g) in groups.iter().enumerate() {
+    for (n, g) in cache.groups.iter().enumerate() {
         group_label(ui, &g.label, n == 0);
-        nav = release_items(ui, &shown[g.range.clone()], is_list, &g.label, out).or(nav);
+        nav = release_items_indexed(
+            ui,
+            &lib.releases,
+            &cache.shown_indices[g.range.clone()],
+            is_list,
+            &g.label,
+            out,
+        )
+        .or(nav);
     }
     nav
 }
@@ -574,12 +707,14 @@ fn album_chips(ui: &mut Ui, state: &ViewState, pages: &mut PageState, n: usize, 
             let sources = [i18n::library().source_all, i18n::library().source_downloaded, i18n::library().source_stream];
             let cur = pages.release_source.min(2);
             let chip = ui.add(FilterChip::new(sources[cur], cur != 0).trailing_icon(Icon::ExpandMore).id_salt("rel-source"));
-            let mut menu = Menu::new("rel-source-menu");
-            for (i, l) in sources.iter().enumerate() {
-                menu = menu.item(MenuItem::new(*l).selected(i == cur));
-            }
-            if let Some(i) = menu.attach(&chip) {
-                pages.release_source = i;
+            if !Menu::attach_idle(&chip, "rel-source-menu") {
+                let mut menu = Menu::new("rel-source-menu");
+                for (i, l) in sources.iter().enumerate() {
+                    menu = menu.item(MenuItem::new(*l).selected(i == cur));
+                }
+                if let Some(i) = menu.attach(&chip) {
+                    pages.release_source = i;
+                }
             }
         }
         let count = i18n::pages::fmt_count(n as u64, &l.albums);
@@ -590,13 +725,15 @@ fn album_chips(ui: &mut Ui, state: &ViewState, pages: &mut PageState, n: usize, 
 
 /// A header over a run of the album grid («A – D», «1990-е», «За неделю»).
 fn group_label(ui: &mut Ui, label: &str, first: bool) {
-    let s = Theme::get(ui.ctx()).scheme;
     if !first {
         ui.add_space(12.0);
     }
-    ui.allocate_ui_with_layout(vec2(ui.available_width(), 40.0), egui::Layout::left_to_right(Align::Center), |ui| {
-        ui.label(TypeRole::TitleMedium.style().rich(label, s.on_surface));
-    });
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 40.0), Sense::hover());
+    if ui.is_rect_visible(rect) {
+        let s = Theme::get(ui.ctx()).scheme;
+        let g = plain(ui.painter(), label, TypeRole::TitleMedium.style(), s.on_surface);
+        ui.painter().galley(pos2(rect.left(), rect.center().y - g.size().y * 0.5), g, s.on_surface);
+    }
     ui.add_space(4.0);
 }
 
@@ -647,6 +784,7 @@ fn new_playlist_card(ui: &mut Ui, pages: &mut PageState, w: f32) {
 /// A card of «Плейлисты»: a playlist, or an album liked as a whole.
 #[derive(Clone, Copy)]
 enum ShelfItem<'a> {
+    New,
     Playlist(&'a PlaylistCard),
     Album(&'a ReleaseCard),
 }
@@ -678,6 +816,10 @@ fn shelf_items<'a>(lib: &'a nikgob_view::LibraryView, words: &[String], albums: 
 /// The card of `item` in the grid or a row of cards.
 fn shelf_card(ui: &mut Ui, item: ShelfItem<'_>, w: f32, pages: &mut PageState, out: &mut Vec<Command>) -> Option<Route> {
     match item {
+        ShelfItem::New => {
+            new_playlist_card(ui, pages, w);
+            None
+        }
         ShelfItem::Playlist(p) => widgets::playlist_card_with(ui, p, w, "lib", Some(pages), out),
         ShelfItem::Album(r) => widgets::release_card(ui, r, w, "lib-liked", out),
     }
@@ -690,18 +832,18 @@ fn playlist_grid(
     new: bool,
     out: &mut Vec<Command>,
 ) -> Option<Route> {
-    let (_, w) = widgets::grid_fit(ui.available_width(), widgets::CARD_W);
-    let mut nav = None;
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing = vec2(widgets::CARD_GAP, widgets::CARD_GAP);
-        if new {
-            new_playlist_card(ui, pages, w);
-        }
-        for item in items {
-            nav = shelf_card(ui, *item, w, pages, out).or(nav.take());
-        }
-    });
-    nav
+    let mut all = Vec::with_capacity(items.len() + usize::from(new));
+    if new {
+        all.push(ShelfItem::New);
+    }
+    all.extend_from_slice(items);
+    widgets::grid(
+        ui,
+        &all,
+        widgets::CARD_W,
+        |_, w| crate::components::MediaCard::height(w),
+        |ui, item, w| shelf_card(ui, *item, w, pages, out),
+    )
 }
 
 fn playlist_items(
@@ -715,22 +857,62 @@ fn playlist_items(
         return playlist_grid(ui, items, pages, false, out);
     }
     let mut nav = None;
-    for item in items {
-        nav = match item {
-            ShelfItem::Playlist(p) => playlist_row(ui, p, pages, out),
-            ShelfItem::Album(r) => release_row(ui, r, out),
-        }
-        .or(nav);
-    }
+    widgets::virtual_rows(
+        ui,
+        ("playlist-items", items.len()),
+        items.len(),
+        crate::components::list::TWO_LINE,
+        |ui, i| {
+            nav = match items[i] {
+                ShelfItem::Playlist(p) => playlist_row(ui, p, pages, out),
+                ShelfItem::Album(r) => release_row(ui, r, out),
+                ShelfItem::New => None,
+            }
+            .or(nav.take());
+        },
+    );
     nav
 }
 
+fn release_items_indexed(
+    ui: &mut Ui,
+    releases: &[ReleaseCard],
+    indices: &[usize],
+    is_list: bool,
+    row: &str,
+    out: &mut Vec<Command>,
+) -> Option<Route> {
+    if is_list {
+        let mut nav = None;
+        widgets::virtual_rows(
+            ui,
+            ("release-items", row),
+            indices.len(),
+            crate::components::list::TWO_LINE,
+            |ui, i| {
+                nav = release_row(ui, &releases[indices[i]], out).or(nav.take());
+            },
+        );
+        return nav;
+    }
+    widgets::media_grid(ui, indices.len(), |ui, i, w| {
+        widgets::release_card(ui, &releases[indices[i]], w, row, out)
+    })
+}
+
+#[allow(dead_code)]
 fn release_items(ui: &mut Ui, items: &[&ReleaseCard], is_list: bool, row: &str, out: &mut Vec<Command>) -> Option<Route> {
     if is_list {
         let mut nav = None;
-        for r in items {
-            nav = release_row(ui, r, out).or(nav);
-        }
+        widgets::virtual_rows(
+            ui,
+            ("release-items", row),
+            items.len(),
+            crate::components::list::TWO_LINE,
+            |ui, i| {
+                nav = release_row(ui, items[i], out).or(nav.take());
+            },
+        );
         return nav;
     }
     widgets::grid(ui, items, widgets::CARD_W, |_, w| crate::components::MediaCard::height(w), |ui, r, w| widgets::release_card(ui, r, w, row, out))
@@ -739,9 +921,15 @@ fn release_items(ui: &mut Ui, items: &[&ReleaseCard], is_list: bool, row: &str, 
 fn artist_items(ui: &mut Ui, items: &[&ArtistCard], is_list: bool, out: &mut Vec<Command>) -> Option<Route> {
     if is_list {
         let mut nav = None;
-        for a in items {
-            nav = artist_row(ui, a, out).or(nav);
-        }
+        widgets::virtual_rows(
+            ui,
+            ("artist-items", items.len()),
+            items.len(),
+            crate::components::list::TWO_LINE,
+            |ui, i| {
+                nav = artist_row(ui, items[i], out).or(nav.take());
+            },
+        );
         return nav;
     }
     widgets::grid(ui, items, AVATAR, |a, w| widgets::artist_avatar_height(a, w), |ui, a, w| widgets::artist_avatar(ui, a, w, out))
@@ -855,10 +1043,57 @@ fn artist_row(ui: &mut Ui, a: &ArtistCard, out: &mut Vec<Command>) -> Option<Rou
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+struct DownloadedDaySpan {
+    day_idx: usize,
+    base_track: usize,
+    top: f32,
+    tracks_top: f32,
+    bottom: f32,
+}
+
+const DOWNLOADED_HEADER_H: f32 = 32.0;
+
+fn downloaded_day_spans(
+    days: &[nikgob_view::DownloadedDay],
+    header_step: f32,
+    row_step: f32,
+) -> (Vec<DownloadedDaySpan>, f32) {
+    let mut spans = Vec::with_capacity(days.len());
+    let mut y = 0.0_f32;
+    let mut base_track = 0usize;
+    for (day_idx, day) in days.iter().enumerate() {
+        let top = y;
+        let tracks_top = top + header_step;
+        let bottom = tracks_top + day.tracks.len() as f32 * row_step;
+        spans.push(DownloadedDaySpan {
+            day_idx,
+            base_track,
+            top,
+            tracks_top,
+            bottom,
+        });
+        y = bottom;
+        base_track += day.tracks.len();
+    }
+    (spans, y)
+}
+
+/// Visible day range via binary search on cumulative heights.
+fn visible_downloaded_days(
+    spans: &[DownloadedDaySpan],
+    vis_top: f32,
+    vis_bottom: f32,
+) -> std::ops::Range<usize> {
+    let first = spans.partition_point(|sp| sp.bottom < vis_top);
+    let last = spans.partition_point(|sp| sp.top <= vis_bottom);
+    first.min(last)..last
+}
+
 /// «Скачано» (experimental): the tracks with a file under the day their
-/// file came, the latest first; a tap plays from there on down. Only the
-/// rows in sight are laid out: the others take their room (one row's height,
-/// as measured on a row drawn) without being built.
+/// file came, the latest first; a tap plays from there on down. Uses binary
+/// search over cumulative day heights and arithmetic track indices so only
+/// visible rows are laid out.
 fn downloaded(ui: &mut Ui, state: &ViewState, pages: &mut PageState, out: &mut Vec<Command>) -> Option<Route> {
     let s = Theme::get(ui.ctx()).scheme;
     let days = &state.library.downloaded;
@@ -869,30 +1104,66 @@ fn downloaded(ui: &mut Ui, state: &ViewState, pages: &mut PageState, out: &mut V
     }
     let total = state.library.downloaded_total.max(loaded);
     count_line(ui, &i18n::tracks_count(total as u64), |_| {});
+    let item_gap = ui.spacing().item_spacing.y;
+    let row_h = crate::components::list::TWO_LINE;
     let step_key = ui.id().with("downloaded-row-step");
-    let mut step = ui.ctx().data(|d| d.get_temp::<f32>(step_key)).unwrap_or(72.0 + ui.spacing().item_spacing.y);
+    let mut step = ui.ctx().data(|d| d.get_temp::<f32>(step_key)).unwrap_or(row_h + item_gap);
+    let header_step = DOWNLOADED_HEADER_H + item_gap;
+
+    let (spans, total_h) = downloaded_day_spans(days, header_step, step);
+    let width = ui.available_width();
+    let (area, _) = ui.allocate_exact_size(vec2(width, total_h.max(0.0)), Sense::hover());
     let clip = ui.clip_rect();
+    let vis_top = clip.top() - area.top();
+    let vis_bottom = clip.bottom() - area.top();
+    let day_range = visible_downloaded_days(&spans, vis_top, vis_bottom);
+
+    // Keep open context-menu owners mounted without unvirtualizing the full list.
+    let shown_days = widgets::Shown::of(ui.ctx(), ui.id().with("downloaded-days"), day_range);
     let mut nav = None;
-    let mut i = 0;
-    // Room of the rows out of sight not taken yet.
-    let mut skipped = 0.0_f32;
-    for day in days {
-        if skipped > 0.0 {
-            ui.add_space(std::mem::take(&mut skipped));
-        }
-        ui.add_space(8.0);
-        ui.label(TypeRole::TitleSmall.style().rich(&day.label, s.on_surface_variant));
-        ui.add_space(4.0);
-        for t in &day.tracks {
-            let top = ui.cursor().top() + skipped;
-            if top > clip.bottom() || top + step < clip.top() {
-                skipped += step;
-                i += 1;
-                continue;
-            }
-            if skipped > 0.0 {
-                ui.add_space(std::mem::take(&mut skipped));
-            }
+    let base_id = ui.id().with("downloaded-virtual");
+
+    for sp_idx in shown_days.indices(spans.len()) {
+        let sp = spans[sp_idx];
+        let day = &days[sp.day_idx];
+        let header_rect = Rect::from_min_size(
+            pos2(area.left(), area.top() + sp.top),
+            vec2(width, DOWNLOADED_HEADER_H),
+        );
+        let mut hui = ui.new_child(
+            UiBuilder::new()
+                .max_rect(header_rect)
+                .layout(egui::Layout::left_to_right(Align::Center))
+                .id_salt(base_id.with(("day-h", sp.day_idx))),
+        );
+        hui.label(TypeRole::TitleSmall.style().rich(&day.label, s.on_surface_variant));
+
+        let n_tracks = day.tracks.len();
+        let now_tracks = widgets::span_range(
+            n_tracks,
+            area.top() + sp.tracks_top,
+            step,
+            (step - item_gap).max(row_h),
+            clip.top(),
+            clip.bottom(),
+        );
+        let shown_tracks = widgets::Shown::of(
+            ui.ctx(),
+            base_id.with(("day-tracks", sp.day_idx)),
+            now_tracks,
+        );
+        for local_i in shown_tracks.indices(n_tracks) {
+            let t = &day.tracks[local_i];
+            let global_i = sp.base_track + local_i;
+            let row_rect = Rect::from_min_size(
+                pos2(area.left(), area.top() + sp.tracks_top + local_i as f32 * step),
+                vec2(width, (step - item_gap).max(row_h)),
+            );
+            let mut rui = ui.new_child(
+                UiBuilder::new()
+                    .max_rect(row_rect)
+                    .id_salt(base_id.with(("day-row", global_i))),
+            );
             // Each artist and the album are links to their pages.
             let mut line = t.artist.clone();
             let (mut links, mut routes) = crate::screens::artist_links::library_spans(&t.artists, &t.artist);
@@ -909,8 +1180,8 @@ fn downloaded(ui: &mut Ui, state: &ViewState, pages: &mut PageState, out: &mut V
                 .leading(Leading::Image(t.cover.as_ref().map(|c| c.uri()), Icon::MusicNote))
                 .hover_play(true)
                 .id_salt(("downloaded-row", t.id))
-                .show(ui);
-            let drawn = o.response.rect.height() + ui.spacing().item_spacing.y;
+                .show(&mut rui);
+            let drawn = o.response.rect.height() + item_gap;
             if (drawn - step).abs() > 0.5 {
                 step = drawn;
                 ui.ctx().data_mut(|d| d.insert_temp(step_key, step));
@@ -924,14 +1195,10 @@ fn downloaded(ui: &mut Ui, state: &ViewState, pages: &mut PageState, out: &mut V
                 nav = Some(r);
             } else if activated {
                 let ids = days.iter().flat_map(|d| d.tracks.iter().map(|t| t.id)).collect();
-                out.push(Command::PlayTracks { tracks: ids, start: i, context: nikgob_view::QueueOrigin::Downloaded });
+                out.push(Command::PlayTracks { tracks: ids, start: global_i, context: nikgob_view::QueueOrigin::Downloaded });
             }
             nav = pages.track_context_menu(&o.response, t, state, out).or(nav);
-            i += 1;
         }
-    }
-    if skipped > 0.0 {
-        ui.add_space(skipped);
     }
     // The older ones a page at a time.
     if loaded < total {
@@ -973,46 +1240,73 @@ fn trash(ui: &mut Ui, state: &ViewState, pages: &mut PageState, out: &mut Vec<Co
         widgets::empty_state(ui, Icon::Delete, i18n::library().trash_empty, "", None);
         return None;
     }
-    for (i, item) in items.iter().enumerate() {
-        let t = &item.track;
-        let mut line = t.artist.clone();
-        if let Some(a) = &t.album {
-            line = format!("{line} · {a}");
-        }
-        line = format!("{line} · {}", i18n::library::fmt_trash_line(&item.deleted, item.days_left));
-        let (mut restore, mut purge) = (false, false);
-        let o = ListItem::new(&t.title)
-            .supporting(line)
-            .leading(Leading::Image(t.cover.as_ref().map(|c| c.uri()), Icon::MusicNote))
-            .trailing(|ui| {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    purge = ui
-                        .add(IconButton::new(Icon::Delete).size(Size::S).tooltip(i18n::menus().purge_forever).id_salt(("trash-purge", i)))
-                        .clicked();
-                    restore = ui
-                        .add(crate::components::Button::new(i18n::library().restore).size(Size::S).style(Style::Tonal).id_salt(("trash-restore", i)))
-                        .clicked();
-                });
-            })
-            .id_salt(("trash-row", t.id))
-            .show(ui);
-        if restore {
-            out.push(Command::RestoreTracks(vec![t.id]));
-        }
-        if purge {
-            pages.confirm_purge = Some((super::Doomed::Tracks(vec![t.id]), format!("«{}»", t.title)));
-        }
-        let picked = Menu::new(("trash-menu", t.id))
-            .item(MenuItem::new(i18n::library().restore))
-            .divider()
-            .item(MenuItem::new(i18n::menus().purge_forever).icon(Icon::Delete))
-            .context_menu(&o.response);
-        match picked {
-            Some(0) => out.push(Command::RestoreTracks(vec![t.id])),
-            Some(1) => pages.confirm_purge = Some((super::Doomed::Tracks(vec![t.id]), format!("«{}»", t.title))),
-            _ => {}
-        }
-    }
+    widgets::virtual_rows(
+        ui,
+        "trash-rows",
+        n,
+        crate::components::list::TWO_LINE,
+        |ui, i| {
+            let item = &items[i];
+            let t = &item.track;
+            let mut line = t.artist.clone();
+            if let Some(a) = &t.album {
+                line = format!("{line} · {a}");
+            }
+            line = format!(
+                "{line} · {}",
+                i18n::library::fmt_trash_line(&item.deleted, item.days_left)
+            );
+            let (mut restore, mut purge) = (false, false);
+            let o = ListItem::new(&t.title)
+                .supporting(line)
+                .leading(Leading::Image(
+                    t.cover.as_ref().map(|c| c.uri()),
+                    Icon::MusicNote,
+                ))
+                .trailing(|ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        purge = ui
+                            .add(
+                                IconButton::new(Icon::Delete)
+                                    .size(Size::S)
+                                    .tooltip(i18n::menus().purge_forever)
+                                    .id_salt(("trash-purge", i)),
+                            )
+                            .clicked();
+                        restore = ui
+                            .add(
+                                crate::components::Button::new(i18n::library().restore)
+                                    .size(Size::S)
+                                    .style(Style::Tonal)
+                                    .id_salt(("trash-restore", i)),
+                            )
+                            .clicked();
+                    });
+                })
+                .id_salt(("trash-row", t.id))
+                .show(ui);
+            if restore {
+                out.push(Command::RestoreTracks(vec![t.id]));
+            }
+            if purge {
+                pages.confirm_purge =
+                    Some((super::Doomed::Tracks(vec![t.id]), format!("«{}»", t.title)));
+            }
+            let picked = Menu::new(("trash-menu", t.id))
+                .item(MenuItem::new(i18n::library().restore))
+                .divider()
+                .item(MenuItem::new(i18n::menus().purge_forever).icon(Icon::Delete))
+                .context_menu(&o.response);
+            match picked {
+                Some(0) => out.push(Command::RestoreTracks(vec![t.id])),
+                Some(1) => {
+                    pages.confirm_purge =
+                        Some((super::Doomed::Tracks(vec![t.id]), format!("«{}»", t.title)))
+                }
+                _ => {}
+            }
+        },
+    );
     None
 }
 
@@ -1024,9 +1318,7 @@ fn line(
     color: egui::Color32,
     max_width: f32,
 ) -> std::sync::Arc<egui::Galley> {
-    let mut job = egui::text::LayoutJob::single_section(text.to_owned(), style.text_format(color));
-    job.wrap = egui::text::TextWrapping::truncate_at_width(max_width.max(1.0));
-    crate::typography::layout(painter, job)
+    crate::typography::layout_one_line(painter, text, style, color, Some(max_width.max(1.0)))
 }
 
 fn plain(
@@ -1035,7 +1327,7 @@ fn plain(
     style: crate::TypeStyle,
     color: egui::Color32,
 ) -> std::sync::Arc<egui::Galley> {
-    crate::typography::layout(painter, egui::text::LayoutJob::single_section(text.to_owned(), style.text_format(color)))
+    crate::typography::layout_one_line(painter, text, style, color, None)
 }
 
 /// `c` fully transparent, keeping its hue (colour springs avoid black).
@@ -1433,4 +1725,136 @@ fn tracks(ui: &mut Ui, state: &ViewState, pages: &mut PageState, out: &mut Vec<C
         out.push(Command::LoadTracks { offset, limit: last.saturating_sub(offset) + 150, sort });
     }
     nav
+}
+
+#[cfg(test)]
+mod perf_tests {
+    use super::*;
+    use nikgob_view::{ArtistLinks, DownloadedDay, ReleaseId, TrackId};
+
+    fn sample_release(artist: &str, title: &str) -> ReleaseCard {
+        ReleaseCard {
+            id: ReleaseId::new(),
+            title: title.into(),
+            artist: artist.into(),
+            artists: ArtistLinks::default(),
+            year: Some(2024),
+            release_type: ReleaseType::Album,
+            cover: None,
+            local_tracks: 1,
+            total_tracks: Some(1),
+            liked: false,
+            added_at: 1_700_000_000_000,
+            better: false,
+            mine: None,
+            mine_local: 1,
+            whole: false,
+        }
+    }
+
+    fn sample_track(title: &str) -> TrackRow {
+        TrackRow {
+            id: TrackId::new(),
+            title: title.into(),
+            artist: "Artist".into(),
+            album: None,
+            release_id: None,
+            artists: ArtistLinks::default(),
+            disc_no: 1,
+            track_no: 1,
+            duration: None,
+            quality: None,
+            source: None,
+            has_local: true,
+            recording_local: false,
+            liked: false,
+            cover: None,
+            clip: false,
+            in_library: true,
+            temporary: false,
+        }
+    }
+
+    #[test]
+    fn albums_cache_reuses_grouping_across_revision_bumps_and_invalidates_on_change() {
+        let ctx = egui::Context::default();
+        let mut state = ViewState::default();
+        state.revision = 1;
+        state.library.releases = vec![
+            sample_release("Alpha", "One"),
+            sample_release("Beta", "Two"),
+            sample_release("Gamma", "Three"),
+        ];
+        let pages = PageState::default();
+        let words = shelf::words(&pages.library_filter);
+
+        let c1 = cached_albums(&ctx, &state, &pages, &words, 4, false, 1_700_000_000_000);
+        // Same revision: O(1) Arc hit.
+        let c2 = cached_albums(&ctx, &state, &pages, &words, 4, false, 1_700_000_000_000);
+        assert!(Arc::ptr_eq(&c1, &c2));
+
+        // Playback tick bumps revision without mutating library: reuses grouped indices.
+        state.revision = 2;
+        let c3 = cached_albums(&ctx, &state, &pages, &words, 4, false, 1_700_000_000_000);
+        assert_eq!(c3.shown_indices, c1.shown_indices);
+        assert_eq!(c3.groups, c1.groups);
+        assert_eq!(c3.last_revision, 2);
+
+        // Actual release addition invalidates cache.
+        state.revision = 3;
+        state.library.releases.push(sample_release("Delta", "Four"));
+        let c4 = cached_albums(&ctx, &state, &pages, &words, 4, false, 1_700_000_000_000);
+        assert_eq!(c4.shown_indices.len(), 4);
+    }
+
+    #[test]
+    fn albums_cache_invalidates_on_cyrillic_and_same_length_retag() {
+        let ctx = egui::Context::default();
+        let mut state = ViewState::default();
+        state.revision = 1;
+        state.library.release_sort = ReleaseSort::Artist;
+        state.library.releases = vec![
+            sample_release("Ария", "Album 10"),
+            sample_release("Кино", "(A) Live"),
+        ];
+        let pages = PageState::default();
+        let words = shelf::words("брия");
+
+        let c1 = cached_albums(&ctx, &state, &pages, &words, 4, false, 1_700_000_000_000);
+        assert!(c1.shown_indices.is_empty());
+
+        // Retagging Cyrillic first letter (same byte length, same leading UTF-8
+        // byte 0xD0, same last byte) and middle digits must invalidate hash.
+        state.revision = 2;
+        state.library.releases[0].artist = "Брия".into();
+        state.library.releases[0].title = "Album 20".into();
+        let c2 = cached_albums(&ctx, &state, &pages, &words, 4, false, 1_700_000_000_000);
+        assert_eq!(c2.shown_indices.as_slice(), &[0]);
+        assert_eq!(c2.groups.first().map(|g| g.label.as_str()), Some("Б"));
+    }
+
+    #[test]
+    fn downloaded_binary_search_finds_exact_visible_days() {
+        let days = vec![
+            DownloadedDay { label: "Day 1".into(), tracks: vec![sample_track("A"), sample_track("B")] },
+            DownloadedDay { label: "Day 2".into(), tracks: vec![sample_track("C"); 10] },
+            DownloadedDay { label: "Day 3".into(), tracks: vec![sample_track("D"); 5] },
+        ];
+        let (spans, total_h) = downloaded_day_spans(&days, 36.0, 76.0);
+        assert_eq!(spans.len(), 3);
+        assert_eq!(spans[1].base_track, 2);
+        assert_eq!(spans[2].base_track, 12);
+        assert!(total_h > spans[2].top);
+
+        // Viewport inside Day 2 only.
+        let mid_top = spans[1].tracks_top + 100.0;
+        let mid_bot = spans[1].tracks_top + 400.0;
+        assert_eq!(visible_downloaded_days(&spans, mid_top, mid_bot), 1..2);
+
+        // Viewport spanning Day 2 bottom into Day 3 top.
+        assert_eq!(
+            visible_downloaded_days(&spans, spans[1].bottom - 10.0, spans[2].top + 50.0),
+            1..3
+        );
+    }
 }

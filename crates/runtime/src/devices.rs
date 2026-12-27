@@ -45,6 +45,8 @@ impl Worker {
         let prefs = self.state.read().prefs.clone();
         self.playback.configure(crossfade(&prefs), prefs.normalization);
         self.playback.set_equalizer(prefs.eq_on, prefs.eq_gains);
+        self.playback.set_vocal_level(self.karaoke.vocal_level());
+        self.playback.set_vocal_solo(self.karaoke.solo_vocal());
         let Some(e) = self.playing else { return };
 
         let pos = self.position_now();
@@ -53,6 +55,7 @@ impl Worker {
             self.playback.play(req);
             self.restarted = Some(e.id);
             self.playback.seek(pos);
+            self.karaoke_reattach_after_device_switch(e.id);
             if status == Status::Paused {
                 self.playback.pause();
             }

@@ -12,14 +12,32 @@ use std::path::Path;
 
 /// Prefix sent across `fastframe_instance::Slot` when a second launch forwards a URL.
 pub const SLOT_OPEN_PREFIX: &str = "open:";
+/// Explicit protocol-launch delimiter placed before `"%1"` in OS URL handler
+/// registrations so crafted URLs cannot inject internal CLI flags.
+pub const OPEN_URL_FLAG: &str = "--open-url";
 
-/// Returns the first positional CLI argument that looks like a music URL or URI.
+/// Returns true when the process was launched through the `--open-url` protocol
+/// handler (meaning every subsequent argument is strictly data, never an
+/// internal mode flag).
+pub fn is_open_url_invocation() -> bool {
+    std::env::args().nth(1).as_deref() == Some(OPEN_URL_FLAG)
+}
+
+/// Returns the first positional CLI argument (or the argument immediately
+/// following `--open-url`) that looks like a music URL or URI.
 pub fn extract_launch_url() -> Option<String> {
     extract_launch_url_from(std::env::args().skip(1))
 }
 
 fn extract_launch_url_from(args: impl IntoIterator<Item = String>) -> Option<String> {
-    for arg in args {
+    let mut it = args.into_iter();
+    let first = it.next()?;
+    if first == OPEN_URL_FLAG {
+        let url = it.next()?;
+        let trimmed = url.trim();
+        return (!trimmed.is_empty() && is_music_launch_url(trimmed)).then(|| trimmed.to_owned());
+    }
+    for arg in std::iter::once(first).chain(it) {
         let trimmed = arg.trim();
         if trimmed.is_empty() || trimmed.starts_with('-') {
             continue;
@@ -69,12 +87,17 @@ fn is_music_launch_url(s: &str) -> bool {
 
 #[cfg(windows)]
 fn command_for(exe: &Path) -> String {
+    format!("\"{}\" {OPEN_URL_FLAG} \"%1\"", exe.display())
+}
+
+#[cfg(windows)]
+fn legacy_command_for(exe: &Path) -> String {
     format!("\"{}\" \"%1\"", exe.display())
 }
 
 #[cfg(windows)]
 mod sys {
-    use super::command_for;
+    use super::{command_for, legacy_command_for};
     use std::path::Path;
     use windows_registry::CURRENT_USER;
 
@@ -122,8 +145,11 @@ mod sys {
             cmd.set_string("", &want).map_err(|e| e.to_string())?;
             Ok(())
         } else {
-            // Only modify or restore if our handler currently owns this scheme.
-            let is_ours = current_cmd(scheme).is_some_and(|cur| cur.eq_ignore_ascii_case(&want));
+            // Only modify or restore if our handler currently owns this scheme
+            // (matching either the hardened `--open-url` form or legacy `"%1"`).
+            let legacy = legacy_command_for(exe);
+            let is_ours = current_cmd(scheme)
+                .is_some_and(|cur| cur.eq_ignore_ascii_case(&want) || cur.eq_ignore_ascii_case(&legacy));
             if !is_ours {
                 // Another application took over this scheme: do not clobber it;
                 // clear any stale backup so we never restore an outdated command later.
@@ -254,6 +280,29 @@ mod tests {
             Some("nikgob://open?url=https%3A%2F%2Fyoutu.be%2FdQw4w9WgXcQ")
         );
         assert_eq!(extract_launch_url_from(vec!["--version".into(), "plain-word".into()]), None);
+    }
+
+    #[test]
+    fn open_url_flag_takes_only_immediate_url_argument() {
+        assert_eq!(
+            extract_launch_url_from(vec![
+                OPEN_URL_FLAG.into(),
+                "nikgob://tv-pair?code=123456".into(),
+                "--khinsider-page".into(),
+            ])
+            .as_deref(),
+            Some("nikgob://tv-pair?code=123456")
+        );
+        assert_eq!(
+            extract_launch_url_from(vec![
+                OPEN_URL_FLAG.into(),
+                "--youtube-login".into(),
+                "nikgob://open?url=https://youtu.be/abc".into(),
+            ]),
+            None,
+            "--open-url must inspect strictly the next argument"
+        );
+        assert_eq!(extract_launch_url_from(vec![OPEN_URL_FLAG.into()]), None);
     }
 
     #[test]

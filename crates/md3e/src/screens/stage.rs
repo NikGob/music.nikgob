@@ -1838,7 +1838,7 @@ mod tests {
     }
 
     fn queued(entry: u64, track: TrackRow) -> nikgob_view::QueueEntry {
-        nikgob_view::QueueEntry { entry, track, why: None, guest: false }
+        nikgob_view::QueueEntry { entry, track, why: None }
     }
 
     /// The service's page of «LP», `n` songs long.

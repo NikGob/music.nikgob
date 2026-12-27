@@ -8,6 +8,7 @@
 //! position straight from lock-free shared state.
 
 use std::collections::VecDeque;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::thread::JoinHandle;
@@ -19,6 +20,7 @@ use fastframe_audio::{Buffer, BufferSize, OutputOptions};
 use crate::analyzer::Analyzer;
 use crate::backend::{Backend, BackendNote, DeviceBackend, OfflineBackend, RenderHandle};
 use crate::cancel::{Slot, Slots};
+use crate::decode::ProgressiveStems;
 use crate::eq::{EQ_BANDS, EQ_MAX_DB, eq_preamp_db};
 use crate::offline::{OfflineDevice, OfflineOptions};
 use crate::pipeline::{DecCmd, DecEvent, Decoder};
@@ -27,7 +29,7 @@ use crate::shared::{
     LogLimiter, MAX_VOLUME, ManualClock, PlayClock, Shared, frames_to_ns, player_volume_gain,
 };
 use crate::tap::VisualizerTap;
-use crate::types::{Event, ItemFx, ItemSource, PlayItem, SpawnError};
+use crate::types::{Event, ItemFx, ItemSource, PlayItem, SpawnError, StemPaths};
 
 /// Samples the ring can hold (about 5 s of 48 kHz stereo; the decoder keeps
 /// it only about 1 s full).
@@ -43,6 +45,12 @@ const PAUSE_GRACE: Duration = Duration::from_millis(300);
 /// Active control-loop poll cadence while callbacks or audible events are
 /// active (scheduled audible events wake earlier at their exact due instant).
 const ACTIVE_POLL_INTERVAL: Duration = Duration::from_millis(4);
+/// Relaxed control-loop poll cadence during steady mid-track playback when no
+/// transition, seek, or pause/resume confirmation is pending.
+const STEADY_POLL_INTERVAL: Duration = Duration::from_millis(50);
+/// Switch back to `ACTIVE_POLL_INTERVAL` this far before a track's expected end
+/// (plus crossfade) so gapless/end transitions remain frame-accurate.
+const TRACK_END_FAST_POLL: Duration = Duration::from_millis(2500);
 /// Safety upper bound on audible-event deferral so an anomalous driver
 /// latency reading can never stall UI state updates indefinitely.
 const MAX_AUDIBLE_EVENT_DELAY: Duration = Duration::from_millis(500);
@@ -131,6 +139,23 @@ enum Command {
         woke: Vec<Arc<Slot>>,
     },
     SetGain { id: u64, gain_db: f32 },
+    AttachStems {
+        id: u64,
+        stems: StemPaths,
+        gen_id: u64,
+        woke: Vec<Arc<Slot>>,
+    },
+    AttachProgressiveStems {
+        id: u64,
+        stems: Arc<ProgressiveStems>,
+        gen_id: u64,
+        woke: Vec<Arc<Slot>>,
+    },
+    DetachStems {
+        id: u64,
+        gen_id: u64,
+        woke: Vec<Arc<Slot>>,
+    },
 }
 
 /// A position the listener asked for that the audio callback has not applied
@@ -163,10 +188,10 @@ impl Drop for Inner {
     }
 }
 
-/// The slot of an item with bytes to open (none for a PCM source, which
+/// The slot of an item with bytes to open (none for a plain PCM source, which
 /// never waits for long).
 fn slot_for(item: &PlayItem, started: bool) -> Option<Arc<Slot>> {
-    (!matches!(item.source, ItemSource::Pcm(_)))
+    (!matches!(item.source, ItemSource::Pcm(_)) || item.stems.is_some())
         .then(|| Slot::with_key(started, item.reuse_key()))
 }
 
@@ -248,6 +273,9 @@ impl Player {
                 | Command::Seek { .. }
                 | Command::SetFx { .. }
                 | Command::SetGain { .. }
+                | Command::AttachStems { .. }
+                | Command::AttachProgressiveStems { .. }
+                | Command::DetachStems { .. }
         ) {
             self.inner.sh.inflight.fetch_add(1, Ordering::AcqRel);
         }
@@ -354,14 +382,7 @@ impl Player {
         });
     }
 
-    /// Changes the speed, tone and reverb of item `id` (see [`ItemFx`]),
-    /// the playing one or the one prepared as next. The playing item goes
-    /// on from where it is with the new sound, heard at once (what was
-    /// buffered of the old sound is dropped behind short fades, as for a
-    /// seek); [`position`](Self::position) does not jump, since it is on
-    /// the item's own timeline.
-    pub fn set_fx(&self, id: u64, fx: ItemFx) {
-        let mut slots = self.inner.slots.lock();
+    fn prepare_in_place_gen(&self, id: u64) -> u64 {
         let gen_id = self.next_gen();
         let now = position_of(&self.inner.sh, &self.inner.clock, &self.inner.pending);
         // A play or a seek still on its way keeps answering for the
@@ -383,6 +404,18 @@ impl Player {
                 pos_ns: u64::try_from(pos.as_nanos()).unwrap_or(u64::MAX),
             }));
         }
+        gen_id
+    }
+
+    /// Changes the speed, tone and reverb of item `id` (see [`ItemFx`]),
+    /// the playing one or the one prepared as next. The playing item goes
+    /// on from where it is with the new sound, heard at once (what was
+    /// buffered of the old sound is dropped behind short fades, as for a
+    /// seek); [`position`](Self::position) does not jump, since it is on
+    /// the item's own timeline.
+    pub fn set_fx(&self, id: u64, fx: ItemFx) {
+        let mut slots = self.inner.slots.lock();
+        let gen_id = self.prepare_in_place_gen(id);
         // Interrupt stalled stream reads just like `seek`: the decoder ends
         // the interruption when it takes the command.
         let woke = slots.interrupt();
@@ -392,6 +425,89 @@ impl Player {
             gen_id,
             woke,
         });
+    }
+
+    /// Hot-attaches pre-separated instrumental and vocal stems to item `id`
+    /// (the playing item, the prepared next item, or one still opening).
+    /// Opens both stem decoders, seeks them to the current audible position,
+    /// and flushes cleanly behind a brief de-click ramp while preserving
+    /// `id`, `gain_db`, `fx`, position, and any preloaded next item. Does not
+    /// emit [`Event::Started`] or [`Event::TrackChanged`].
+    pub fn attach_stems(
+        &self,
+        id: u64,
+        inst: impl Into<PathBuf>,
+        vocals: impl Into<PathBuf>,
+    ) {
+        let mut slots = self.inner.slots.lock();
+        let gen_id = self.prepare_in_place_gen(id);
+        let woke = slots.interrupt();
+        self.send(Command::AttachStems {
+            id,
+            stems: StemPaths::new(inst, vocals),
+            gen_id,
+            woke,
+        });
+    }
+
+    /// Hot-attaches progressive chunk-streaming dual stems to item `id` (the
+    /// playing item, the prepared next item, or one still opening). Seeks the
+    /// progressive reader to the current audible position, flushes cleanly
+    /// behind a 5 ms de-click ramp, and preserves `id`, `gain_db`, `fx`,
+    /// prepared `next`, and the original single-source backup (so
+    /// [`Self::detach_stems`] still restores the original track and a later
+    /// [`Self::attach_stems`] can upgrade seamlessly to cached Opus files).
+    pub fn attach_progressive_stems(&self, id: u64, stems: Arc<ProgressiveStems>) {
+        let mut slots = self.inner.slots.lock();
+        let gen_id = self.prepare_in_place_gen(id);
+        let woke = slots.interrupt();
+        self.send(Command::AttachProgressiveStems {
+            id,
+            stems,
+            gen_id,
+            woke,
+        });
+    }
+
+    /// Detaches stems from item `id` (playing, prepared as next, or opening),
+    /// returning seamlessly to its original single-source audio at the current
+    /// audible position behind a brief de-click ramp while preserving `id`,
+    /// `gain_db`, `fx`, and any preloaded next item. No-op if `id` is not
+    /// playing from stems.
+    pub fn detach_stems(&self, id: u64) {
+        let mut slots = self.inner.slots.lock();
+        let gen_id = self.prepare_in_place_gen(id);
+        let woke = slots.interrupt();
+        self.send(Command::DetachStems { id, gen_id, woke });
+    }
+
+    /// Sets the real-time vocal stem mix level (`0.0` = pure instrumental,
+    /// `1.0` = full vocals) for dual-stem karaoke playback. Applied inside the
+    /// audio callback with a smooth ~30 ms glide (zero ring-buffer lag and
+    /// zero zipper noise).
+    pub fn set_vocal_level(&self, level: f32) {
+        self.inner.sh.set_vocal_level(level);
+    }
+
+    /// The current target vocal stem mix level (`0.0..=1.0`, defaults to `1.0`).
+    #[must_use]
+    pub fn vocal_level(&self) -> f32 {
+        self.inner.sh.vocal_level()
+    }
+
+    /// Enables or disables vocal-solo (acapella) mode for dual-stem karaoke
+    /// playback. When `true`, the callback smoothly glides instrumental gain
+    /// to `0.0` and vocal gain to `1.0` (~30 ms, click-free); when `false`,
+    /// glides back to instrumental `1.0` and [`Self::vocal_level`]. Ignored
+    /// for single-source (non-stem) playback.
+    pub fn set_vocal_solo(&self, solo: bool) {
+        self.inner.sh.set_vocal_solo(solo);
+    }
+
+    /// Whether vocal-solo (acapella) mode is currently enabled.
+    #[must_use]
+    pub fn vocal_solo(&self) -> bool {
+        self.inner.sh.vocal_solo()
     }
 
     /// Changes the loudness correction of item `id` (the playing one, the
@@ -584,6 +700,7 @@ struct Parts {
     clock: Arc<OnceLock<PlayClock>>,
     renderer: Arc<Mutex<Renderer>>,
     ring_tx: rtrb::Producer<f32>,
+    vocal_ring_tx: rtrb::Producer<f32>,
     marks_tx: rtrb::Producer<Mark>,
     cb_events: rtrb::Consumer<CbEvent>,
 }
@@ -593,10 +710,12 @@ impl Parts {
         let shared = Arc::new(Shared::new());
         let clock = Arc::new(OnceLock::new());
         let (ring_tx, ring_rx) = rtrb::RingBuffer::new(RING_SAMPLES);
+        let (vocal_ring_tx, vocal_ring_rx) = rtrb::RingBuffer::new(RING_SAMPLES);
         let (marks_tx, marks_rx) = rtrb::RingBuffer::new(MARK_QUEUE);
         let (cb_tx, cb_events) = rtrb::RingBuffer::new(EVENT_QUEUE);
         let renderer = Renderer::new(
             ring_rx,
+            vocal_ring_rx,
             marks_rx,
             cb_tx,
             Arc::clone(&shared),
@@ -607,6 +726,7 @@ impl Parts {
             clock,
             renderer: Arc::new(Mutex::new(renderer)),
             ring_tx,
+            vocal_ring_tx,
             marks_tx,
             cb_events,
         }
@@ -630,6 +750,7 @@ impl Parts {
             dec_ev_tx,
             Arc::clone(&self.shared),
             self.ring_tx,
+            self.vocal_ring_tx,
             self.marks_tx,
         );
         let decoder_thread = std::thread::Builder::new()
@@ -811,19 +932,69 @@ impl Control {
         });
     }
 
+    fn needs_fast_poll(&self) -> bool {
+        if !self.scheduled_events.is_empty()
+            || self.idle_pause_at.is_some()
+            || self.sh.inflight.load(Ordering::Acquire) > 0
+            || self
+                .pending
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_some()
+        {
+            return true;
+        }
+        if self.is_paused {
+            return !self.pause_fade_done
+                || !self.emitted_paused
+                || (!self.eq_ring_done && self.backend.pause_warm_window().is_zero());
+        }
+        if self.emitted_paused {
+            return true;
+        }
+        let cursor = self.sh.cursor.read();
+        if !cursor.has_item || !cursor.moving {
+            return true;
+        }
+        let Some((id, pos)) = position_of(&self.sh, &self.clock, &self.pending) else {
+            return true;
+        };
+        let Some(dur) = self.duration_of(id) else {
+            return true;
+        };
+        let xfade = Duration::from_millis(u64::from(self.sh.crossfade_ms.load(Ordering::Relaxed)));
+        dur.saturating_sub(pos) <= TRACK_END_FAST_POLL + xfade
+    }
+
     fn run(mut self) {
         self.open_device();
         // Nothing plays yet: do not keep the device calling back.
         self.idle_pause_at = Some(Instant::now() + IDLE_PAUSE_DELAY);
+        let mut dec_open = true;
+        let rx = self.rx.clone();
+        let dec_events = self.dec_events.clone();
         loop {
             let now = Instant::now();
-            let mut timeout = if !self.device_paused || !self.scheduled_events.is_empty() {
+            let mut timeout = if !self.scheduled_events.is_empty() {
                 ACTIVE_POLL_INTERVAL
-            } else if self.sh.decoder_idle.load(Ordering::Acquire)
+            } else if !self.device_paused {
+                if self.needs_fast_poll() {
+                    ACTIVE_POLL_INTERVAL
+                } else if self.is_paused {
+                    // Pause fade is confirmed; sleep directly to pause_deadline / maintain.
+                    MAINTAIN_INTERVAL.saturating_sub(now.saturating_duration_since(self.last_maintain))
+                } else {
+                    let next_pos =
+                        POSITION_INTERVAL.saturating_sub(now.saturating_duration_since(self.last_position));
+                    let next_maintain =
+                        MAINTAIN_INTERVAL.saturating_sub(now.saturating_duration_since(self.last_maintain));
+                    STEADY_POLL_INTERVAL.min(next_pos).min(next_maintain)
+                }
+            } else if (self.is_paused
+                || (self.sh.decoder_idle.load(Ordering::Acquire) && !self.has_current()))
                 && self.sh.inflight.load(Ordering::Acquire) == 0
-                && !self.has_current()
             {
-                // Commands wake rx directly. Only device maintenance is due.
+                // Commands and decoder events wake select! directly. Only device maintenance is due.
                 Duration::from_secs(3).saturating_sub(self.last_maintain.elapsed())
             } else {
                 Duration::from_millis(250)
@@ -837,10 +1008,27 @@ impl Control {
             if let Some(deadline) = self.pause_deadline {
                 timeout = timeout.min(deadline.saturating_duration_since(now));
             }
-            match self.rx.recv_timeout(timeout) {
-                Ok(cmd) => self.handle(cmd),
-                Err(RecvTimeoutError::Timeout) => {}
-                Err(RecvTimeoutError::Disconnected) => break,
+            if let Some(at) = self.idle_pause_at {
+                timeout = timeout.min(at.saturating_duration_since(now));
+            }
+            if dec_open {
+                crossbeam_channel::select! {
+                    recv(rx) -> msg => match msg {
+                        Ok(cmd) => self.handle(cmd),
+                        Err(_) => break,
+                    },
+                    recv(dec_events) -> ev => match ev {
+                        Ok(ev) => self.handle_decoder_event(ev),
+                        Err(_) => dec_open = false,
+                    },
+                    default(timeout) => {}
+                }
+            } else {
+                match rx.recv_timeout(timeout) {
+                    Ok(cmd) => self.handle(cmd),
+                    Err(RecvTimeoutError::Timeout) => {}
+                    Err(RecvTimeoutError::Disconnected) => break,
+                }
             }
             self.poll_decoder();
             self.poll_callback();
@@ -917,6 +1105,7 @@ impl Control {
         self.eq_ring_done = false;
         self.sh.resume_gen.fetch_add(1, Ordering::AcqRel);
         self.sh.pause_req.store(false, Ordering::Release);
+        let _ = self.dec_tx.send(DecCmd::Wake);
         // Cancel any superseded unemitted `Event::Paused` so sub-latency
         // Pause->Resume never flashes a stale pause to the UI.
         self.scheduled_events
@@ -1025,6 +1214,35 @@ impl Control {
             }
             Command::SetGain { id, gain_db } => {
                 let _ = self.dec_tx.send(DecCmd::SetGain { id, gain_db });
+            }
+            Command::AttachStems {
+                id,
+                stems,
+                gen_id,
+                woke,
+            } => {
+                let _ = self.dec_tx.send(DecCmd::AttachStems {
+                    id,
+                    stems,
+                    gen_id,
+                    woke,
+                });
+            }
+            Command::AttachProgressiveStems {
+                id,
+                stems,
+                gen_id,
+                woke,
+            } => {
+                let _ = self.dec_tx.send(DecCmd::AttachProgressiveStems {
+                    id,
+                    stems,
+                    gen_id,
+                    woke,
+                });
+            }
+            Command::DetachStems { id, gen_id, woke } => {
+                let _ = self.dec_tx.send(DecCmd::DetachStems { id, gen_id, woke });
             }
             Command::Seek {
                 pos,
@@ -1146,29 +1364,33 @@ impl Control {
         self.flush_scheduled(Instant::now());
     }
 
-    fn poll_decoder(&mut self) {
-        while let Ok(event) = self.dec_events.try_recv() {
-            match event {
-                DecEvent::Opened { id, duration } => self.remember_duration(id, duration),
-                DecEvent::Error { id, message } => {
-                    if let Some(id) = id {
-                        let mut pending =
-                            self.pending.lock().unwrap_or_else(PoisonError::into_inner);
-                        if pending.is_some_and(|p| p.id == id) {
-                            // The play/seek that was waiting for this item
-                            // will never be applied.
-                            *pending = None;
-                        }
-                    }
-                    self.emit(Event::Error { id, message });
-                }
-                DecEvent::SeekDropped { gen_id } => {
-                    let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
-                    if pending.is_some_and(|p| p.gen_id == gen_id) {
+    fn handle_decoder_event(&mut self, event: DecEvent) {
+        match event {
+            DecEvent::Opened { id, duration } => self.remember_duration(id, duration),
+            DecEvent::Error { id, message } => {
+                if let Some(id) = id {
+                    let mut pending =
+                        self.pending.lock().unwrap_or_else(PoisonError::into_inner);
+                    if pending.is_some_and(|p| p.id == id) {
+                        // The play/seek that was waiting for this item
+                        // will never be applied.
                         *pending = None;
                     }
                 }
+                self.emit(Event::Error { id, message });
             }
+            DecEvent::SeekDropped { gen_id } => {
+                let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
+                if pending.is_some_and(|p| p.gen_id == gen_id) {
+                    *pending = None;
+                }
+            }
+        }
+    }
+
+    fn poll_decoder(&mut self) {
+        while let Ok(event) = self.dec_events.try_recv() {
+            self.handle_decoder_event(event);
         }
     }
 
@@ -1753,5 +1975,443 @@ mod tests {
             1,
             "manual Play should promote preloaded next without reopening"
         );
+    }
+
+    fn write_const_wav(path: &std::path::Path, rate: u32, frames: usize, value: f32) {
+        let spec = hound::WavSpec {
+            channels: 2,
+            sample_rate: rate,
+            bits_per_sample: 32,
+            sample_format: hound::SampleFormat::Float,
+        };
+        let mut w = hound::WavWriter::create(path, spec).unwrap();
+        for _ in 0..frames * 2 {
+            w.write_sample(value).unwrap();
+        }
+        w.finalize().unwrap();
+    }
+
+    #[test]
+    fn dual_stem_real_time_vocal_level_reacts_within_callback_latency() {
+        let dir = tempfile::tempdir().unwrap();
+        let orig = dir.path().join("orig.wav");
+        let inst = dir.path().join("inst.wav");
+        let vocals = dir.path().join("vocals.wav");
+        // 3 seconds at 48 kHz so the 1 s ring buffer stays completely full.
+        write_const_wav(&orig, 48_000, 48_000 * 3, 0.55);
+        write_const_wav(&inst, 48_000, 48_000 * 3, 0.20);
+        write_const_wav(&vocals, 48_000, 48_000 * 3, 0.35);
+
+        let (player, _events, mut dev) = Player::offline(OfflineOptions::default()).unwrap();
+        assert_eq!(player.vocal_level(), 1.0);
+        player.play(PlayItem::file(1, &orig).with_stems(StemPaths::new(&inst, &vocals)));
+
+        // Render 0.1 s (lets the decoder fill the 1 s ring buffer ahead).
+        let first = dev.render(4800);
+        assert!(
+            (first[first.len() - 1] - 0.55).abs() < 1e-4,
+            "expected full mix 0.55, got {}",
+            first[first.len() - 1]
+        );
+
+        // Drop vocal level to 0.0: must react in the audio callback (~30 ms glide),
+        // NOT wait for the 1000 ms ring buffer!
+        player.set_vocal_level(0.0);
+        assert_eq!(player.vocal_level(), 0.0);
+        let after_mute = dev.render(2400); // 50 ms at 48 kHz
+        assert!(
+            (after_mute[after_mute.len() - 1] - 0.20).abs() < 1e-4,
+            "vocal mute waited for ring buffer: got {}",
+            after_mute[after_mute.len() - 1]
+        );
+
+        // Set vocal level to 0.5: 0.20 + 0.5 * 0.35 = 0.375 within 50 ms.
+        player.set_vocal_level(0.5);
+        let after_half = dev.render(2400);
+        assert!(
+            (after_half[after_half.len() - 1] - 0.375).abs() < 1e-4,
+            "expected 0.375, got {}",
+            after_half[after_half.len() - 1]
+        );
+        assert_eq!(player.underruns(), 0);
+    }
+
+    #[test]
+    fn hot_attach_and_detach_preserve_position_gain_fx_and_next_item() {
+        let dir = tempfile::tempdir().unwrap();
+        let orig = dir.path().join("orig_44k.wav");
+        let inst = dir.path().join("inst_48k.wav");
+        let vocals = dir.path().join("voc_48k.wav");
+        let next_file = dir.path().join("next_48k.wav");
+        // Track 1: 2.0 s original at 44.1 kHz, 2.0 s stems at 48 kHz.
+        write_const_wav(&orig, 44_100, 44_100 * 2, 0.50);
+        write_const_wav(&inst, 48_000, 48_000 * 2, 0.20);
+        write_const_wav(&vocals, 48_000, 48_000 * 2, 0.30);
+        // Track 2: 0.5 s at 48 kHz.
+        write_const_wav(&next_file, 48_000, 24_000, 0.40);
+
+        let (player, events, mut dev) = Player::offline(OfflineOptions::default()).unwrap();
+        player.set_vocal_level(0.0);
+        let gain_db = -6.0f32; // ~0.5012 linear gain
+        let gain_lin = 10f32.powf(gain_db / 20.0);
+        let fx = ItemFx {
+            speed: 1.25,
+            ..ItemFx::default()
+        };
+        player.play(PlayItem::file(1, &orig).with_gain_db(gain_db).with_fx(fx));
+        player.set_next(PlayItem::file(2, &next_file));
+
+        // Render 0.4 s of wall time -> 0.5 s on track 1's 1.25x timeline.
+        let before = dev.render(19_200);
+        let _ = recv_matching(&events, Duration::from_secs(2), |e| {
+            matches!(e, Event::Started { id: 1, .. })
+        });
+        assert!(
+            (before[before.len() - 1] - 0.50 * gain_lin).abs() < 2e-3,
+            "before attach: {}",
+            before[before.len() - 1]
+        );
+        let pos_before = player.position().unwrap();
+        assert!(
+            pos_before >= Duration::from_millis(450),
+            "unexpected position before attach: {pos_before:?}"
+        );
+
+        // Hot-attach stems mid-track!
+        player.attach_stems(1, &inst, &vocals);
+        let attached = dev.render(9_600); // 0.2 s wall time -> +0.25 s track time
+        let pos_after_attach = player.position().unwrap();
+        assert!(
+            pos_after_attach > pos_before,
+            "position jumped backward on attach: {pos_before:?} -> {pos_after_attach:?}"
+        );
+        // Must hear pure instrumental (0.20) WITH the preserved -6 dB gain!
+        assert!(
+            (attached[attached.len() - 1] - 0.20 * gain_lin).abs() < 2e-3,
+            "after attach expected {}, got {}",
+            0.20 * gain_lin,
+            attached[attached.len() - 1]
+        );
+        // No click across the attach transition (max step bounded by 5 ms declick ramp).
+        let max_step = attached
+            .windows(3)
+            .map(|w| (w[2] - w[0]).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_step < 0.02, "click on hot-attach: {max_step}");
+
+        // Hot-detach stems mid-track!
+        player.detach_stems(1);
+        let detached = dev.render(9_600);
+        let pos_after_detach = player.position().unwrap();
+        assert!(
+            pos_after_detach > pos_after_attach,
+            "position jumped backward on detach: {pos_after_attach:?} -> {pos_after_detach:?}"
+        );
+        // Back to original 0.50 * gain_lin!
+        assert!(
+            (detached[detached.len() - 1] - 0.50 * gain_lin).abs() < 2e-3,
+            "after detach expected {}, got {}",
+            0.50 * gain_lin,
+            detached[detached.len() - 1]
+        );
+
+        // Verify no spurious Started, TrackChanged, or Error events occurred during swap.
+        for ev in events.try_iter() {
+            assert!(
+                !matches!(
+                    ev,
+                    Event::Started { .. } | Event::TrackChanged { .. } | Event::Error { .. }
+                ),
+                "unexpected event during attach/detach: {ev:?}"
+            );
+        }
+
+        // Drain the rest of Track 1 + Track 2 -> preloaded next item must play gaplessly!
+        let tail = dev.drain(48_000 * 3);
+        assert!(
+            (tail[tail.len() - 1] - 0.40).abs() < 2e-3,
+            "next item did not play: {}",
+            tail[tail.len() - 1]
+        );
+        let ev = recv_matching(&events, Duration::from_secs(2), |e| {
+            matches!(e, Event::TrackChanged { from: 1, to: 2, .. })
+        });
+        assert!(matches!(ev, Event::TrackChanged { from: 1, to: 2, .. }));
+        assert_eq!(player.underruns(), 0);
+    }
+
+    #[test]
+    fn hot_attach_missing_stem_reports_error_and_keeps_playing() {
+        let dir = tempfile::tempdir().unwrap();
+        let orig = dir.path().join("orig.wav");
+        let vocals = dir.path().join("voc.wav");
+        write_const_wav(&orig, 48_000, 48_000 * 2, 0.35);
+        write_const_wav(&vocals, 48_000, 48_000 * 2, 0.25);
+
+        let (player, events, mut dev) = Player::offline(OfflineOptions::default()).unwrap();
+        player.play(PlayItem::file(1, &orig));
+        let _ = dev.render(4800);
+
+        player.attach_stems(1, dir.path().join("does_not_exist.wav"), &vocals);
+        let after = dev.render(4800);
+        let ev = recv_matching(&events, Duration::from_secs(2), |e| {
+            matches!(e, Event::Error { id: Some(1), .. })
+        });
+        assert!(matches!(ev, Event::Error { id: Some(1), .. }));
+        assert!(
+            (after[after.len() - 1] - 0.35).abs() < 1e-4,
+            "playback broke after failed attach: {}",
+            after[after.len() - 1]
+        );
+    }
+
+    #[test]
+    fn gapless_handoff_across_normal_and_pre_attached_stem_items() {
+        let dir = tempfile::tempdir().unwrap();
+        let track1 = dir.path().join("t1.wav");
+        let track2_orig = dir.path().join("t2_orig.wav");
+        let track2_inst = dir.path().join("t2_inst.wav");
+        let track2_voc = dir.path().join("t2_voc.wav");
+        write_const_wav(&track1, 48_000, 12_000, 0.30); // 0.25 s
+        write_const_wav(&track2_orig, 48_000, 12_000, 0.60);
+        write_const_wav(&track2_inst, 48_000, 12_000, 0.15); // 0.25 s
+        write_const_wav(&track2_voc, 48_000, 12_000, 0.45);
+
+        let (player, events, mut dev) = Player::offline(OfflineOptions::default()).unwrap();
+        player.set_vocal_level(0.0);
+        player.play(PlayItem::file(1, &track1));
+        player.set_next(
+            PlayItem::file(2, &track2_orig).with_stems(StemPaths::new(&track2_inst, &track2_voc)),
+        );
+
+        let audio = dev.drain(48_000 * 2);
+        assert_eq!(audio.len(), 24_000 * 2, "exact gapless length across normal -> stems");
+        // Middle of Track 1 (~frame 6000) is 0.30.
+        assert!((audio[6000 * 2] - 0.30).abs() < 1e-4);
+        // Middle of Track 2 (~frame 18000) is pure instrumental 0.15 (vocals muted!).
+        assert!((audio[18_000 * 2] - 0.15).abs() < 1e-4);
+
+        let ev = recv_matching(&events, Duration::from_secs(2), |e| {
+            matches!(e, Event::TrackChanged { from: 1, to: 2, .. })
+        });
+        assert!(matches!(ev, Event::TrackChanged { from: 1, to: 2, .. }));
+        assert_eq!(player.underruns(), 0);
+    }
+
+    fn push_const_chunk(stems: &ProgressiveStems, idx: usize, inst: f32, voc: f32) {
+        let start = idx * stems.chunk_frames();
+        let len = stems
+            .total_frames()
+            .saturating_sub(start)
+            .min(stems.chunk_frames());
+        stems.push_chunk(
+            idx,
+            start,
+            vec![inst; len],
+            vec![inst; len],
+            vec![voc; len],
+            vec![voc; len],
+        );
+    }
+
+    #[test]
+    fn progressive_stems_offline_player_mid_track_vocal_level_and_solo() {
+        let dir = tempfile::tempdir().unwrap();
+        let orig = dir.path().join("orig.wav");
+        // 4.0 s original at 48 kHz; progressive stems run at 44.1 kHz (tests dual-lane resampling).
+        write_const_wav(&orig, 48_000, 48_000 * 4, 0.55);
+
+        let (player, events, mut dev) = Player::offline(OfflineOptions::default()).unwrap();
+        player.play(PlayItem::file(1, &orig));
+        // Advance 1.25 s (lands right inside chunk #5 of 0.25 s chunks).
+        let _ = dev.render(60_000);
+        let _ = recv_matching(&events, Duration::from_secs(2), |e| {
+            matches!(e, Event::Started { id: 1, .. })
+        });
+
+        let stems = ProgressiveStems::new(44_100, 44_100 * 4, 11_025);
+        // Out-of-order mid-track arrival: chunks 0..5 are NOT computed yet!
+        for idx in 5..=10 {
+            push_const_chunk(&stems, idx, 0.20, 0.35);
+        }
+        assert!(!stems.is_chunk_ready(0));
+        assert!(stems.is_chunk_ready(5));
+
+        player.attach_progressive_stems(1, Arc::clone(&stems));
+
+        // Default mix: vocal_level = 1.0, vocal_solo = false -> 0.20 + 0.35 = 0.55.
+        let full = dev.render(4_800);
+        assert!(
+            (full[full.len() - 1] - 0.55).abs() < 2e-3,
+            "expected full progressive mix 0.55, got {}",
+            full[full.len() - 1]
+        );
+
+        // Live mute vocals -> pure instrumental 0.20 within 50 ms (~30 ms glide).
+        player.set_vocal_level(0.0);
+        let inst_only = dev.render(2_400);
+        assert!(
+            (inst_only[inst_only.len() - 1] - 0.20).abs() < 2e-3,
+            "expected progressive inst 0.20, got {}",
+            inst_only[inst_only.len() - 1]
+        );
+
+        // Live vocal solo (acapella) -> pure vocal 0.35 within 50 ms.
+        player.set_vocal_solo(true);
+        assert!(player.vocal_solo());
+        let voc_solo = dev.render(2_400);
+        assert!(
+            (voc_solo[voc_solo.len() - 1] - 0.35).abs() < 2e-3,
+            "expected progressive vocal solo 0.35, got {}",
+            voc_solo[voc_solo.len() - 1]
+        );
+
+        // Disable solo + 50% vocal level -> 0.20 + 0.5 * 0.35 = 0.375.
+        player.set_vocal_solo(false);
+        player.set_vocal_level(0.5);
+        assert!(!player.vocal_solo());
+        let half = dev.render(2_400);
+        assert!(
+            (half[half.len() - 1] - 0.375).abs() < 2e-3,
+            "expected progressive half mix 0.375, got {}",
+            half[half.len() - 1]
+        );
+
+        for ev in events.try_iter() {
+            assert!(
+                !matches!(
+                    ev,
+                    Event::Started { .. }
+                        | Event::TrackChanged { .. }
+                        | Event::Ended { .. }
+                        | Event::Error { .. }
+                ),
+                "unexpected event during progressive playback: {ev:?}"
+            );
+        }
+        assert_eq!(player.underruns(), 0);
+    }
+
+    #[test]
+    fn progressive_stems_seek_uncomputed_cancel_detach_and_upgrade_to_cached() {
+        let dir = tempfile::tempdir().unwrap();
+        let orig = dir.path().join("orig.wav");
+        let cached_inst = dir.path().join("cached_inst.wav");
+        let cached_voc = dir.path().join("cached_voc.wav");
+        // 6.0 s track so seeking to 3.5 s (chunk #14) stays well ahead of the
+        // 1.0 s decoder lookahead buffer and never hits EOF before re-seeking.
+        write_const_wav(&orig, 48_000, 48_000 * 6, 0.60);
+        write_const_wav(&cached_inst, 48_000, 48_000 * 6, 0.12);
+        write_const_wav(&cached_voc, 48_000, 48_000 * 6, 0.38);
+
+        let (player, events, mut dev) = Player::offline(OfflineOptions::default()).unwrap();
+        player.set_vocal_level(0.0);
+        player.play(PlayItem::file(1, &orig));
+        let initial = dev.render(4_800);
+        assert!((initial[initial.len() - 1] - 0.60).abs() < 2e-3);
+
+        // Attach progressive stems with chunks 0..=3 ready (0.0..1.0 s).
+        let stems = ProgressiveStems::new(44_100, 44_100 * 6, 11_025);
+        for idx in 0..=3 {
+            push_const_chunk(&stems, idx, 0.15, 0.25);
+        }
+        player.attach_progressive_stems(1, Arc::clone(&stems));
+        let prog_start = dev.render(4_800);
+        assert!(
+            (prog_start[prog_start.len() - 1] - 0.15).abs() < 2e-3,
+            "expected progressive chunk #0 inst 0.15, got {}",
+            prog_start[prog_start.len() - 1]
+        );
+
+        // Seek into uncomputed chunk #9 (2.25 s): must request priority chunk #9
+        // and stay responsive without triggering EOF or error.
+        player.seek(Duration::from_millis(2_250));
+        wait_until(Duration::from_secs(2), || {
+            stems.take_priority_chunk() == Some(9)
+        });
+        let _ = dev.render_now(512);
+        for ev in events.try_iter() {
+            assert!(
+                !matches!(ev, Event::Ended { .. } | Event::Error { .. }),
+                "unexpected EOF/error while waiting on chunk #9: {ev:?}"
+            );
+        }
+
+        // Deliver chunk #9 (+ #10) -> resumes immediately with chunk #9 audio!
+        push_const_chunk(&stems, 9, 0.22, 0.30);
+        push_const_chunk(&stems, 10, 0.22, 0.30);
+        let after_chunk9 = dev.render(4_800);
+        assert!(
+            (after_chunk9[after_chunk9.len() - 1] - 0.22).abs() < 2e-3,
+            "expected chunk #9 inst 0.22, got {}",
+            after_chunk9[after_chunk9.len() - 1]
+        );
+
+        // Seek into uncomputed chunk #14 (3.5 s), then cancel() -> wakes waiting
+        // reader immediately and restores original playback (0.60) without error.
+        player.seek(Duration::from_millis(3_500));
+        wait_until(Duration::from_secs(2), || {
+            stems.take_priority_chunk() == Some(14)
+        });
+        stems.cancel();
+        let after_cancel = dev.render(4_800);
+        assert!(
+            (after_cancel[after_cancel.len() - 1] - 0.60).abs() < 2e-3,
+            "cancel did not restore original audio 0.60, got {}",
+            after_cancel[after_cancel.len() - 1]
+        );
+
+        // Re-seek to 0.50 s, attach uncomputed progressive stems, then detach_stems()
+        // (without calling cancel()) -> still wakes cleanly and restores original audio.
+        player.seek(Duration::from_millis(500));
+        let _ = dev.render(2_400);
+        let stems2 = ProgressiveStems::new(44_100, 44_100 * 6, 11_025);
+        player.attach_progressive_stems(1, Arc::clone(&stems2));
+        wait_until(Duration::from_secs(2), || {
+            stems2.take_priority_chunk() == Some(2)
+        });
+        player.detach_stems(1);
+        let after_detach = dev.render(4_800);
+        assert!(
+            (after_detach[after_detach.len() - 1] - 0.60).abs() < 2e-3,
+            "detach_stems did not restore original audio 0.60, got {}",
+            after_detach[after_detach.len() - 1]
+        );
+
+        // Upgrade path: Original -> Progressive -> Cached Stems -> Detach -> Original.
+        let stems3 = ProgressiveStems::new(44_100, 44_100 * 6, 11_025);
+        for idx in 2..=7 {
+            push_const_chunk(&stems3, idx, 0.18, 0.30);
+        }
+        player.attach_progressive_stems(1, Arc::clone(&stems3));
+        let in_prog = dev.render(4_800);
+        assert!(
+            (in_prog[in_prog.len() - 1] - 0.18).abs() < 2e-3,
+            "expected progressive inst 0.18, got {}",
+            in_prog[in_prog.len() - 1]
+        );
+
+        player.attach_stems(1, &cached_inst, &cached_voc);
+        let in_cached = dev.render(4_800);
+        assert!(
+            (in_cached[in_cached.len() - 1] - 0.12).abs() < 2e-3,
+            "expected cached stem inst 0.12, got {}",
+            in_cached[in_cached.len() - 1]
+        );
+
+        player.detach_stems(1);
+        let back_orig = dev.render(4_800);
+        assert!(
+            (back_orig[back_orig.len() - 1] - 0.60).abs() < 2e-3,
+            "detach after Progressive->Cached upgrade lost original backup: got {}",
+            back_orig[back_orig.len() - 1]
+        );
+
+        for ev in events.try_iter() {
+            assert!(
+                !matches!(ev, Event::Ended { .. } | Event::Error { .. }),
+                "unexpected error/ended during progressive lifecycle: {ev:?}"
+            );
+        }
     }
 }

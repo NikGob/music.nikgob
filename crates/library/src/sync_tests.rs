@@ -940,3 +940,362 @@ fn identity_blocked_dependencies_do_not_retry_until_identity_resolves() {
     assert!(laptop.is_liked(f.release.id).unwrap());
     assert_eq!(laptop.sources_of_track(f.track.id).unwrap().len(), 1);
 }
+
+/// Incoming `sync_apply` must enforce table filters and path hygiene (BS-01):
+/// reject `local_file` sources, trashed/traversal locators, `guest` events,
+/// and absolute/traversal cover or artist photo paths while accepting valid rows.
+#[test]
+fn incoming_sync_apply_rejects_local_files_guest_events_and_path_traversal() {
+    let pc = lib();
+    let laptop = lib();
+    let f = fill(&pc);
+    pull(&laptop, &pc);
+
+    let now = now_ms();
+    let v = version_at(now);
+
+    // 1. Forged `source` rows: local_file, non-empty trash_path, traversal locator, traversal origin_path.
+    let src_table = sync_table("source").unwrap();
+    let src_cols: Vec<String> = src_table.cols.iter().map(|c| (*c).to_owned()).collect();
+    // Columns: track_id, kind, locator, codec, bitrate, sample_rate, bit_depth,
+    // quality_score, file_hash, size_bytes, origin_kind, origin_info_hash,
+    // origin_path, available, added_at, trashed_at, trash_path (17 cols).
+    let make_src_row = |sid: &str, kind: Value, locator: Value, trash: Value, origin: Value| SyncRow {
+        k: serde_json::json!([sid]).to_string(),
+        v: (v, "peer-x".to_owned(), false),
+        d: Some(vec![
+            Value::String(f.track.id.to_string()),
+            kind,
+            locator,
+            Value::String("opus".to_owned()),
+            Value::Null,
+            Value::Null,
+            Value::Null,
+            Value::from(0),
+            Value::Null,
+            Value::Null,
+            Value::String("stream".to_owned()),
+            Value::Null,
+            origin,
+            Value::from(1),
+            Value::from(now),
+            Value::Null,
+            trash,
+        ]),
+        f: None,
+    };
+
+    let bad_sources = SyncPage {
+        table: "source".to_owned(),
+        cols: src_cols.clone(),
+        rows: vec![
+            make_src_row(&Uuid::now_v7().to_string(), Value::String("local_file".into()), Value::String("song.flac".into()), Value::Null, Value::Null),
+            make_src_row(&Uuid::now_v7().to_string(), Value::String("youtube".into()), Value::String("dQw4w9WgXcQ".into()), Value::String("trash/x".into()), Value::Null),
+            make_src_row(&Uuid::now_v7().to_string(), Value::String("youtube".into()), Value::String("../etc/passwd".into()), Value::Null, Value::Null),
+            make_src_row(&Uuid::now_v7().to_string(), Value::String("youtube".into()), Value::String("C:\\Windows\\win.ini".into()), Value::Null, Value::Null),
+            make_src_row(&Uuid::now_v7().to_string(), Value::String("youtube".into()), Value::String("okId123".into()), Value::Null, Value::String("../../evil".into())),
+            // Non-text blob/integer bypass attempts on validated text columns.
+            make_src_row(&Uuid::now_v7().to_string(), serde_json::json!({"b": "bG9jYWxfZmlsZQ=="}), Value::String("okId123".into()), Value::Null, Value::Null),
+            make_src_row(&Uuid::now_v7().to_string(), Value::String("youtube".into()), serde_json::json!({"b": "Li4vZXZj"}), Value::Null, Value::Null),
+            make_src_row(&Uuid::now_v7().to_string(), Value::String("youtube".into()), Value::String("okId123".into()), serde_json::json!({"b": "dHJhc2g="}), Value::Null),
+            make_src_row(&Uuid::now_v7().to_string(), Value::from(42), Value::String("okId123".into()), Value::Null, Value::Null),
+        ],
+        next: 9,
+        more: false,
+    };
+    let res = laptop.sync_apply(&bad_sources, "peer-x", false).unwrap();
+    assert_eq!(res.taken, 0, "all malicious source rows must be rejected: {res:?}");
+    assert!(laptop.sources_of_track(f.track.id).unwrap().is_empty());
+
+    // Existing local_file source on laptop cannot be deleted by peer tombstone or overwritten by peer upsert.
+    let local_src = laptop
+        .add_source(&Source::new(f.track.id, SourceKind::LocalFile, "local/song.flac", Codec::Opus).with_quality(false))
+        .unwrap();
+    let local_attack = SyncPage {
+        table: "source".to_owned(),
+        cols: src_cols.clone(),
+        rows: vec![
+            SyncRow {
+                k: serde_json::json!([local_src.id.to_string()]).to_string(),
+                v: (version_at(now + 10_000), "peer-x".to_owned(), true),
+                d: None,
+                f: None,
+            },
+            make_src_row(
+                &local_src.id.to_string(),
+                Value::String("youtube".into()),
+                Value::String("dQw4w9WgXcQ".into()),
+                Value::Null,
+                Value::Null,
+            ),
+        ],
+        next: 11,
+        more: false,
+    };
+    assert_eq!(laptop.sync_apply(&local_attack, "peer-x", false).unwrap().taken, 0);
+    let kept_local = laptop.sources_of_track(f.track.id).unwrap();
+    assert_eq!(kept_local.len(), 1);
+    assert_eq!(kept_local[0].id, local_src.id);
+    assert_eq!(kept_local[0].kind, SourceKind::LocalFile);
+
+    // Valid remote source passes.
+    let valid_sid = Uuid::now_v7().to_string();
+    let good_source = SyncPage {
+        table: "source".to_owned(),
+        cols: src_cols,
+        rows: vec![make_src_row(&valid_sid, Value::String("youtube".into()), Value::String("dQw4w9WgXcQ".into()), Value::Null, Value::Null)],
+        next: 12,
+        more: false,
+    };
+    let res = laptop.sync_apply(&good_source, "peer-x", false).unwrap();
+    assert_eq!(res.taken, 1);
+
+    // 2. Forged `event` row with `actor = "guest"` or blob actor is rejected; `actor = "owner"` is accepted.
+    let ev_table = sync_table("event").unwrap();
+    let ev_cols: Vec<String> = ev_table.cols.iter().map(|c| (*c).to_owned()).collect();
+    // Columns: ts, track_id, source_kind, type, position_ms, context, device,
+    // origin, context_id, end_reason, attention, volume, actor (13 cols).
+    let make_ev = |eid: &str, actor: Value| SyncRow {
+        k: serde_json::json!([eid]).to_string(),
+        v: (v, "peer-x".to_owned(), false),
+        d: Some(vec![
+            Value::from(now),
+            Value::String(f.track.id.to_string()),
+            Value::String("youtube".to_owned()),
+            Value::String("complete".to_owned()),
+            Value::from(30_000),
+            Value::String("album".to_owned()),
+            Value::String("peer-x".to_owned()),
+            Value::Null,
+            Value::Null,
+            Value::Null,
+            Value::Null,
+            Value::Null,
+            actor,
+        ]),
+        f: None,
+    };
+    // Existing local guest event cannot be overwritten or deleted by peer.
+    let guest_eid = Uuid::now_v7().to_string();
+    laptop
+        .write(|tx| {
+            tx.execute(
+                "INSERT INTO event(id, ts, track_id, source_kind, type, position_ms, context, device, actor) \
+                 VALUES (?1, ?2, ?3, 'local_file', 'play', 0, 'library', 'local', 'guest')",
+                params![&guest_eid, now, f.track.id.to_string()],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let ev_page = SyncPage {
+        table: "event".to_owned(),
+        cols: ev_cols,
+        rows: vec![
+            make_ev(&Uuid::now_v7().to_string(), Value::String("guest".into())),
+            make_ev(&Uuid::now_v7().to_string(), serde_json::json!({"b": "Z3Vlc3Q="})),
+            make_ev(&guest_eid, Value::String("owner".into())),
+            SyncRow {
+                k: serde_json::json!([guest_eid]).to_string(),
+                v: (version_at(now + 10_000), "peer-x".to_owned(), true),
+                d: None,
+                f: None,
+            },
+            make_ev(&Uuid::now_v7().to_string(), Value::String("owner".into())),
+        ],
+        next: 5,
+        more: false,
+    };
+    let res = laptop.sync_apply(&ev_page, "peer-x", false).unwrap();
+    assert_eq!(res.taken, 1, "guest/blob/overwrite events rejected, owner event accepted");
+    let guest_still_there: String = laptop
+        .read(|c| Ok(c.query_row("SELECT actor FROM event WHERE id = ?1", [&guest_eid], |r| r.get(0))?))
+        .unwrap();
+    assert_eq!(guest_still_there, "guest");
+
+    // 3. Forged `artist_photo.path` traversal / absolute / blob paths rejected.
+    let ap_table = sync_table("artist_photo").unwrap();
+    let ap_cols: Vec<String> = ap_table.cols.iter().map(|c| (*c).to_owned()).collect();
+    // Columns: path, source, fetched_at, photo_locked (4 cols).
+    let make_ap = |path: Value| SyncRow {
+        k: serde_json::json!([f.artist.id.to_string()]).to_string(),
+        v: (v, "peer-x".to_owned(), false),
+        d: Some(vec![
+            path,
+            Value::String("deezer".to_owned()),
+            Value::from(now),
+            Value::from(0),
+        ]),
+        f: None,
+    };
+    for bad in [
+        Value::String("/etc/passwd".into()),
+        Value::String("../secret.jpg".into()),
+        Value::String("C:\\Users\\a.jpg".into()),
+        Value::String("\\\\server\\share\\a.jpg".into()),
+        Value::String("file:///etc/passwd".into()),
+        serde_json::json!({"b": "L2V0Yy9wYXNzd2Q="}),
+    ] {
+        let p = SyncPage {
+            table: "artist_photo".to_owned(),
+            cols: ap_cols.clone(),
+            rows: vec![make_ap(bad.clone())],
+            next: 1,
+            more: false,
+        };
+        let r = laptop.sync_apply(&p, "peer-x", false).unwrap();
+        assert_eq!(r.taken, 0, "artist_photo path `{bad}` must be rejected");
+    }
+    let ok_ap = SyncPage {
+        table: "artist_photo".to_owned(),
+        cols: ap_cols,
+        rows: vec![make_ap(Value::String("photos/kino.jpg".into()))],
+        next: 2,
+        more: false,
+    };
+    assert_eq!(laptop.sync_apply(&ok_ap, "peer-x", false).unwrap().taken, 1);
+
+    // 4. Forged `playlist.cover` traversal / absolute / blob paths rejected; safe relative / `@collage` / HTTPS accepted.
+    let pl_table = sync_table("playlist").unwrap();
+    let pl_cols: Vec<String> = pl_table.cols.iter().map(|c| (*c).to_owned()).collect();
+    // Columns: name, cover, created_at, updated_at, updated_by, deleted (6 cols).
+    let make_pl = |pid: &str, cover: Value| SyncRow {
+        k: serde_json::json!([pid]).to_string(),
+        v: (v, "peer-x".to_owned(), false),
+        d: Some(vec![
+            Value::String("Mix".to_owned()),
+            cover,
+            Value::from(now),
+            Value::from(now),
+            Value::String("peer-x".to_owned()),
+            Value::from(0),
+        ]),
+        f: None,
+    };
+    for bad in [
+        Value::String("/etc/passwd".into()),
+        Value::String("../secret.png".into()),
+        Value::String("C:\\Windows\\system.ini".into()),
+        Value::String("\\\\server\\share\\cover.png".into()),
+        Value::String("file:///etc/passwd".into()),
+        serde_json::json!({"b": "Li4vc2VjcmV0"}),
+    ] {
+        let p = SyncPage {
+            table: "playlist".to_owned(),
+            cols: pl_cols.clone(),
+            rows: vec![make_pl(&Uuid::now_v7().to_string(), bad.clone())],
+            next: 1,
+            more: false,
+        };
+        assert_eq!(laptop.sync_apply(&p, "peer-x", false).unwrap().taken, 0, "playlist cover `{bad}` must be rejected");
+    }
+    for ok in [
+        Value::Null,
+        Value::String("@collage".into()),
+        Value::String(".musiclib/covers/pl.jpg".into()),
+        Value::String("https://cdn.example.com/cover.jpg".into()),
+    ] {
+        let p = SyncPage {
+            table: "playlist".to_owned(),
+            cols: pl_cols.clone(),
+            rows: vec![make_pl(&Uuid::now_v7().to_string(), ok.clone())],
+            next: 2,
+            more: false,
+        };
+        assert_eq!(laptop.sync_apply(&p, "peer-x", false).unwrap().taken, 1, "playlist cover `{ok}` must be accepted");
+    }
+}
+
+/// Standalone databases can pause `change_log` recording (01-P1-2) and backfill
+/// all live rows automatically once sync recording is re-enabled or requested.
+#[test]
+fn sync_recording_pauses_on_standalone_and_backfills_when_enabled() {
+    let l = lib();
+    let a1 = l.upsert_artist(&Artist::new("Artist One")).unwrap();
+    let count_log = |db: &Library| -> i64 {
+        db.read(|c| Ok(c.query_row("SELECT count(*) FROM change_log", [], |r| r.get(0))?)).unwrap()
+    };
+    assert!(count_log(&l) > 0);
+
+    l.set_sync_recording(false).unwrap();
+    assert_eq!(count_log(&l), 0, "pausing standalone recording clears dead change_log rows");
+
+    let a2 = l.upsert_artist(&Artist::new("Artist Two")).unwrap();
+    assert_eq!(count_log(&l), 0, "writes stay silent while standalone recording is paused");
+
+    // Asking for sync_heads automatically re-enables recording and backfills live rows.
+    let heads = l.sync_heads().unwrap();
+    assert!(heads.tables["artist"] > 0);
+    let page = l.sync_changes("artist", 0, 50, None).unwrap();
+    let keys: Vec<String> = page
+        .rows
+        .iter()
+        .filter_map(|r| {
+            serde_json::from_str::<Vec<Value>>(&r.k)
+                .ok()?
+                .into_iter()
+                .next()?
+                .as_str()
+                .map(str::to_owned)
+        })
+        .collect();
+    assert!(keys.contains(&a1.id.to_string()));
+    assert!(keys.contains(&a2.id.to_string()));
+
+    // Subsequent writes are recorded again.
+    let before = count_log(&l);
+    l.upsert_artist(&Artist::new("Artist Three")).unwrap();
+    assert!(count_log(&l) > before);
+}
+
+/// Old tombstones (`gone = 1`) past `TOMBSTONE_RETENTION_MS` are pruned, while
+/// fresh tombstones and live (`gone = 0`) entries are preserved (01-P1-2).
+#[test]
+fn sync_prune_tombstones_removes_expired_tombstones() {
+    let l = lib();
+    let keep = l.upsert_artist(&Artist::new("Keep Artist")).unwrap();
+    let temp = l.upsert_artist(&Artist::new("Temp Artist")).unwrap();
+    l.write(|tx| {
+        tx.execute("DELETE FROM artist WHERE id = ?1", [temp.id.to_string()])?;
+        Ok(())
+    })
+    .unwrap();
+
+    let tombstones = |db: &Library| -> Vec<(String, i64)> {
+        db.read(|c| {
+            let mut s = c.prepare("SELECT tbl, seq FROM change_log WHERE gone = 1 ORDER BY tbl, seq")?;
+            let rows = s.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        })
+        .unwrap()
+    };
+    let live_count = |db: &Library| -> i64 {
+        db.read(|c| Ok(c.query_row("SELECT count(*) FROM change_log WHERE gone = 0", [], |r| r.get(0))?))
+            .unwrap()
+    };
+    let initial = tombstones(&l);
+    assert_eq!(initial.len(), 1);
+    let (tbl, seq) = initial[0].clone();
+    assert_eq!(tbl, "artist");
+    let live_before = live_count(&l);
+    assert!(live_before >= 1);
+
+    // Fresh tombstone stays within retention window even if a peer's own
+    // pull cursor (`sync_peer.seq`, in the peer's sequence space) is higher.
+    let now = now_ms();
+    l.write(|tx| {
+        tx.execute("INSERT INTO sync_peer(node, tbl, seq) VALUES ('p1', ?1, ?2)", params![&tbl, seq + 1000])?;
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(l.sync_prune_tombstones_at(now, TOMBSTONE_RETENTION_MS).unwrap(), 0);
+    assert_eq!(tombstones(&l).len(), 1);
+
+    // Once past retention, expired tombstones are pruned while live entries remain.
+    assert_eq!(
+        l.sync_prune_tombstones_at(now + TOMBSTONE_RETENTION_MS + 10_000, TOMBSTONE_RETENTION_MS).unwrap(),
+        1
+    );
+    assert!(tombstones(&l).is_empty());
+    assert_eq!(live_count(&l), live_before);
+    assert!(l.get_artist(keep.id).unwrap().is_some());
+}

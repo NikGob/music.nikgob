@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
-import { describe, it } from 'node:test';
+import { beforeEach, describe, it } from 'node:test';
 import { resetPlaylistViewThrottle } from '../dist/cards.js';
 import { clientIp, createApiHandler } from '../dist/server.js';
 import { PLAYLIST_TTL_MS } from '../dist/db.js';
@@ -115,7 +115,7 @@ function createInMemoryEnv(overrides = {}) {
 		playlistBurstLimiter: overrides.playlistBurstLimiter ?? new SlidingWindowLimiter(3, 60_000),
 		playlistHourlyLimiter: overrides.playlistHourlyLimiter ?? new SlidingWindowLimiter(10, 3600_000),
 		playlistGlobalDailyLimiter: overrides.playlistGlobalDailyLimiter ?? new SlidingWindowLimiter(50, 86400_000),
-		powReplayGuard: new PowReplayGuard(),
+		powReplayGuard: overrides.powReplayGuard ?? new PowReplayGuard(),
 		powBits: overrides.powBits ?? 10
 	});
 
@@ -280,6 +280,64 @@ describe('Anti-DDoS catalog vs playlist separation (HTTP integration)', () => {
 		});
 	});
 
+	it('leaves receipts and the daily cap untouched for malformed JSON and invalid playlists with valid proofs', async () => {
+		const guard = new PowReplayGuard();
+		const daily = new SlidingWindowLimiter(4, 60_000);
+		const env = createInMemoryEnv({ powBits: 6, powReplayGuard: guard, playlistGlobalDailyLimiter: daily });
+		await withServer(env.handler, async (base) => {
+			for (const body of ['{"kind":', '{"kind":"playlist","tracks":[]}']) {
+				const response = await fetch(base + '/api/playlist-share', {
+					method: 'POST', headers: { 'X-Share-PoW': solvePow(body, 6) }, body
+				});
+				assert.equal(response.status, 400);
+				assert.equal(guard.size, 0);
+				assert.equal(daily.utilization('global'), 0);
+				assert.equal(env.playlists.size, 0);
+			}
+		});
+	});
+
+	it('reports adaptive bits and refuses full daily or replay capacity without charging the other limit', async () => {
+		const guard = new PowReplayGuard(4);
+		const daily = new SlidingWindowLimiter(4, 60_000);
+		const env = createInMemoryEnv({
+			powBits: 4, powReplayGuard: guard, playlistGlobalDailyLimiter: daily,
+			playlistBurstLimiter: new SlidingWindowLimiter(10, 60_000)
+		});
+		await withServer(env.handler, async (base) => {
+			const body = JSON.stringify({ kind: 'playlist', title: 'Mix', tracks: [{ title: 'Song', artist: 'Artist' }] });
+			const send = (bits) => fetch(base + '/api/playlist-share', {
+				method: 'POST', body, headers: { 'X-Share-PoW': solvePow(body, bits) }
+			});
+			const challenge = async (required) => {
+				const response = await send(4);
+				assert.equal(response.status, 403);
+				const result = await response.json();
+				assert.equal(result.reason, 'insufficient_bits');
+				assert.equal(result.pow_bits, required);
+			};
+			guard.tryRecord('one');
+			await challenge(6);
+			daily.check('global');
+			daily.check('global');
+			await challenge(8);
+			for (const key of ['two', 'three', 'four']) guard.tryRecord(key);
+			await challenge(10);
+			const full = await send(10);
+			assert.equal(full.status, 503);
+			assert.equal(full.headers.get('retry-after'), '60');
+			assert.equal(daily.utilization('global'), 0.5);
+			guard.clear();
+			daily.check('global');
+			daily.check('global');
+			const capped = await send(10);
+			assert.equal(capped.status, 429);
+			assert.ok(Number(capped.headers.get('retry-after')) > 0);
+			assert.equal(guard.size, 0);
+			assert.equal(env.playlists.size, 0);
+		});
+	});
+
 	it('enforces IPv6 /64 subnet rate limiting and global daily cap on /api/playlist-share', async () => {
 		const env = createInMemoryEnv({
 			powBits: 8,
@@ -287,7 +345,7 @@ describe('Anti-DDoS catalog vs playlist separation (HTTP integration)', () => {
 			playlistGlobalDailyLimiter: new SlidingWindowLimiter(3, 86400_000)
 		});
 		await withServer(env.handler, async (base) => {
-			const sendFromIp = async (ip, idx) => {
+			const sendFromIp = async (ip, idx, bits) => {
 				const body = JSON.stringify({
 					kind: 'playlist',
 					title: `Mix ${idx}`,
@@ -297,22 +355,22 @@ describe('Anti-DDoS catalog vs playlist separation (HTTP integration)', () => {
 					method: 'POST',
 					headers: {
 						'Content-Type': 'application/json',
-						'CF-Connecting-IP': ip,
-						'X-Share-PoW': solvePow(body, 8)
+						'X-Forwarded-For': ip,
+						'X-Share-PoW': solvePow(body, bits)
 					},
 					body
 				});
 			};
 
 			// Same IPv6 /64 rotating interface IDs -> 3rd request blocked by burst limit (2)!
-			assert.equal((await sendFromIp('2001:db8:aaaa:bbbb::1', 1)).status, 201);
-			assert.equal((await sendFromIp('2001:db8:aaaa:bbbb:1111:2222:3333:4444', 2)).status, 201);
-			assert.equal((await sendFromIp('2001:db8:aaaa:bbbb:ffff::9999', 3)).status, 429);
+			assert.equal((await sendFromIp('2001:db8:aaaa:bbbb::1', 1, 8)).status, 201);
+			assert.equal((await sendFromIp('2001:db8:aaaa:bbbb:1111:2222:3333:4444', 2, 10)).status, 201);
+			assert.equal((await sendFromIp('2001:db8:aaaa:bbbb:ffff::9999', 3, 12)).status, 429);
 
 			// Different IPv4 succeeds (3rd global daily creation)
-			assert.equal((await sendFromIp('198.51.100.10', 4)).status, 201);
+			assert.equal((await sendFromIp('198.51.100.10', 4, 12)).status, 201);
 			// Another different IPv4 hits global daily cap (3)!
-			assert.equal((await sendFromIp('198.51.100.11', 5)).status, 429);
+			assert.equal((await sendFromIp('198.51.100.11', 5, 14)).status, 429);
 		});
 	});
 
@@ -526,41 +584,67 @@ describe('Anti-DDoS catalog vs playlist separation (HTTP integration)', () => {
 			assert.notEqual(created2.id, created1.id);
 		});
 	});
+});
 
-	it('clientIp ignores forwarded headers from untrusted public peers and validates forwarded IPs strictly', () => {
-		const prevTrust = process.env.TRUST_PROXY;
-		delete process.env.TRUST_PROXY;
-		try {
-			// Direct public client trying to spoof CF-Connecting-IP / X-Forwarded-For -> ignored!
-			const directPublic = {
-				headers: {
-					'cf-connecting-ip': '198.51.100.55',
-					'x-forwarded-for': '203.0.113.99'
-				},
-				socket: { remoteAddress: '192.0.2.44' }
-			};
-			assert.equal(clientIp(directPublic), '192.0.2.44');
+describe('clientIp trust boundaries', () => {
+	const settings = ['TRUST_CLOUDFLARE', 'TRUST_PROXY', 'TRUST_PROXY_HOPS', 'TRUSTED_PROXY_IPS', 'INTERNAL_WEB_TOKEN'];
+	const ip = (headers, remoteAddress = '127.0.0.1') => clientIp({ headers, socket: { remoteAddress } });
 
-			// Loopback reverse proxy with valid CF-Connecting-IP -> trusted and normalized.
-			const localProxy = {
-				headers: { 'cf-connecting-ip': '2001:db8:aaaa:bbbb::1234' },
-				socket: { remoteAddress: '127.0.0.1' }
-			};
-			assert.equal(clientIp(localProxy), '2001:db8:aaaa:bbbb::/64');
-
-			// Loopback reverse proxy with garbage forwarded header -> falls back to socket IP, never arbitrary string!
-			const badHeader = {
-				headers: { 'cf-connecting-ip': 'not-an-ip', 'x-forwarded-for': 'also-garbage' },
-				socket: { remoteAddress: '::ffff:127.0.0.1' }
-			};
-			assert.equal(clientIp(badHeader), '127.0.0.1');
-
-			// Explicit TRUST_PROXY=1 trusts valid forwarded IP from any proxy peer.
-			process.env.TRUST_PROXY = '1';
-			assert.equal(clientIp(directPublic), '198.51.100.55');
-		} finally {
-			if (prevTrust === undefined) delete process.env.TRUST_PROXY;
-			else process.env.TRUST_PROXY = prevTrust;
+	beforeEach((t) => {
+		for (const key of settings) {
+			const previous = process.env[key];
+			delete process.env[key];
+			t.after(() => {
+				if (previous === undefined) delete process.env[key];
+				else process.env[key] = previous;
+			});
 		}
+	});
+
+	it('requires explicit Cloudflare trust and a trusted TCP peer', () => {
+		const headers = { 'cf-connecting-ip': '2001:db8:aaaa:bbbb::1234' };
+		assert.equal(ip(headers), '127.0.0.1');
+		for (const value of ['0', 'false', 'yes']) {
+			process.env.TRUST_CLOUDFLARE = value;
+			assert.equal(ip(headers), '127.0.0.1');
+		}
+		headers['x-forwarded-for'] = '203.0.113.99';
+		assert.equal(ip(headers), '203.0.113.99');
+		for (const value of ['1', 'TrUe']) {
+			process.env.TRUST_CLOUDFLARE = value;
+			assert.equal(ip(headers), '2001:db8:aaaa:bbbb::/64');
+			assert.equal(ip(headers, '192.0.2.44'), '192.0.2.44');
+		}
+		process.env.TRUSTED_PROXY_IPS = '2001:db8::7';
+		assert.equal(ip(headers, '2001:db8::8'), '2001:db8:0:0::/64');
+		assert.equal(ip(headers, '2001:db8::7'), '2001:db8:aaaa:bbbb::/64');
+		process.env.TRUST_PROXY = '1';
+		assert.equal(ip(headers, '192.0.2.44'), '2001:db8:aaaa:bbbb::/64');
+	});
+
+	it('selects only the configured hop from the right and fails closed on short or malformed chains', () => {
+		const forward = (xff) => ip({ 'x-forwarded-for': xff }, '::ffff:127.0.0.1');
+		assert.equal(forward('1.2.3.4, 198.51.100.7'), '198.51.100.7');
+		assert.equal(forward('1.2.3.4, bad'), '127.0.0.1');
+		process.env.TRUST_PROXY_HOPS = '';
+		assert.equal(forward(['1.2.3.4', ' 198.51.100.7, ,']), '198.51.100.7');
+		process.env.TRUST_PROXY_HOPS = '2';
+		assert.equal(forward('1.2.3.4, 198.51.100.7, 10.0.0.5'), '198.51.100.7');
+		assert.equal(forward('1.2.3.4'), '127.0.0.1');
+		assert.equal(forward('1.2.3.4, ::1%fake, 10.0.0.5'), '127.0.0.1');
+		process.env.TRUST_PROXY_HOPS = '999';
+		assert.equal(forward('1.2.3.4,198.51.100.7' + ',10.0.0.5'.repeat(31)), '198.51.100.7');
+		process.env.TRUST_PROXY_HOPS = '0';
+		assert.equal(forward('1.2.3.4, 198.51.100.7'), '127.0.0.1');
+	});
+
+	it('accepts only authenticated, valid internal visitor addresses', () => {
+		process.env.INTERNAL_WEB_TOKEN = 'internal-test-token';
+		const headers = { 'x-client-ip': '::ffff:198.51.100.7', 'x-internal-token': 'wrong' };
+		assert.equal(ip(headers, '192.0.2.44'), '192.0.2.44');
+		headers['x-internal-token'] = process.env.INTERNAL_WEB_TOKEN;
+		assert.equal(ip(headers, '192.0.2.44'), '198.51.100.7');
+		headers['x-client-ip'] = 'garbage';
+		assert.equal(ip(headers, '192.0.2.44'), '192.0.2.44');
 	});
 });

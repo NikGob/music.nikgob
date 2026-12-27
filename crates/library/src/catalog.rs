@@ -1664,6 +1664,14 @@ impl Library {
         })
     }
 
+    /// Count of visible releases that have at least one non-temporary local file.
+    pub fn count_releases_local(&self) -> Result<u32> {
+        self.read(|c| {
+            let sql = format!("SELECT COUNT(*) FROM release rv WHERE {RELEASE_VISIBLE_LOCAL}");
+            Ok(c.query_row(&sql, [], |r| r.get(0))?)
+        })
+    }
+
     pub fn count_artists(&self) -> Result<u32> {
         self.read(|c| {
             let sql = format!("SELECT COUNT(*) FROM artist av WHERE {ARTIST_VISIBLE}");
@@ -1671,9 +1679,22 @@ impl Library {
         })
     }
 
+    /// Count of visible artists that have at least one local track in the library.
+    pub fn count_artists_local(&self) -> Result<u32> {
+        self.read(|c| {
+            let sql = format!("SELECT COUNT(*) FROM artist av WHERE {ARTIST_VISIBLE_LOCAL}");
+            Ok(c.query_row(&sql, [], |r| r.get(0))?)
+        })
+    }
+
     /// One page of releases with their "N of total locally" counters.
     pub fn releases(&self, offset: u32, limit: u32, sort: ReleaseSort) -> Result<Vec<ReleaseRow>> {
         self.releases_impl(offset, limit, sort, RELEASE_VISIBLE)
+    }
+
+    /// One page of releases filtered in SQL to those with at least one local file.
+    pub fn releases_local(&self, offset: u32, limit: u32, sort: ReleaseSort) -> Result<Vec<ReleaseRow>> {
+        self.releases_impl(offset, limit, sort, RELEASE_VISIBLE_LOCAL)
     }
 
     /// [`Self::releases`] including releases of deleted tracks only (the
@@ -1760,6 +1781,11 @@ impl Library {
         self.artists_impl(offset, limit, sort, ARTIST_ROW_SELECT)
     }
 
+    /// One page of artists filtered in SQL to those with at least one local track.
+    pub fn artists_local(&self, offset: u32, limit: u32, sort: ArtistSort) -> Result<Vec<ArtistRow>> {
+        self.artists_impl(offset, limit, sort, ARTIST_ROW_SELECT_LOCAL)
+    }
+
     /// [`Self::artists`] including artists of deleted tracks only.
     pub fn artists_with_deleted(
         &self,
@@ -1815,6 +1841,16 @@ macro_rules! artist_visible {
 
 pub(crate) const RELEASE_VISIBLE: &str = release_visible!();
 pub(crate) const ARTIST_VISIBLE: &str = artist_visible!();
+
+const RELEASE_VISIBLE_LOCAL: &str = concat!(
+    "EXISTS (SELECT 1 FROM track t WHERE t.release_id = rv.id AND t.deleted_at IS NULL AND t.in_library = 1 ",
+    "AND ((t.has_local = 1 AND coalesce(t.active_quality, 0) > 295) OR ",
+    recording_local_expr!(),
+    "))"
+);
+
+const ARTIST_VISIBLE_LOCAL: &str =
+    "EXISTS (SELECT 1 FROM track_artist ta JOIN track t ON t.id = ta.track_id WHERE ta.artist_id = av.id AND t.has_local = 1 AND t.deleted_at IS NULL AND t.in_library = 1)";
 
 /// A track's file counts only when it is a real one: a copy saved from a
 /// stream (whose active quality is at most
@@ -1937,6 +1973,12 @@ pub(crate) const ARTIST_ROW_SELECT: &str = concat!(
     " FROM (SELECT * FROM artist av WHERE ",
     artist_visible!(),
     ") a"
+);
+
+/// Visible artists with at least one local track.
+const ARTIST_ROW_SELECT_LOCAL: &str = concat!(
+    artist_row_cols!(),
+    " FROM (SELECT * FROM artist av WHERE EXISTS (SELECT 1 FROM track_artist ta JOIN track t ON t.id = ta.track_id WHERE ta.artist_id = av.id AND t.has_local = 1 AND t.deleted_at IS NULL AND t.in_library = 1)) a"
 );
 
 /// Every artist, those credited on deleted tracks only included.

@@ -87,7 +87,9 @@ const WORKER_IDLE_TIMEOUT: Duration = Duration::from_millis(120);
 const UPLOAD_BUDGET_SCROLL: usize = 2;
 const UPLOAD_BUDGET_PHONE_SCROLL: usize = 1;
 const UPLOAD_BUDGET_PHONE_IDLE: usize = 2;
-const UPLOAD_BUDGET_DESKTOP: usize = 8;
+const UPLOAD_BUDGET_DESKTOP: usize = 4;
+/// Coalescing window for non-pinned cover decode worker repaint wakes.
+const WORKER_WAKE_COALESCE: Duration = Duration::from_millis(16);
 /// Touch fling speed (dp/s) above which phone GPU uploads pause completely
 /// until kinetic scrolling slows down.
 const FLING_PAUSE_SPEED: f32 = 1800.0;
@@ -132,6 +134,15 @@ pub struct Memory {
     pub budget: usize,
     /// Pixel bytes the decoding threads may hold right now.
     pub decoding: usize,
+}
+
+/// Covers handed to egui for upload since the start (the live perf HUD's
+/// uploads per second).
+static TOTAL_UPLOADS: AtomicU64 = AtomicU64::new(0);
+
+/// Covers handed to egui for upload since the start, pinned ones too.
+pub fn total_uploads() -> u64 {
+    TOTAL_UPLOADS.load(Ordering::Relaxed)
 }
 
 /// What covers hold now (as of the last frame). Costs a few atomic reads.
@@ -271,6 +282,10 @@ struct Shared {
     frame: AtomicU64,
     /// Non-pinned GPU texture uploads accepted during the current frame.
     uploads: AtomicUsize,
+    /// Large (`>= 1024`) pinned tier upgrades accepted during the current frame.
+    large_pinned_uploads: AtomicUsize,
+    /// Last time a non-pinned decode worker woke the UI (coalesces bursts).
+    last_worker_wake: Mutex<Option<Instant>>,
     /// UI time (`InputState::time`) when a cover origin first finished loading,
     /// driving the subtle fade-in (`fade_alpha`).
     ready_at: Mutex<HashMap<String, f64>>,
@@ -333,6 +348,8 @@ pub fn install(ctx: &Context) {
         thumbnails: Mutex::default(),
         frame: AtomicU64::new(0),
         uploads: AtomicUsize::new(0),
+        large_pinned_uploads: AtomicUsize::new(0),
+        last_worker_wake: Mutex::default(),
         ready_at: Mutex::default(),
         has_fades: AtomicBool::new(false),
         evict_dirty: AtomicBool::new(false),
@@ -578,11 +595,12 @@ fn is_thumbnail(url: &str) -> bool {
     url.contains("i.ytimg.com/")
 }
 
-/// Texture filtering for cover uploads: linear without mipmaps on phone
-/// (avoids synchronous `glGenerateMipmap` stalls on Adreno/Mali GPUs since
-/// covers are pre-tiered to draw size), trilinear mipmaps on desktop.
-fn texture_options(ctx: &Context) -> egui::TextureOptions {
-    if crate::is_phone(ctx) {
+/// Texture filtering for cover uploads: linear without mipmaps for all
+/// pre-tiered covers (and on phone), avoiding synchronous `glGenerateMipmap`
+/// stalls on the UI thread since covers are already decoded to their exact
+/// draw-size tier; full untiered desktop covers keep trilinear mipmaps.
+fn texture_options(ctx: &Context, tiered: bool) -> egui::TextureOptions {
+    if tiered || crate::is_phone(ctx) {
         egui::TextureOptions::LINEAR
     } else {
         crate::components::PHOTO_TEXTURE
@@ -590,7 +608,8 @@ fn texture_options(ctx: &Context) -> egui::TextureOptions {
 }
 
 fn load(ctx: &Context, uri: &str) -> Result<Option<SizedTexture>, LoadError> {
-    match ctx.try_load_texture(uri, texture_options(ctx), SizeHint::default()) {
+    let tiered = base(uri).len() < uri.len();
+    match ctx.try_load_texture(uri, texture_options(ctx, tiered), SizeHint::default()) {
         Ok(TexturePoll::Ready { texture }) => Ok(Some(texture)),
         Ok(TexturePoll::Pending { .. }) => Ok(None),
         Err(e) => Err(e),
@@ -991,14 +1010,9 @@ fn base(uri: &str) -> &str {
     }
 }
 
-/// RGBA texture memory (plus a third for mipmaps when mipmaps are enabled).
-fn texture_bytes(ctx: &Context, size: Vec2) -> usize {
-    let base = size.x.max(1.0) * size.y.max(1.0) * 4.0;
-    if crate::is_phone(ctx) {
-        base as usize
-    } else {
-        (base * 4.0 / 3.0) as usize
-    }
+/// RGBA texture memory (tiered covers skip mipmap chains on both desktop and phone).
+fn texture_bytes(_ctx: &Context, size: Vec2) -> usize {
+    (size.x.max(1.0) * size.y.max(1.0) * 4.0) as usize
 }
 
 /// What a cover URI is: a file or a web url.
@@ -1398,7 +1412,25 @@ impl Shared {
                 }
                 *s = slot;
                 drop(slots);
-                ctx.request_repaint();
+                let is_pinned = {
+                    let lru = lock(&self.lru);
+                    let origin = lru.used.get(&job.uri).map_or_else(|| base(&job.uri), |u| u.origin.as_str());
+                    lru.pinned.contains(origin)
+                };
+                if is_pinned {
+                    ctx.request_repaint();
+                } else {
+                    let now = Instant::now();
+                    let mut last = lock(&self.last_worker_wake);
+                    if last.is_none_or(|t| now.duration_since(t) >= WORKER_WAKE_COALESCE) {
+                        *last = Some(now);
+                        drop(last);
+                        ctx.request_repaint();
+                    } else {
+                        drop(last);
+                        ctx.request_repaint_after(WORKER_WAKE_COALESCE);
+                    }
+                }
             }
         }
     }
@@ -1512,6 +1544,7 @@ impl Shared {
             return;
         }
         self.uploads.store(0, Ordering::Relaxed);
+        self.large_pinned_uploads.store(0, Ordering::Relaxed);
         let pass = self.frame.fetch_add(1, Ordering::Relaxed);
         let dirty = self.evict_dirty.swap(false, Ordering::AcqRel);
         if !dirty && !self.evict_needed.load(Ordering::Acquire) && pass % EVICT_INTERVAL != 0 {
@@ -1654,14 +1687,23 @@ impl ImageLoader for CoverLoader {
                     let already_has_tier = lru.used.values().any(|u| u.bytes > 0 && u.origin == origin);
                     (origin, pinned, already_has_tier)
                 };
+                let is_large_upgrade = pinned && already_has_tier && tier.is_none_or(|t| t >= 1024);
+                if is_large_upgrade && self.0.large_pinned_uploads.load(Ordering::Relaxed) >= 1 {
+                    lock(&self.0.slots).insert(uri.to_owned(), Slot::Ready(image));
+                    ctx.request_repaint();
+                    return Ok(ImagePoll::Pending { size: None });
+                }
                 if !pinned && self.0.uploads.load(Ordering::Relaxed) >= upload_budget(ctx) {
                     lock(&self.0.slots).insert(uri.to_owned(), Slot::Ready(image));
                     ctx.request_repaint();
                     return Ok(ImagePoll::Pending { size: None });
                 }
-                if !pinned {
+                if is_large_upgrade {
+                    self.0.large_pinned_uploads.fetch_add(1, Ordering::Relaxed);
+                } else if !pinned {
                     self.0.uploads.fetch_add(1, Ordering::Relaxed);
                 }
+                TOTAL_UPLOADS.fetch_add(1, Ordering::Relaxed);
                 if !already_has_tier {
                     // The cover itself just arrived (not a higher tier of one
                     // already drawn): it fades in from now, never from a

@@ -117,7 +117,7 @@ impl Worker {
         let artist_tracks = |t: &StreamTrack| super::lanes::artist_tracks(&snap, t);
         // The families of genres of the library's artists (the snapshot's).
         let genre = |i: usize| snap.model.main_artist_at(i).and_then(|a| snap.genres.get(&a).copied());
-        let ctx = WaveContext { model: &snap.model, ok: &ok, genre: Some(&genre), background: &background, artist_tracks: &artist_tracks, index: Some(&snap.index), learned: None };
+        let ctx = WaveContext { model: &snap.model, ok: &ok, genre: Some(&genre), background: &background, artist_tracks: &artist_tracks, index: Some(snap.index.as_ref()), learned: None };
         let next = nikgob_recs::open_world::next(&ctx, &pool, filter, &self.recs.session, n, served);
         let streams = pool.into_iter().map(|c| (c.track.id.clone(), c.track)).collect();
         Some((next, streams))

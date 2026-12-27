@@ -80,6 +80,11 @@ pub const PAGE_BYTES: usize = 1 << 20;
 const MAX_PAGE_ROWS: u32 = 2_000;
 /// Kept conflicts tried again after a page, at most.
 const RETRY_BATCH: u32 = 300;
+/// How long tombstones (`gone = 1`) are kept when no peer cursor bounds them (90 days).
+pub const TOMBSTONE_RETENTION_MS: i64 = 90 * 24 * 60 * 60 * 1000;
+/// `sync_clock.applying` value when recording is paused because no paired mesh
+/// devices exist (triggers check `applying = 0`).
+const STANDALONE_QUIET: i64 = 2;
 /// What the triggers are made from: a change here (or in [`TABLES`])
 /// makes them again.
 const TRIGGERS_VERSION: &str = "3";
@@ -720,7 +725,9 @@ pub(crate) struct Installed {
 /// the rows not noted yet), the database's epoch ([`settle_epoch`]).
 pub(crate) fn install(conn: &mut Connection, device: &str, epoch_file: Option<&Path>) -> Result<Installed> {
     let tx = conn.transaction()?;
-    tx.execute("UPDATE sync_clock SET node = ?1, applying = 0 WHERE id = 1", [device])?;
+    let standalone_paused = meta_get(&tx, "sync.recording")?.as_deref() == Some("0") && !has_any_peer_in(&tx)?;
+    let applying_init = if standalone_paused { STANDALONE_QUIET } else { 0 };
+    tx.execute("UPDATE sync_clock SET node = ?1, applying = ?2 WHERE id = 1", params![device, applying_init])?;
     let want = fingerprint();
     if meta_get(&tx, "sync.triggers")?.as_deref() != Some(want.as_str()) {
         let old: Vec<String> = {
@@ -736,13 +743,39 @@ pub(crate) fn install(conn: &mut Connection, device: &str, epoch_file: Option<&P
                 tx.execute_batch(&sql)?;
             }
         }
-        backfill(&tx)?;
+        if !standalone_paused {
+            backfill(&tx)?;
+        }
         meta_set(&tx, "sync.triggers", &want)?;
     }
+    let _ = prune_tombstones_in(&tx, now_ms(), TOMBSTONE_RETENTION_MS);
     tx.commit()?;
     let blocked = settle_epoch(conn, epoch_file)?;
     let hlc: i64 = conn.query_row("SELECT hlc FROM sync_clock WHERE id = 1", [], |r| r.get(0))?;
     Ok(Installed { hlc, blocked })
+}
+
+fn has_any_peer_in(c: &Connection) -> Result<bool> {
+    Ok(c.query_row(
+        "SELECT EXISTS (SELECT 1 FROM sync_peer) OR EXISTS (SELECT 1 FROM sync_node WHERE off = 0)",
+        [],
+        |r| r.get(0),
+    )?)
+}
+
+/// Prunes expired `change_log` tombstones (`gone = 1`) whose wall-clock HLC is
+/// older than `max_age_ms` (`01-P1-2`).
+///
+/// Note: `sync_peer.seq` tracks how far *this* device has pulled from each peer
+/// (in the peer's sequence space), not how far peers have pulled from us, so
+/// pruning relies strictly on HLC retention age (`TOMBSTONE_RETENTION_MS`).
+fn prune_tombstones_in(tx: &Connection, now: i64, max_age_ms: i64) -> Result<u64> {
+    let cutoff_hlc = version_at(now.saturating_sub(max_age_ms));
+    let removed = tx.execute(
+        "DELETE FROM change_log WHERE gone = 1 AND hlc > 0 AND hlc < ?1",
+        [cutoff_hlc],
+    )? as u64;
+    Ok(removed)
 }
 
 /// What the copy of the epoch beside the database says.
@@ -1180,6 +1213,157 @@ fn delete_sql(t: &SyncTable) -> String {
     format!("DELETE FROM {} WHERE {}", t.name, keys.join(" AND "))
 }
 
+/// Rejects paths that escape a relative library root (absolute paths, Windows
+/// drive letters, UNC paths, `file:` URIs, `..` traversal components, or NUL bytes).
+fn is_safe_synced_relative_path(raw: &str) -> bool {
+    let s = raw.trim();
+    if s.is_empty() {
+        return true;
+    }
+    if s.contains('\0') {
+        return false;
+    }
+    let lower = s.to_ascii_lowercase();
+    if lower.starts_with("https://") || lower.starts_with("http://") {
+        return true;
+    }
+    if lower.starts_with("file:") || s.starts_with('/') || s.starts_with('\\') {
+        return false;
+    }
+    let bytes = s.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return false;
+    }
+    for part in s.split(['/', '\\']) {
+        if part == ".." {
+            return false;
+        }
+    }
+    true
+}
+
+/// Validates that an incoming streaming source locator is not a local filesystem
+/// path, `file:` URI, or traversal payload.
+fn is_safe_synced_locator(raw: &str) -> bool {
+    let s = raw.trim();
+    if s.is_empty() || s.contains('\0') || s.contains('\\') {
+        return false;
+    }
+    let lower = s.to_ascii_lowercase();
+    if lower.starts_with("file:") || s.starts_with('/') {
+        return false;
+    }
+    let bytes = s.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return false;
+    }
+    for part in s.split('/') {
+        if part == ".." {
+            return false;
+        }
+    }
+    true
+}
+
+/// Extracts an optional TEXT column value, rejecting non-Text non-Null values
+/// (such as forged `{"b":"..."}` blobs or integers) so they cannot bypass
+/// incoming row validation or pollute TEXT columns.
+fn checked_opt_text<'a>(v: Option<&'a SqlValue>, err: &'static str) -> std::result::Result<Option<&'a str>, &'static str> {
+    match v {
+        None | Some(SqlValue::Null) => Ok(None),
+        Some(SqlValue::Text(s)) => Ok(Some(s.as_str())),
+        Some(_) => Err(err),
+    }
+}
+
+/// Enforces `SyncTable::filter` and filesystem-path safety invariants on
+/// INCOMING synced rows (`POST /v1/sync/apply`) so a malicious or compromised
+/// peer cannot inject `local_file` sources, `trash_path` entries, guest events,
+/// non-text payloads in validated text columns, or path-traversal references.
+fn validate_incoming_row(t: &SyncTable, keys: &[SqlValue], data: &[Option<SqlValue>]) -> std::result::Result<(), &'static str> {
+    match t.name {
+        "source" => {
+            let Some(kind) = checked_opt_text(value(t, keys, data, "kind"), "non-text source kind")? else {
+                return Err("missing source kind");
+            };
+            if kind.trim().is_empty() || kind.eq_ignore_ascii_case("local_file") {
+                return Err("local_file sources never travel across sync");
+            }
+            if checked_opt_text(value(t, keys, data, "trash_path"), "non-text source trash_path")?
+                .is_some_and(|p| !p.trim().is_empty())
+            {
+                return Err("trash_path never travels across sync");
+            }
+            let Some(locator) = checked_opt_text(value(t, keys, data, "locator"), "non-text source locator")? else {
+                return Err("missing source locator");
+            };
+            if !is_safe_synced_locator(locator) {
+                return Err("invalid or filesystem-like source locator");
+            }
+            if let Some(origin_path) = checked_opt_text(value(t, keys, data, "origin_path"), "non-text source origin_path")?
+                && !is_safe_synced_relative_path(origin_path)
+            {
+                return Err("invalid source origin_path");
+            }
+        }
+        "event" => {
+            if let Some(actor) = checked_opt_text(value(t, keys, data, "actor"), "non-text event actor")?
+                && actor.eq_ignore_ascii_case("guest")
+            {
+                return Err("guest events never travel across sync");
+            }
+        }
+        "artist_photo" => {
+            if let Some(path) = checked_opt_text(value(t, keys, data, "path"), "non-text artist_photo path")?
+                && !is_safe_synced_relative_path(path)
+            {
+                return Err("unsafe artist_photo path");
+            }
+        }
+        "release" => {
+            if let Some(cover_ref) = checked_opt_text(value(t, keys, data, "cover_ref"), "non-text release cover_ref")?
+                && !is_safe_synced_relative_path(cover_ref)
+            {
+                return Err("unsafe release cover_ref");
+            }
+        }
+        "playlist" => {
+            if let Some(cover) = checked_opt_text(value(t, keys, data, "cover"), "non-text playlist cover")?
+                && !is_safe_synced_relative_path(cover)
+            {
+                return Err("unsafe playlist cover");
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// Returns `true` if the existing local row for `keys` is locally excluded from
+/// sync (`source.kind == 'local_file'` or `event.actor == 'guest'`) and must
+/// never be overwritten or deleted by an incoming peer row or tombstone.
+fn targets_local_excluded_row(tx: &Connection, t: &SyncTable, keys: &[SqlValue]) -> Result<bool> {
+    match t.name {
+        "source" => {
+            let kind: Option<String> = tx
+                .prepare_cached("SELECT kind FROM source WHERE id = ?1")?
+                .query_row([&keys[0]], |r| r.get::<_, Option<String>>(0))
+                .optional()?
+                .flatten();
+            Ok(kind.is_some_and(|k| k.eq_ignore_ascii_case("local_file")))
+        }
+        "event" => {
+            let actor: Option<String> = tx
+                .prepare_cached("SELECT actor FROM event WHERE id = ?1")?
+                .query_row([&keys[0]], |r| r.get::<_, Option<String>>(0))
+                .optional()?
+                .flatten();
+            Ok(actor.is_some_and(|a| a.eq_ignore_ascii_case("guest")))
+        }
+        _ => Ok(false),
+    }
+}
+
 /// Merges one row of `ctx.from` (`cols` naming its values).
 fn apply_row(tx: &Connection, t: &SyncTable, cols: &[String], row: &SyncRow, ctx: &mut Ctx) -> Result<Outcome> {
     let keys = match key_values(&row.k) {
@@ -1198,6 +1382,22 @@ fn apply_row(tx: &Connection, t: &SyncTable, cols: &[String], row: &SyncRow, ctx
         }
     }
     let gone = row.d.is_none() || row.v.2;
+    if !gone
+        && let Err(why) = validate_incoming_row(t, &keys, &data)
+    {
+        log::warn!("sync: rejected incoming {} row {} from {}: {why}", t.name, row.k, ctx.from);
+        return Ok(Outcome::Kept);
+    }
+    if targets_local_excluded_row(tx, t, &keys)? {
+        log::warn!(
+            "sync: rejected incoming {} {} targeting local-only row {} from {}",
+            t.name,
+            if gone { "tombstone" } else { "upsert" },
+            row.k,
+            ctx.from
+        );
+        return Ok(Outcome::Kept);
+    }
     let (version, node) = (row.v.0, row.v.1.as_str());
     let flag = t.prefer.is_some() && row.f.unwrap_or_else(|| !gone && flag_in(t, &data.iter().map(Option::as_ref).collect::<Vec<_>>()));
     if !gone {
@@ -1499,9 +1699,61 @@ impl Library {
         }
     }
 
+    /// Ensures `change_log` recording is active before serving sync endpoints.
+    fn ensure_sync_recording(&self) -> Result<()> {
+        let paused: bool = self.read(|c| {
+            let applying: i64 = c.query_row("SELECT applying FROM sync_clock WHERE id = 1", [], |r| r.get(0))?;
+            Ok(applying == STANDALONE_QUIET)
+        })?;
+        if paused {
+            self.set_sync_recording(true)?;
+        }
+        Ok(())
+    }
+
+    /// Enables or pauses `change_log` trigger recording.
+    ///
+    /// When no paired mesh devices exist (`enabled == false`), triggers stay
+    /// quiet (`sync_clock.applying = 2`) and `change_log` rows are cleared so
+    /// standalone databases never accumulate dead tombstones or trigger write
+    /// overhead. Re-enabling (`enabled == true`, or automatically when a sync
+    /// endpoint is called) backfills all live rows before resuming triggers.
+    pub fn set_sync_recording(&self, enabled: bool) -> Result<()> {
+        self.write(|tx| {
+            let cur: i64 = tx.query_row("SELECT applying FROM sync_clock WHERE id = 1", [], |r| r.get(0))?;
+            if enabled {
+                if cur == STANDALONE_QUIET {
+                    backfill(tx)?;
+                }
+                tx.execute("UPDATE sync_clock SET applying = 0 WHERE id = 1", [])?;
+                meta_set(tx, "sync.recording", "1")?;
+            } else {
+                // Only pause when no active peer cursors exist.
+                if has_any_peer_in(tx)? {
+                    return Ok(());
+                }
+                tx.execute("UPDATE sync_clock SET applying = ?1 WHERE id = 1", [STANDALONE_QUIET])?;
+                tx.execute("DELETE FROM change_log", [])?;
+                meta_set(tx, "sync.recording", "0")?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Prunes old `change_log` tombstones (`gone = 1`) already pulled by every
+    /// active peer or older than [`TOMBSTONE_RETENTION_MS`]. Returns rows removed.
+    pub fn sync_prune_tombstones(&self) -> Result<u64> {
+        self.sync_prune_tombstones_at(now_ms(), TOMBSTONE_RETENTION_MS)
+    }
+
+    pub(crate) fn sync_prune_tombstones_at(&self, now: i64, max_age_ms: i64) -> Result<u64> {
+        self.write(|tx| prune_tombstones_in(tx, now, max_age_ms))
+    }
+
     /// This database's epoch and how far each synced table's changes go.
     pub fn sync_heads(&self) -> Result<SyncHeads> {
         self.sync_allowed()?;
+        self.ensure_sync_recording()?;
         self.read(|c| {
             let epoch = meta_get(c, "sync.epoch")?.unwrap_or_default();
             let mut stmt = c.prepare_cached("SELECT max(seq) FROM change_log WHERE tbl = ?1")?;
@@ -1519,6 +1771,7 @@ impl Library {
     /// (the one asking).
     pub fn sync_changes(&self, table: &str, since: i64, limit: u32, peer: Option<&str>) -> Result<SyncPage> {
         self.sync_allowed()?;
+        self.ensure_sync_recording()?;
         let t = sync_table(table).ok_or_else(|| LibraryError::Invalid(format!("no synced table {table}")))?;
         let limit = limit.clamp(1, MAX_PAGE_ROWS);
         self.read(|c| changes_in(c, t, since, limit, peer))
@@ -1533,6 +1786,7 @@ impl Library {
     /// writer is let go, so no edit after it can come out older.
     pub fn sync_apply(&self, page: &SyncPage, from: &str, cursor: bool) -> Result<SyncApplied> {
         self.sync_allowed()?;
+        self.ensure_sync_recording()?;
         let t = sync_table(&page.table).ok_or_else(|| LibraryError::Invalid(format!("no synced table {}", page.table)))?;
         if page_ahead(page, now_ms()) {
             return Err(LibraryError::Invalid(format!("the clock of {from} runs ahead")));

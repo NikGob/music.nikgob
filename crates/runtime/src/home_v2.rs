@@ -317,40 +317,43 @@ struct Facts {
 
 impl Facts {
     fn read(lib: &Library, now: UnixMs) -> Self {
-        let mut events = lib.listening_events().unwrap_or_default();
-        events.sort_by_key(|e| e.ts);
+        // `listening_events_shared` is already ordered by `(ts, id)` and cached
+        // behind an `Arc`, avoiding a full `Vec<Event>` clone on every build.
+        let events = lib.listening_events_shared().unwrap_or_default();
         let rows: HashMap<TrackId, RecTrack> = lib.rec_tracks().unwrap_or_default().into_iter().map(|r| (r.id, r)).collect();
         let facts: HashMap<TrackId, TrackFactsRow> =
             lib.track_facts().unwrap_or_default().into_iter().map(|f| (f.id, f)).collect();
         // One song on two albums: the plays and the like of a copy are the
         // standing copy's («Слушать снова» shows it once).
         let spares = lib.recording_spares().unwrap_or_default();
-        for e in &mut events {
-            if let Some(c) = spares.get(&e.track_id) {
-                e.track_id = *c;
-            }
-        }
         let liked_order: Vec<TrackId> =
             lib.liked_track_ids().unwrap_or_default().into_iter().map(|t| spares.get(&t).copied().unwrap_or(t)).collect();
         // Each play on its device (a guest's device left out); what a room
         // heard on and on from afar is not what was played here.
         let devices = crate::recs::Devices::read(lib);
-        let placed: Vec<(&nikgob_core::model::Event, nikgob_recs::Play)> =
-            events.iter().filter_map(|e| devices.place(e, crate::recs::play_of(e)).map(|p| (e, p))).collect();
-        let plays: Vec<nikgob_recs::Play> = placed.iter().map(|(_, p)| *p).collect();
+        let placed: Vec<(&nikgob_core::model::Event, TrackId, nikgob_recs::Play)> = events
+            .iter()
+            .filter_map(|e| {
+                let track_id = spares.get(&e.track_id).copied().unwrap_or(e.track_id);
+                let mut play = crate::recs::play_of(e);
+                play.track = track_id;
+                devices.place(e, play).map(|p| (e, track_id, p))
+            })
+            .collect();
+        let plays: Vec<nikgob_recs::Play> = placed.iter().map(|(_, _, p)| *p).collect();
         let whole = crate::recs::whole(&plays);
         let mut starts = Vec::new();
         let mut start_contexts = Vec::new();
         let mut completes: HashMap<TrackId, u32> = HashMap::new();
         let mut last_start = HashMap::new();
-        for ((e, _), _) in placed.iter().zip(&whole).filter(|(_, w)| **w) {
+        for ((e, track_id, _), _) in placed.iter().zip(&whole).filter(|(_, w)| **w) {
             match e.event_type {
                 EventType::Start => {
-                    starts.push((e.ts, e.track_id, e.context));
-                    start_contexts.push((e.ts, e.track_id, e.context, e.context_id.clone()));
-                    last_start.insert(e.track_id, e.ts);
+                    starts.push((e.ts, *track_id, e.context));
+                    start_contexts.push((e.ts, *track_id, e.context, e.context_id.clone()));
+                    last_start.insert(*track_id, e.ts);
                 }
-                EventType::Complete => *completes.entry(e.track_id).or_default() += 1,
+                EventType::Complete => *completes.entry(*track_id).or_default() += 1,
                 _ => {}
             }
         }
@@ -572,7 +575,7 @@ pub(crate) fn top_playlists(lib: &Library, visit: &Visit) -> Vec<PlaylistSummary
         }
     }
     let devices = crate::recs::Devices::read(lib);
-    let events = lib.listening_events().unwrap_or_default();
+    let events = lib.listening_events_shared().unwrap_or_default();
     let mut stats: HashMap<PlaylistId, (f64, u32, UnixMs)> = HashMap::new();
     for e in events.iter().filter(|e| e.event_type == EventType::Start) {
         if devices.place(e, crate::recs::play_of(e)).is_none() {
@@ -1045,20 +1048,54 @@ fn mix(day: u64, key: &str) -> u64 {
     h
 }
 
+/// Case-insensitive substring search returning the exact UTF-8 byte range in
+/// `haystack` (safe even when `char::to_lowercase` changes UTF-8 byte length,
+/// e.g. `'İ'` 2→3 bytes or `'ẞ'` 3→2 bytes).
+fn find_ci_range(haystack: &str, needle: &str) -> Option<std::ops::Range<usize>> {
+    let needle_lower = needle.to_lowercase();
+    if needle_lower.is_empty() {
+        return None;
+    }
+    let mut lower = String::with_capacity(haystack.len());
+    let mut map: Vec<(usize, usize, usize, usize)> = Vec::new();
+    for (orig_start, ch) in haystack.char_indices() {
+        let orig_end = orig_start + ch.len_utf8();
+        let lower_start = lower.len();
+        for lc in ch.to_lowercase() {
+            lower.push(lc);
+        }
+        let lower_end = lower.len();
+        map.push((lower_start, lower_end, orig_start, orig_end));
+    }
+    let mut search_from = 0usize;
+    while let Some(rel) = lower[search_from..].find(&needle_lower) {
+        let match_start = search_from + rel;
+        let match_end = match_start + needle_lower.len();
+        if let (Some(&(_, _, orig_start, _)), Some(&(_, _, _, orig_end))) = (
+            map.iter().find(|&&(ls, _, _, _)| ls == match_start),
+            map.iter().find(|&&(_, le, _, _)| le == match_end),
+        ) {
+            return Some(orig_start..orig_end);
+        }
+        let step = lower[match_start..].chars().next().map_or(1, char::len_utf8);
+        search_from = match_start + step;
+    }
+    None
+}
+
 /// The album's name inside its world: «OST 4» for «MADE IN ABYSS ORIGINAL
 /// SOUNDTRACK 4», «Silksong» for «Hollow Knight: Silksong (Original
 /// Soundtrack)».
 pub fn short_album(album: &str, world: &str) -> String {
     let mut s = album.to_owned();
-    let lower = s.to_lowercase();
-    let w = world.to_lowercase();
-    if lower.starts_with(&w) {
-        s = s.chars().skip(world.chars().count()).collect();
-    } else if let Some(i) = lower.find(&format!("\"{w}")).or_else(|| lower.find(&format!(" {w}")))
-        && lower.len() == s.len()
-    {
-        // Named inside: «TV Anime "Mushoku Tensei ~…~" Theme Song Collection».
-        s.replace_range(i + 1..i + 1 + w.len(), "");
+    if !world.is_empty() {
+        if let Some(r) = find_ci_range(&s, world).filter(|r| r.start == 0) {
+            s.replace_range(r, "");
+        } else if let Some(r) = find_ci_range(&s, &format!("\"{world}")).or_else(|| find_ci_range(&s, &format!(" {world}"))) {
+            // Named inside: «TV Anime "Mushoku Tensei ~…~" Theme Song Collection».
+            // `r.start` is ASCII `"` or `' '` (1 byte), so `r.start + 1` is a valid char boundary.
+            s.replace_range(r.start + 1..r.end, "");
+        }
     }
     for prefix in ["TV Anime ", "TVアニメ"] {
         if let Some(rest) = s.strip_prefix(prefix) {
@@ -1081,9 +1118,8 @@ pub fn short_album(album: &str, world: &str) -> String {
         "サウンドトラック",
         "OST",
     ] {
-        let lower = s.to_lowercase();
-        if let Some(i) = lower.find(&marker.to_lowercase()) {
-            s.replace_range(i..i + marker.len(), "OST");
+        if let Some(r) = find_ci_range(&s, marker) {
+            s.replace_range(r, "OST");
             break;
         }
     }
@@ -1823,6 +1859,11 @@ mod tests {
             short_album("Mushoku Tensei ~Isekai Ittara Honki Dasu~ Original Soundtrack 2 Special Edition", "Mushoku Tensei"),
             "OST 2"
         );
+        // UTF-8 case-folding length changes ('İ' 2->3 bytes, 'ẞ' 3->2 bytes) must never panic.
+        assert_eq!(short_album("İstanbul OST", "Other"), "İstanbul OST");
+        assert_eq!(short_album("İ サウンドトラック", "Other"), "İ OST");
+        assert_eq!(short_album("İ \"Я\" ẞ", "Я"), "İ ẞ");
+        assert_eq!(short_album("İstanbul Original Soundtrack 2", "İstanbul"), "OST 2");
     }
 
     #[test]

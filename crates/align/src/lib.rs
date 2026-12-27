@@ -21,13 +21,20 @@ pub mod fit;
 pub mod gigaam;
 pub mod pipeline;
 pub mod separate;
+pub mod stems;
 pub mod syllables;
 pub mod text;
 pub mod whisper;
 
 pub use catalog::{Catalog, ModelId, ModelState};
-pub use engine::Device;
+pub use engine::{Device, GpuArbiter, GpuLease, GpuOwner, gpu_arbiter};
 pub use pipeline::{Aligner, Prepared, Stage};
+pub use stems::{
+    CachedStems, FallbackReason, PinGuard, ProgressiveChunk, ProgressiveHooks, ProgressiveOutput,
+    ProgressiveSummary, ROFORMER_MIN_VRAM, ROFORMER_ONLY_GPU_MIN_VRAM, ROFORMER_OVERLAP_VRAM,
+    SeparationOptions, SeparationPlan, StemCache, StemCacheStats, StemModelPref, StemModelUsed,
+    StemProvenance, StemSeparator,
+};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {

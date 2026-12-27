@@ -110,8 +110,15 @@ pub fn run(args: &ChildArgs) -> i32 {
                 return glib::ControlFlow::Break;
             }
             if let Some(body) = html.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take() {
-                if html_is_check(&body) && started.elapsed() < args.timeout {
-                    asked.set(false);
+                if html_is_check(&body) {
+                    if started.elapsed() < args.timeout {
+                        asked.set(false);
+                    } else {
+                        log::info!("the check did not clear");
+                        outcome.set(Some(EXIT_TIMEOUT));
+                        gtk::main_quit();
+                        return glib::ControlFlow::Break;
+                    }
                 } else if body.is_empty() {
                     asked.set(false);
                 } else {

@@ -399,6 +399,7 @@ pub struct Button {
     toggle: Option<bool>,
     enabled: bool,
     min_width: f32,
+    max_width: Option<f32>,
     /// Extra width (or less, if negative) from a button group.
     width_delta: f32,
     radii: Option<Radii>,
@@ -420,6 +421,7 @@ impl Button {
             toggle: None,
             enabled: true,
             min_width: 0.0,
+            max_width: None,
             width_delta: 0.0,
             radii: None,
             pressed_radii: None,
@@ -465,6 +467,11 @@ impl Button {
         self
     }
 
+    pub(crate) fn max_width(mut self, w: f32) -> Self {
+        self.max_width = Some(w.max(0.0));
+        self
+    }
+
     pub fn emphasized(mut self, emphasized: bool) -> Self {
         self.emphasized = emphasized;
         self
@@ -499,7 +506,15 @@ impl Button {
         } else {
             role.style()
         };
-        crate::typography::layout(ui.painter(), style.job(self.label.clone(), Color32::PLACEHOLDER))
+        let mut job = style.job(self.label.clone(), Color32::PLACEHOLDER);
+        if let Some(max_width) = self.max_width {
+            let icon_width = self
+                .icon
+                .map_or(0.0, |_| self.size.button_icon() + self.size.gap());
+            let text_width = (max_width - icon_width - 2.0 * self.size.side_padding()).max(1.0);
+            job.wrap = egui::text::TextWrapping::truncate_at_width(text_width);
+        }
+        crate::typography::layout(ui.painter(), job)
     }
 
     /// Natural width without group adjustments.
@@ -513,7 +528,9 @@ impl Button {
         if self.icon.is_some() {
             w += self.size.button_icon() + self.size.gap();
         }
-        w.max(self.min_width).max(self.size.height())
+        let w = w.max(self.min_width).max(self.size.height());
+        self.max_width
+            .map_or(w, |max| w.min(max).max(self.size.height()))
     }
 
     /// Returns both the minimum-size hit target and the painted bounds.
@@ -527,7 +544,15 @@ impl Button {
             .id_salt
             .map_or_else(|| ui.next_auto_id(), |s| ui.id().with(s));
         let (visual, _) = ui.allocate_exact_size(size, Sense::hover());
-        let response = ui.interact(hit_rect(visual), id, Sense::click());
+        let response = ui.interact(
+            hit_rect(visual),
+            id,
+            if self.enabled {
+                Sense::click()
+            } else {
+                Sense::hover()
+            },
+        );
 
         if ui.is_rect_visible(visual) {
             let rest = self.radii.unwrap_or_else(|| {
@@ -745,7 +770,15 @@ impl Widget for IconButton {
             .id_salt
             .map_or_else(|| ui.next_auto_id(), |s| ui.id().with(s));
         let (visual, _) = ui.allocate_exact_size(size, Sense::hover());
-        let mut response = ui.interact(hit_rect(visual), id, Sense::click());
+        let mut response = ui.interact(
+            hit_rect(visual),
+            id,
+            if self.enabled {
+                Sense::click()
+            } else {
+                Sense::hover()
+            },
+        );
 
         if ui.is_rect_visible(visual) {
             let rest = self.radii.unwrap_or_else(|| {
@@ -798,12 +831,167 @@ impl Widget for IconButton {
 }
 
 impl Button {
+    pub(crate) fn is_enabled(&self) -> bool {
+        self.enabled
+    }
+
     pub(crate) fn height(&self) -> f32 {
         self.size.height()
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui::{Event, Modifiers, PointerButton, Pos2, RawInput};
+
+    fn test_ctx() -> egui::Context {
+        let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        crate::typography::install_fonts(&mut fonts);
+        ctx.set_fonts(fonts);
+        crate::icons::install(&ctx);
+        Theme::default().with_reduced_motion(true).install(&ctx);
+        ctx
+    }
+
+    fn click_events(pos: Pos2) -> Vec<Event> {
+        vec![
+            Event::PointerMoved(pos),
+            Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            },
+            Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            },
+        ]
+    }
+
+    #[test]
+    fn disabled_buttons_never_report_clicks() {
+        let ctx = test_ctx();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(800.0, 400.0));
+        let mut t = 0.0;
+        let mut run = |events: Vec<Event>| -> ([bool; 4], [Rect; 4]) {
+            t += 0.1;
+            let mut clicked = [false; 4];
+            let mut rects = [Rect::NOTHING; 4];
+            let mut out = ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(t),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    let b = ui.add(Button::new("Disabled").enabled(false).id_salt("dis-btn"));
+                    rects[0] = b.rect;
+                    clicked[0] = b.clicked();
+
+                    let ib = ui.add(
+                        IconButton::new(crate::Icon::Close)
+                            .enabled(false)
+                            .id_salt("dis-icon"),
+                    );
+                    rects[1] = ib.rect;
+                    clicked[1] = ib.clicked();
+
+                    let split = crate::components::SplitButton::new("disabled-split", "Disabled")
+                        .enabled(false)
+                        .show(ui);
+                    rects[2] = split.main.rect;
+                    rects[3] = split.trigger.rect;
+                    clicked[2] = split.main.clicked();
+                    clicked[3] = split.trigger.clicked();
+                },
+            );
+            out.textures_delta.clear();
+            (clicked, rects)
+        };
+
+        // Measure rects first, then deliver real pointer clicks onto each disabled control.
+        let (clicked, rects) = run(vec![]);
+        assert_eq!(clicked, [false; 4]);
+        for r in rects {
+            assert!(r.is_positive());
+            assert_eq!(run(click_events(r.center())).0, [false; 4]);
+        }
+    }
+
+    #[test]
+    fn disabled_group_and_row_members_do_not_trigger_press_expansion() {
+        let ctx = test_ctx();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(800.0, 400.0));
+        let mut t = 0.0;
+        let mut run = |events: Vec<Event>| -> (Rect, Id, Rect, Id) {
+            t += 0.1;
+            let mut group_rect = Rect::NOTHING;
+            let mut row_rect = Rect::NOTHING;
+            let mut group_pressed_key = Id::NULL;
+            let mut row_pressed_key = Id::NULL;
+            let mut out = ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(t),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    group_pressed_key = ui.id().with(Id::new("dis-grp")).with("pressed");
+                    let g = crate::components::ButtonGroup::new("dis-grp", Size::S).show(
+                        ui,
+                        vec![
+                            Button::new("Off").enabled(false).into(),
+                            Button::new("On").into(),
+                        ],
+                    );
+                    group_rect = g[0].rect;
+
+                    row_pressed_key = ui.id().with(Id::new("dis-row")).with("pressed");
+                    let r = crate::components::ButtonRow::new("dis-row", Size::S).show(
+                        ui,
+                        vec![
+                            Button::new("OffRow").enabled(false).into(),
+                            Button::new("OnRow").into(),
+                        ],
+                    );
+                    row_rect = r.responses[0].rect;
+                },
+            );
+            out.textures_delta.clear();
+            (group_rect, group_pressed_key, row_rect, row_pressed_key)
+        };
+
+        let (group_rect, group_pressed_key, row_rect, row_pressed_key) = run(vec![]);
+        let press = |pos: Pos2| {
+            vec![
+                Event::PointerMoved(pos),
+                Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Modifiers::NONE,
+                },
+            ]
+        };
+        run(press(group_rect.center()));
+        assert_eq!(ctx.data(|d| d.get_temp::<usize>(group_pressed_key)), None);
+        run(press(row_rect.center()));
+        assert_eq!(ctx.data(|d| d.get_temp::<usize>(row_pressed_key)), None);
+    }
+}
+
 impl IconButton {
+    pub(crate) fn is_enabled(&self) -> bool {
+        self.enabled
+    }
+
     pub(crate) fn height(&self) -> f32 {
         self.size.height()
     }

@@ -337,11 +337,11 @@ pub fn credited_names(title: &str, uploader: &str) -> Vec<String> {
         }
         rest = next;
     }
-    let lower = title.to_lowercase();
+    let lower = title.to_ascii_lowercase();
     if let Some(at) = lower.find(" by ")
         && let Some(tail) = title.get(at + 4..)
     {
-        let tail_lower = tail.to_lowercase();
+        let tail_lower = tail.to_ascii_lowercase();
         let end = [" feat", " ft.", " ft ", " x ", " × ", " & ", "、", " - ", " | ", " (", " ["]
             .iter()
             .filter_map(|s| tail_lower.find(s))
@@ -583,6 +583,10 @@ mod tests {
         );
         assert!(credited_names("AIYOU - Eve Music Video", "Eve").is_empty());
         assert!(credited_names("【MV】ドラマツルギー / Eve", "Eve").is_empty());
+        // UTF-8 case-folding length changes ('İ', 'ẞ') must never panic on byte offsets.
+        assert_eq!(credited_names("Song by İ、Я", "Uploader"), ["İ"]);
+        assert_eq!(credited_names("Song by İİİ (", "Uploader"), ["İİİ"]);
+        assert_eq!(credited_names("İ Song by LiSA feat. ẞ", "Uploader"), ["LiSA"]);
     }
 
     #[test]

@@ -60,7 +60,7 @@ function relay(req,res,path) {
     response.pipe(res)
   })
   res.on('close',()=>forward.destroy())
-  forward.setTimeout(45000,()=>forward.destroy())
+  if (path !== '/v1/events') forward.setTimeout(45000,()=>forward.destroy())
   forward.on('error',()=>res.headersSent?res.destroy():reject(res,502))
   req.pipe(forward)
 }

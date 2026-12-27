@@ -16,11 +16,11 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use nikgob_align::catalog::{Catalog, ModelId};
-use nikgob_align::engine::{self, Device, Model};
+use nikgob_align::catalog::{Catalog, DOWNLOAD_DISK_RESERVE_BYTES, ModelId};
+use nikgob_align::engine::{self, Device, GpuArbiter, GpuOwner, Model, gpu_arbiter};
 use nikgob_recs::embedding::{EFFNET_DIM, EMBED_RATE, MEL_BANDS, Mel, PATCH};
 use nikgob_recs::styles::STYLE_COUNT;
 use nikgob_recs::{AnalysisError, EMBEDDED_WITH, SoundModel};
@@ -282,6 +282,10 @@ static BENCH_GPU: AtomicBool = AtomicBool::new(false);
 pub(crate) const KEEP_LOADED: Duration = Duration::from_secs(90);
 /// A failed download or load is not tried again for this long.
 const RETRY_AFTER: Duration = Duration::from_secs(30 * 60);
+/// Maximum time background sound analysis waits for another subsystem's GPU
+/// session before running the window on CPU instead (keeps shutdown and heavy
+/// turns bounded even while interactive karaoke or lyrics alignment holds GPU).
+const GPU_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// The model's state, for the settings.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -328,6 +332,9 @@ impl Session {
                         None => break,
                         Some(idle) if idle >= KEEP_LOADED => {
                             *guard = None;
+                            drop(guard);
+                            crate::release_thread_memory();
+                            gpu_arbiter().mark_unloaded(GpuOwner::SoundModel);
                             log::info!("sound model: unloaded after {} s idle", KEEP_LOADED.as_secs());
                             break;
                         }
@@ -358,6 +365,11 @@ pub(crate) struct Effnet {
     /// What the last look of «Автоматически» left.
     seen: Mutex<Seen>,
     session: Arc<Session>,
+    /// Whether this instance registered a `GpuArbiter` evictor (lazy so short-lived
+    /// `Effnet::new(dir).ready()` probes never clobber or unregister a live instance).
+    gpu_registered: AtomicBool,
+    /// Monotonic counter bumped by [`Self::unload`] to cancel any in-flight GPU wait.
+    unload_gen: AtomicU64,
     /// The last failure, and when.
     failed: Mutex<Option<(Instant, String)>>,
     /// Bytes of a download in flight, as a share.
@@ -372,8 +384,29 @@ impl Effnet {
             device: AtomicU8::new(0),
             seen: Mutex::new(Seen::default()),
             session: Arc::new(Session::default()),
+            gpu_registered: AtomicBool::new(false),
+            unload_gen: AtomicU64::new(0),
             failed: Mutex::new(None),
             downloading: Mutex::new(None),
+        }
+    }
+
+    fn ensure_gpu_evictor(&self) {
+        if !self.gpu_registered.swap(true, Ordering::AcqRel) {
+            let evict_session = Arc::clone(&self.session);
+            gpu_arbiter().register_evictor(
+                GpuOwner::SoundModel,
+                Arc::new(move || {
+                    let dropped = evict_session.loaded.lock().take();
+                    let was_loaded = dropped.is_some();
+                    drop(dropped);
+                    if was_loaded {
+                        log::info!("sound model: unloaded from GPU for another subsystem");
+                        crate::release_thread_memory();
+                    }
+                    gpu_arbiter().mark_unloaded(GpuOwner::SoundModel);
+                }),
+            );
         }
     }
 
@@ -454,6 +487,19 @@ impl Effnet {
             .filter(|id| !self.catalog.ready(**id))
             .map(|id| id.spec().size())
             .sum();
+        if total > 0
+            && let Some(free) = crate::free_bytes(self.catalog.dir())
+        {
+            let required = total.saturating_add(DOWNLOAD_DISK_RESERVE_BYTES);
+            if free < required {
+                self.fail(format!(
+                    "insufficient disk space: need {} MiB free, have {} MiB",
+                    required.div_ceil(1 << 20),
+                    free / (1 << 20)
+                ));
+                return false;
+            }
+        }
         let mut before = 0u64;
         for id in [ModelId::Runtime, ModelId::SoundEffnet] {
             if self.catalog.ready(id) {
@@ -486,16 +532,67 @@ impl Effnet {
     }
 
     /// The session, loaded if it is not.
+    ///
+    /// Lock order invariant: acquire [`GpuLease`] BEFORE locking
+    /// `self.session.loaded` so an evictor callback (which locks
+    /// `self.session.loaded`) can never deadlock against a GPU acquisition.
     fn with_session<T>(&self, f: impl FnOnce(&mut Model) -> Result<T, AnalysisError>) -> Result<T, AnalysisError> {
-        let mut guard = self.session.loaded.lock();
+        self.with_session_on(gpu_arbiter(), f)
+    }
+
+    fn with_session_on<T>(
+        &self,
+        arbiter: &GpuArbiter,
+        f: impl FnOnce(&mut Model) -> Result<T, AnalysisError>,
+    ) -> Result<T, AnalysisError> {
         let setting = self.setting();
-        // Another setting, or «Автоматически» chose again: on another
-        // device the session is made again.
-        let now = guard.as_ref().filter(|l| l.setting == setting).map(|l| (l.asked, l.chosen));
-        let device = self.device_for(setting, now);
+        let now = {
+            let guard = self.session.loaded.lock();
+            guard
+                .as_ref()
+                .filter(|l| l.setting == setting)
+                .map(|l| (l.asked, l.chosen))
+        };
+        let mut device = self.device_for(setting, now);
+        let mut gpu_lease = if device == Device::Gpu {
+            if std::ptr::eq(arbiter, gpu_arbiter()) {
+                self.ensure_gpu_evictor();
+            }
+            let start_unload = self.unload_gen.load(Ordering::Acquire);
+            let deadline = Instant::now() + GPU_ACQUIRE_TIMEOUT;
+            let cancel = || {
+                self.unload_gen.load(Ordering::Acquire) != start_unload
+                    || self.setting() == SoundDevice::Cpu
+                    || crate::quiet::busy()
+                    || Instant::now() >= deadline
+            };
+            match arbiter.acquire(GpuOwner::SoundModel, &cancel) {
+                Some(lease) => Some(lease),
+                None => {
+                    // GPU busy with another subsystem, fullscreen game started,
+                    // device switched to CPU, or unload requested: never block
+                    // indefinitely or load DirectML without a lease; fall back
+                    // to the lightweight CPU session for this window.
+                    log::debug!(
+                        "sound model: GPU acquire cancelled or timed out, running window on CPU"
+                    );
+                    device = Device::Cpu;
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
+        let mut guard = self.session.loaded.lock();
         if let Some(l) = guard.as_mut() {
             if l.setting != setting || l.asked != device {
+                let was_gpu = l.model.device == Device::Gpu;
                 *guard = None;
+                if was_gpu && device != Device::Gpu {
+                    arbiter.mark_unloaded(GpuOwner::SoundModel);
+                }
+                crate::release_thread_memory();
                 log::info!("sound model: made again on the {device:?}");
             } else if now.is_some_and(|(_, at)| at.elapsed() >= RECHOOSE) {
                 l.chosen = Instant::now();
@@ -503,6 +600,10 @@ impl Effnet {
         }
         if guard.is_none() {
             if !self.ready() {
+                drop(guard);
+                if let Some(lease) = gpu_lease.take() {
+                    lease.release_unloaded();
+                }
                 return Err(AnalysisError::Model("the model is not downloaded".into()));
             }
             let loaded = engine::load_runtime(&self.catalog.path(ModelId::Runtime)).and_then(|()| {
@@ -512,10 +613,20 @@ impl Effnet {
             match loaded {
                 Ok(model) => {
                     log::info!("sound model: loaded on the {:?}", model.device);
+                    if model.device != Device::Gpu
+                        && let Some(lease) = gpu_lease.take()
+                    {
+                        lease.release_unloaded();
+                    }
                     *guard = Some(Loaded { model, used: Instant::now(), setting, asked: device, chosen: Instant::now() });
                     self.session.watch();
                 }
                 Err(e) => {
+                    drop(guard);
+                    if let Some(lease) = gpu_lease.take() {
+                        lease.release_unloaded();
+                    }
+                    crate::release_thread_memory();
                     let msg = format!("loading: {e}");
                     self.fail(msg.clone());
                     return Err(AnalysisError::Model(msg));
@@ -525,6 +636,16 @@ impl Effnet {
         let loaded = guard.as_mut().expect("loaded above");
         let out = f(&mut loaded.model);
         loaded.used = Instant::now();
+        let loaded_on_gpu = loaded.model.device == Device::Gpu;
+        drop(guard);
+        if !loaded_on_gpu
+            && let Some(lease) = gpu_lease.take()
+        {
+            lease.release_unloaded();
+        } else {
+            drop(gpu_lease);
+        }
+        crate::release_thread_memory();
         out
     }
 
@@ -537,8 +658,28 @@ impl Effnet {
     /// Drops the session now. Only the analysis threads call it (it waits
     /// for a window being computed).
     pub(crate) fn unload(&self) {
-        if self.session.loaded.lock().take().is_some() {
+        self.unload_gen.fetch_add(1, Ordering::AcqRel);
+        let dropped = self.session.loaded.lock().take();
+        let was_loaded = dropped.is_some();
+        let was_gpu = dropped
+            .as_ref()
+            .is_some_and(|l| l.model.device == Device::Gpu);
+        drop(dropped);
+        if was_loaded {
             log::info!("sound model: unloaded");
+            crate::release_thread_memory();
+        }
+        if was_gpu || self.gpu_registered.load(Ordering::Acquire) {
+            gpu_arbiter().mark_unloaded(GpuOwner::SoundModel);
+        }
+    }
+}
+
+impl Drop for Effnet {
+    fn drop(&mut self) {
+        self.unload();
+        if self.gpu_registered.load(Ordering::Acquire) {
+            gpu_arbiter().unregister(GpuOwner::SoundModel);
         }
     }
 }
@@ -824,5 +965,38 @@ mod tests {
             m.set_device(d);
             assert_eq!(m.setting(), d);
         }
+    }
+
+    /// Waiting on `GpuArbiter` cancels promptly when `unload()` is called
+    /// (instead of blocking indefinitely while another subsystem holds GPU).
+    #[test]
+    fn gpu_wait_cancels_promptly_on_unload() {
+        let dir = tempfile::tempdir().unwrap();
+        let arbiter = GpuArbiter::new();
+        let m = Arc::new(Effnet::new(dir.path().to_owned()));
+        m.set_device(SoundDevice::Gpu);
+
+        // Hold an active GPU lease as another owner on an isolated arbiter so
+        // `SoundModel` must wait without contending with parallel tests.
+        let hold = arbiter.acquire(GpuOwner::Align, &|| false).unwrap();
+        let m_cancel = Arc::clone(&m);
+        let cancel_thread = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(60));
+            m_cancel.unload();
+        });
+
+        let started = Instant::now();
+        // Model files are absent, so after cancelling GPU acquire and falling
+        // back to CPU this returns `Err(AnalysisError::Model(_))` quickly.
+        let res = m.with_session_on(&arbiter, |_| Ok(()));
+        assert!(matches!(res, Err(AnalysisError::Model(_))));
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "GPU wait took too long to cancel on unload: {:?}",
+            started.elapsed()
+        );
+
+        cancel_thread.join().unwrap();
+        hold.release_unloaded();
     }
 }

@@ -153,7 +153,16 @@ fn show_on_scaled(
     ui.allocate_rect(full, Sense::hover());
     // Desktop mega mode keeps the lyrics control in a row under the lyrics;
     // phone keeps the canvas clean and puts sources/settings in its `•••` sheet.
-    let (live, row) = if mega { control_row(full) } else { (full, None) };
+    let (live, row) = if mega {
+        let h = if stage.live {
+            super::lyrics_ui::control_height(ui, full.width(), state)
+        } else {
+            Size::Xs.height()
+        };
+        control_row_sized(full, h)
+    } else {
+        (full, None)
+    };
     if (mega || phone) && state.lyrics.lines.is_empty() {
         let left = plain(ui, live, state, phone, extra_scale);
         return stage.live && row.is_some_and(|r| control_in(ui, r, left, state, out));
@@ -178,8 +187,12 @@ const CONTROL_GAP: f32 = 12.0;
 
 /// `area` less the control's row at its bottom (and the air above it),
 /// and that row.
+#[cfg(test)]
 fn control_row(area: Rect) -> (Rect, Option<Rect>) {
-    let h = Size::Xs.height();
+    control_row_sized(area, Size::Xs.height())
+}
+
+fn control_row_sized(area: Rect, h: f32) -> (Rect, Option<Rect>) {
     let row = Rect::from_min_max(pos2(area.left(), area.bottom() - h), area.max);
     let lyrics = Rect::from_min_max(area.min, pos2(area.right(), (row.top() - CONTROL_GAP).max(area.top())));
     (lyrics, Some(row))
@@ -346,9 +359,8 @@ fn paint(
         cached_sub_galley(&painter, id.with(("sub-g", line_idx)), text, wrap, sizes.sub)
     };
     let scale = |l: &LyricLine| if l.background { BG_SCALE } else { 1.0 };
-    let breaks: Vec<_> = lines.iter().enumerate().map(|(i, l)| {
-        fixed_breaks(&painter, id.with(("breaks", i)), &l.text, wrap, sizes.big * scale(l))
-    }).collect();
+    let breaks_batch = cached_breaks_batch(&painter, id, display.fingerprint, lines, wrap, sizes.big, scale);
+    let breaks: &[Arc<Breaks>] = &breaks_batch.breaks;
     let slots: Vec<(f32, f32)> = items
         .iter()
         .map(|item| {
@@ -641,10 +653,20 @@ fn paint(
     // How far each item is from the current one, eased with the focus as
     // the current line changes: the lines' resting brightness follows it,
     // where every other line stepped brighter or dimmer at once the frame
-    // the next line came in, right as the lines began to move. Kept for
-    // items out of view too, so one scrolled back in is where it should be.
+    // the next line came in, right as the lines began to move. Far off-screen
+    // lines snap directly so long songs don't touch hundreds of springs/frame.
     let aways: Vec<f32> = (0..items.len())
-        .map(|i| anim::f32(&ctx, id.with(("away", slot_of[i])), (i as f32 - ci as f32).clamp(-9.0, 9.0), AWAY))
+        .map(|i| {
+            let target = (i as f32 - ci as f32).clamp(-9.0, 9.0);
+            let near = i.abs_diff(ci) <= 14
+                || (ys[i] + slots[i].0 + slots[i].1 >= rect.top() - 180.0 && ys[i] <= rect.bottom() + 180.0);
+            if near {
+                anim::f32(&ctx, id.with(("away", slot_of[i])), target, AWAY)
+            } else {
+                anim::snap_f32(&ctx, id.with(("away", slot_of[i])), target);
+                target
+            }
+        })
         .collect();
     let shown = |i: usize| {
         let (slot_h, extra) = slots[i];
@@ -724,9 +746,10 @@ fn paint(
         // its highlight and ring take that part and fade with it.
         let slot = Rect::from_min_size(pos2(left, y), vec2(wrap, (slot_h + extra) * room));
         // The hover's state layer fades in and out like any M3 one.
-        let hover = anim::fraction(
+        let hover = anim::fraction_from_rest(
             &ctx,
             id.with(("hover", slot_of[i])),
+            0.0,
             if target == Some(i) { 1.0 } else { 0.0 },
             nikgob_motion::tokens::FAST_EFFECTS,
         )
@@ -977,7 +1000,25 @@ fn paint(
         ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
     }
     if playing {
-        stage.repaint(&ctx);
+        let on_interlude = cur
+            .and_then(|i| items.get(i))
+            .is_some_and(|it| matches!(it, DisplayLine::Interlude { .. }));
+        if look == CALM && !on_interlude {
+            // Whole-line Focus is visually static between line boundaries once
+            // springs settle (springs request immediate frames themselves while moving).
+            let next_at = lines
+                .iter()
+                .filter_map(|l| (l.start > pos).then_some(l.start))
+                .min();
+            let rate = f64::from(state.player.rate.max(0.25));
+            let wait = next_at.map_or(Duration::from_millis(250), |t| {
+                let s = t.saturating_sub(pos).as_secs_f64() / rate;
+                Duration::from_secs_f64(s.clamp(0.016, 0.25))
+            });
+            stage.repaint_after(&ctx, wait);
+        } else {
+            stage.repaint(&ctx);
+        }
     }
 }
 

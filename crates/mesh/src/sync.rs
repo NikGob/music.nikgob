@@ -33,7 +33,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use axum::body::{Body, Bytes};
 use nikgob_library::{Library, SYNC_TABLES, SyncCategory, SyncHeads, SyncPage, SyncTable};
@@ -65,6 +65,10 @@ const PAGES_PER_TURN: u32 = 20;
 const MAX_BODY: usize = 16 << 20;
 /// The largest picture hashed or taken.
 const MAX_PICTURE: u64 = 20 << 20;
+/// Total LRU disk cap for `.musiclib/covers/sync/` (64 MiB on Android, 256 MiB elsewhere).
+const SYNC_COVERS_CAP: u64 = if cfg!(target_os = "android") { 64 << 20 } else { 256 << 20 };
+/// Age after which a leftover `.part` file in `.musiclib/covers/sync/` is swept during runtime.
+const SYNC_PART_STALE: Duration = Duration::from_secs(30 * 60);
 /// Pictures of this device hashed a turn.
 const INDEX_BATCH: u32 = 100;
 /// A picture file that could not be read is read again after this.
@@ -518,12 +522,17 @@ async fn index_pictures(lib: &Library, library: PathBuf) -> bool {
     }
 }
 
-/// Runs local picture indexing and conflict retries. Returns whether synced
-/// local tables changed.
+/// Runs local picture indexing, tombstone pruning, and conflict retries.
+/// Returns whether synced local tables changed.
 async fn run_upkeep(lib: &Library, library: PathBuf) -> bool {
     let indexed = index_pictures(lib, library).await;
     let l = lib.clone();
-    let resolved = match blocking(move || l.sync_retry()).await {
+    let resolved = match blocking(move || {
+        let _ = l.sync_prune_tombstones();
+        l.sync_retry()
+    })
+    .await
+    {
         Ok(n) => n > 0,
         Err(e) => {
             log::warn!("sync: the kept rows not tried again: {e}");
@@ -547,6 +556,45 @@ fn cache_dir(library: &Path) -> std::io::Result<PathBuf> {
     Ok(real)
 }
 
+/// Sweeps stale `.part` files from the synced cover cache and enforces an LRU
+/// total byte cap by evicting oldest-mtime image files first. Never follows
+/// symlinks.
+fn sweep_and_cap_sync_covers(dir: &Path, cap: u64, part_max_age: Duration) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    let now = SystemTime::now();
+    let mut kept: Vec<(PathBuf, u64, SystemTime)> = Vec::new();
+    let mut total = 0u64;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else { continue };
+        if !meta.file_type().is_file() {
+            continue;
+        }
+        let modified = meta.modified().unwrap_or(now);
+        if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("part")) {
+            if part_max_age.is_zero() || now.duration_since(modified).unwrap_or_default() >= part_max_age {
+                let _ = std::fs::remove_file(&path);
+            }
+            continue;
+        }
+        let len = meta.len();
+        total = total.saturating_add(len);
+        kept.push((path, len, modified));
+    }
+    if total <= cap {
+        return;
+    }
+    kept.sort_by_key(|(_, _, mtime)| *mtime);
+    for (path, len, _) in kept {
+        if total <= cap {
+            break;
+        }
+        if std::fs::remove_file(&path).is_ok() {
+            total = total.saturating_sub(len);
+        }
+    }
+}
+
 /// Writes `bytes` to `path` through a new `.part` beside it (never one
 /// left from before: it is removed first).
 fn write_through_part(dir: &Path, hash: &str, path: &Path, bytes: &[u8]) -> std::io::Result<()> {
@@ -561,7 +609,6 @@ fn write_through_part(dir: &Path, hash: &str, path: &Path, bytes: &[u8]) -> std:
         Err(e) => return Err(e),
     };
     file.write_all(bytes)?;
-    file.sync_all()?;
     drop(file);
     std::fs::rename(&part, path)
 }
@@ -670,6 +717,15 @@ async fn fetch_pictures(sh: &Arc<Shared>, pace: &mut Pacer, lib: &Library, libra
             f.misses.insert(hash, Instant::now());
         }
     }
+    if fetched > 0 {
+        let lib_dir = library.to_path_buf();
+        let _ = tokio::task::spawn_blocking(move || {
+            if let Ok(dir) = cache_dir(&lib_dir) {
+                sweep_and_cap_sync_covers(&dir, SYNC_COVERS_CAP, SYNC_PART_STALE);
+            }
+        })
+        .await;
+    }
     fetched
 }
 
@@ -694,12 +750,29 @@ pub(crate) async fn run(sh: Arc<Shared>) {
             log::warn!("sync: this device's id not changed to its node id: {e}");
         }
     }
+    {
+        let lib_dir = sh.rt.state().prefs.library_dir.clone();
+        if !lib_dir.as_os_str().is_empty() {
+            let _ = tokio::task::spawn_blocking(move || {
+                let dir = lib_dir.join(".musiclib").join("covers").join("sync");
+                if dir.is_dir()
+                    && let Ok(real) = std::fs::canonicalize(&dir)
+                    && let Ok(root) = std::fs::canonicalize(&lib_dir)
+                    && real.starts_with(&root)
+                {
+                    sweep_and_cap_sync_covers(&real, SYNC_COVERS_CAP, Duration::ZERO);
+                }
+            })
+            .await;
+        }
+    }
     sh.refresh_sync_rev().await;
     let mut peers: HashMap<String, Peer> = HashMap::new();
     let mut pace = Pacer { last: None };
     let mut fetching = Fetching::default();
     let mut last_sweep: Option<Instant> = None;
     let mut last_active_upkeep: Option<Instant> = None;
+    let mut recording_enabled: Option<bool> = None;
     let mut fetch_more = false;
     let mut wait = EVERY;
     for turn in 0usize.. {
@@ -709,10 +782,6 @@ pub(crate) async fn run(sh: Arc<Shared>) {
             _ = sh.sync_poke.notified() => {
                 poked = true;
             }
-        }
-        if sh.node.lock().is_none() {
-            wait = OFFLINE_WAIT;
-            continue;
         }
         let (owner, members) = {
             let s = sh.state.lock();
@@ -724,7 +793,23 @@ pub(crate) async fn run(sh: Arc<Shared>) {
                 None => (false, Vec::new()),
             }
         };
-        if !owner || members.is_empty() {
+        let want_recording = owner && !members.is_empty();
+        if recording_enabled != Some(want_recording) {
+            let l = lib.clone();
+            if let Err(e) = blocking(move || l.set_sync_recording(want_recording)).await {
+                log::warn!("sync: recording mode ({want_recording}) update failed: {e}");
+            } else {
+                recording_enabled = Some(want_recording);
+                if want_recording {
+                    sh.refresh_sync_rev().await;
+                }
+            }
+        }
+        if sh.node.lock().is_none() {
+            wait = OFFLINE_WAIT;
+            continue;
+        }
+        if !want_recording {
             peers.clear();
             wait = OFFLINE_WAIT;
             continue;
@@ -1096,5 +1181,30 @@ mod tests {
         assert!(!peer_due(None, None, Some(t0), t0, t0 + Duration::from_secs(4)));
         assert!(peer_due(None, None, Some(t0), t0, t0 + EVERY));
         assert_eq!(next_peer_wait(None, None, Some(t0), t0, t0 + Duration::from_secs(2)), Duration::from_secs(3));
+    }
+
+    #[test]
+    fn sync_cover_cache_sweeps_parts_and_evicts_lru_over_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let part = dir.path().join("abc.part");
+        std::fs::write(&part, b"partial").unwrap();
+
+        let old = dir.path().join("old.jpg");
+        let mid = dir.path().join("mid.jpg");
+        let newest = dir.path().join("new.jpg");
+        std::fs::write(&old, vec![1u8; 60]).unwrap();
+        std::fs::write(&mid, vec![2u8; 60]).unwrap();
+        std::fs::write(&newest, vec![3u8; 60]).unwrap();
+
+        let now = SystemTime::now();
+        let _ = std::fs::File::options().write(true).open(&old).unwrap().set_modified(now - Duration::from_secs(300));
+        let _ = std::fs::File::options().write(true).open(&mid).unwrap().set_modified(now - Duration::from_secs(120));
+        let _ = std::fs::File::options().write(true).open(&newest).unwrap().set_modified(now - Duration::from_secs(10));
+
+        sweep_and_cap_sync_covers(dir.path(), 120, Duration::ZERO);
+        assert!(!part.exists(), "startup sweep removes leftover .part files");
+        assert!(!old.exists(), "oldest cover evicted to stay within cap");
+        assert!(mid.exists());
+        assert!(newest.exists());
     }
 }

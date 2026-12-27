@@ -366,10 +366,6 @@ pub struct ActivityStrings {
     pub playlist_already_in_library: &'static str,
     pub playlist_in_library: &'static str,
 
-    // Sonic Route & Sleep Ramp.
-    pub sonic_route_not_analyzed: &'static str,
-    pub sonic_route_direct_only: &'static str,
-
     // Discord Rich Presence.
     pub discord_open_track: &'static str,
 
@@ -561,13 +557,13 @@ pub static RU: ActivityStrings = ActivityStrings {
     could_not_make_mp3: "Не получилось сделать MP3 из",
 
     model_runtime: "Основа для моделей (ONNX Runtime)",
-    model_separator: "Отделение голоса от музыки",
+    model_separator: "Kim Vocal 2 — отделение голоса (для синхронизации текста и караоке)",
     model_aligner_ru: "Слова по голосу: русский",
     model_aligner_ja: "Слова по голосу: японский",
     model_aligner_en: "Слова по голосу: английский",
     model_aligner_mms: "Слова по голосу: другие языки",
     model_whisper: "Расслышать текст",
-    model_separator_deep: "Глубокое создание: отделение голоса",
+    model_separator_deep: "Mel-Band RoFormer — отделение голоса (для синхронизации текста и караоке)",
     model_aligner_ru_deep: "Глубокое создание: русский",
     model_aligner_sung: "Глубокое создание: английский и другие языки",
     model_sound_effnet: "Нейросетевой анализ звука",
@@ -732,9 +728,6 @@ pub static RU: ActivityStrings = ActivityStrings {
 
     playlist_already_in_library: "уже в библиотеке",
     playlist_in_library: "в библиотеке",
-
-    sonic_route_not_analyzed: "Звуковой маршрут: для выбранных треков ещё нет анализа звука",
-    sonic_route_direct_only: "Звуковой маршрут: промежуточных треков не нашлось — включён прямой переход",
 
     discord_open_track: "Открыть трек",
 
@@ -923,13 +916,13 @@ pub static EN: ActivityStrings = ActivityStrings {
     could_not_make_mp3: "Could not make MP3 from",
 
     model_runtime: "Model runtime (ONNX Runtime)",
-    model_separator: "Vocal separation",
+    model_separator: "Kim Vocal 2 — vocal separation (for lyrics timing and karaoke)",
     model_aligner_ru: "Word alignment: Russian",
     model_aligner_ja: "Word alignment: Japanese",
     model_aligner_en: "Word alignment: English",
     model_aligner_mms: "Word alignment: other languages",
     model_whisper: "Lyrics recognition",
-    model_separator_deep: "Deep sync: vocal separation",
+    model_separator_deep: "Mel-Band RoFormer — vocal separation (for lyrics timing and karaoke)",
     model_aligner_ru_deep: "Deep sync: Russian",
     model_aligner_sung: "Deep sync: English and other languages",
     model_sound_effnet: "Neural sound analysis",
@@ -1094,9 +1087,6 @@ pub static EN: ActivityStrings = ActivityStrings {
 
     playlist_already_in_library: "is already in the library",
     playlist_in_library: "is in the library",
-
-    sonic_route_not_analyzed: "Sonic Route: selected tracks have not been analyzed yet",
-    sonic_route_direct_only: "Sonic Route: no intermediate tracks found — playing direct transition",
 
     discord_open_track: "Open track",
 
@@ -1544,15 +1534,6 @@ pub fn fmt_trash_what_in(loc: Locale, tracks: usize, only_one_album: bool) -> St
     }
 }
 
-/// `"Звуковой маршрут: 4 трека"` / `"Sonic Route: 4 tracks"`.
-pub fn fmt_sonic_route_ready_in(loc: Locale, count: usize) -> String {
-    let tracks = tracks_count_in(loc, count as u64);
-    match loc {
-        Locale::Ru => format!("Звуковой маршрут: {tracks}"),
-        Locale::En => format!("Sonic Route: {tracks}"),
-    }
-}
-
 /// `"Плавно ко сну: 30 мин"` / `"Sleep Ramp: 30 min"`.
 pub fn fmt_sleep_ramp_started_in(loc: Locale, minutes: u16) -> String {
     let min = common_in(loc).min_short;
@@ -1765,14 +1746,7 @@ mod tests {
     }
 
     #[test]
-    fn route_ramp_discord_scrobble_and_links_pluralize_and_translate() {
-        assert_eq!(fmt_sonic_route_ready_in(Locale::Ru, 1), "Звуковой маршрут: 1 трек");
-        assert_eq!(fmt_sonic_route_ready_in(Locale::Ru, 2), "Звуковой маршрут: 2 трека");
-        assert_eq!(fmt_sonic_route_ready_in(Locale::Ru, 5), "Звуковой маршрут: 5 треков");
-        assert_eq!(fmt_sonic_route_ready_in(Locale::Ru, 21), "Звуковой маршрут: 21 трек");
-        assert_eq!(fmt_sonic_route_ready_in(Locale::En, 1), "Sonic Route: 1 track");
-        assert_eq!(fmt_sonic_route_ready_in(Locale::En, 2), "Sonic Route: 2 tracks");
-
+    fn sleep_ramp_discord_scrobble_and_links_pluralize_and_translate() {
         assert_eq!(fmt_sleep_ramp_started_in(Locale::Ru, 30), "Плавно ко сну: 30 мин");
         assert_eq!(fmt_sleep_ramp_started_in(Locale::En, 30), "Sleep Ramp: 30 min");
         assert_eq!(fmt_sleep_ramp_tracks_in(Locale::Ru, 30, 4), "Плавно ко сну: 30 мин · 4 трека");

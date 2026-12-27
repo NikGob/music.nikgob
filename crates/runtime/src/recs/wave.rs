@@ -141,7 +141,8 @@ pub(crate) fn empty_snapshot() -> Arc<Snapshot> {
         model,
         types: SongTypes::default(),
         catalog,
-        index,
+        index: Arc::new(index),
+        index_sig: (0, 0),
         filter: DiscoveryFilter::default(),
         artist_keys: HashMap::new(),
         known_albums: HashSet::new(),
@@ -219,7 +220,7 @@ pub(crate) fn with_context<R>(snap: &Snapshot, local_only: bool, f: impl FnOnce(
     let background = |i: usize| snap.background.get(i).copied().unwrap_or(false);
     let artist_tracks = |t: &nikgob_core::streaming::StreamTrack| super::lanes::artist_tracks(snap, t);
     let genre = |i: usize| snap.model.main_artist_at(i).and_then(|a| snap.genres.get(&a).copied());
-    let ctx = WaveContext { model: &snap.model, ok: &ok, genre: Some(&genre), background: &background, artist_tracks: &artist_tracks, index: Some(&snap.index), learned: None };
+    let ctx = WaveContext { model: &snap.model, ok: &ok, genre: Some(&genre), background: &background, artist_tracks: &artist_tracks, index: Some(snap.index.as_ref()), learned: None };
     f(&ctx)
 }
 

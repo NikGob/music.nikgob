@@ -24,13 +24,13 @@ fn a_dataset_round_trips() {
 fn the_session_before_a_moment() {
     let d = synthetic::user(synthetic::Kind::OneGenre, 2);
     let p = d.parts();
-    let starts = Starts::of(&p.input.events);
+    let starts = Starts::of(&p.catalog, &p.input.events);
     let k = (2..starts.list.len()).find(|&k| starts.list[k].3 == starts.list[k - 2].3).unwrap();
-    let s = session_before(&p.input.events, starts.list[k].0);
+    let s = session_before(&p.catalog, &p.input.events, starts.list[k].0);
     assert!(s.len() >= 2);
     assert_eq!(s.last().map(|x| x.track), Some(starts.list[k - 1].1));
     let end = p.input.events.iter().map(|e| e.ts).max().unwrap();
-    assert!(session_before(&p.input.events, end + 2 * SESSION_GAP_MS).is_empty());
+    assert!(session_before(&p.catalog, &p.input.events, end + 2 * SESSION_GAP_MS).is_empty());
 }
 
 /// The evaluation of a small synthetic listener runs through and its
@@ -197,20 +197,14 @@ fn skips_keep_the_cluster_past_a_block_boundary() {
         for item in &queue {
             assert_eq!(scene(&radio, item), Some(a), "seed {seed}: one skip, the skipped cluster still");
         }
-        // The next skipped too: the whole tail, of the cluster still.
-        let item = queue.remove(0);
-        skip(&mut radio, &item);
-        requeue(&mut radio, &ctx, &[], &mut queue, 3, seed);
-        for item in &queue {
-            assert_eq!(scene(&radio, item), Some(a), "seed {seed}: two skips, the skipped cluster still");
-        }
-        // A third leaves it: the next song is of another.
+        // A second skip leaves an unsettled cluster (`LEAVE_UNSETTLED = 2.0`):
+        // the next song is of another cluster.
         let item = queue.remove(0);
         skip(&mut radio, &item);
         requeue(&mut radio, &ctx, &[], &mut queue, 3, seed);
         assert!(!queue.is_empty(), "seed {seed}");
         for item in &queue {
-            assert_ne!(scene(&radio, item), Some(a), "seed {seed}: a third skip leaves");
+            assert_ne!(scene(&radio, item), Some(a), "seed {seed}: a second skip leaves an unsettled cluster");
         }
     }
     assert!(checked > 0, "a wave of two clusters or more was met");
@@ -513,12 +507,14 @@ fn a_wave_of_a_genre() {
 /// How the wave ranks the library in a report (`NIKGOB_WAVE_MODEL`:
 /// `on`, `off`, `both`; unset, as the constant has it): each way with
 /// its name.
-fn ranking_modes() -> Vec<(Option<bool>, &'static str)> {
+fn ranking_modes() -> Vec<(Option<bool>, String)> {
+    let blend = crate::open_world::model_blend();
+    let model_label = format!(" [wave by the model, blend={blend:.2}]");
     match std::env::var("NIKGOB_WAVE_MODEL").as_deref() {
-        Ok("on") => vec![(Some(true), " [wave by the model]")],
-        Ok("off") => vec![(Some(false), " [wave by its pull]")],
-        Ok("both") => vec![(Some(false), " [wave by its pull]"), (Some(true), " [wave by the model]")],
-        _ => vec![(None, "")],
+        Ok("on") => vec![(Some(true), model_label)],
+        Ok("off") => vec![(Some(false), " [wave by its pull]".to_owned())],
+        Ok("both") => vec![(Some(false), " [wave by its pull]".to_owned()), (Some(true), model_label)],
+        _ => vec![(None, String::new())],
     }
 }
 
@@ -659,7 +655,7 @@ fn a_waves_kept_taste() {
 fn the_wave_replay_knows_no_future_skip() {
     let d = synthetic::user(synthetic::Kind::Skipper, 6);
     let p = d.parts();
-    let starts = Starts::of(&p.input.events);
+    let starts = Starts::of(&p.catalog, &p.input.events);
     let k = (0..starts.list.len())
         .find(|&k| starts.list[k].2 == Ended::Early && starts.ends[k] > starts.list[k].0 + 1 && p.catalog.position(starts.list[k].1).is_some())
         .expect("an early skip that ends after its start");
@@ -673,4 +669,205 @@ fn the_wave_replay_knows_no_future_skip() {
     let at = skips_before(&starts, &p, end);
     assert_eq!(at[i], (before[i].0 + 1, before[i].1 + 1), "known once it ended");
     assert_eq!(skips_before(&starts, &p, starts.list[0].0).iter().map(|x| x.0).sum::<u32>(), 0);
+}
+
+/// Held-out passive-session evaluation for behavioral-first «на фон»:
+/// a listener who plays sung songs passively in the background and other sung
+/// songs actively is trained on the first half and evaluated on the second
+/// half's passive sessions. [`BehavioralBackground`] recovers the held-out
+/// passive sung tracks while [`Basic`] scores zero on them, and a background
+/// wave serves the user's real passive tracks.
+#[test]
+fn behavioral_background_captures_sung_passive_sessions_on_held_out_half() {
+    use crate::background::{BackgroundScore, BackgroundTrack, Basic};
+    use crate::songtype::{Lang, SongType, Voice};
+    use crate::test_util::{info, line, tid};
+
+    let n = 40usize;
+    let cat = Catalog::new((0..n as u128).map(|i| info(i, &[(i / 4) as u32], Some(i / 4)).with_duration(Some(200_000))));
+    let mut idx = VectorIndex::new();
+    let mut types = SongTypes::default();
+    let sung_en = SongType { voice: Voice::Sung, lang: Some(Lang::English), ..SongType::default() };
+    for i in 0..n {
+        // Tracks 0..20 = passive sung cluster near x=0; tracks 20..40 = active sung cluster near x=12.
+        idx.insert(tid(i as u128), line(if i < 20 { (i as f32) * 0.04 } else { 12.0 + ((i - 20) as f32) * 0.04 }));
+        types.by_track.insert(tid(i as u128), sung_en);
+    }
+    let t0 = 20_000 * DAY_MS - 60 * DAY_MS;
+    let mut events = Vec::new();
+    let mut at = t0;
+    let mut split_ts = t0;
+    for s in 0..24 {
+        if s == 12 {
+            split_ts = at;
+        }
+        let passive = s % 3 == 0;
+        let len = if passive { 18 } else { 7 };
+        for k in 0..len {
+            let track_i = if passive {
+                if s < 12 { (s / 3 + k) % 16 } else { (s / 3 + k) % 20 }
+            } else {
+                20 + ((s + k) % 16)
+            };
+            let ts = at + k as i64 * 200_000;
+            let origin = if passive && k > 0 { EventOrigin::Autoplay } else { EventOrigin::Manual };
+            events.push(Play { origin: Some(origin), ..Play::new(tid(track_i as u128), ts, EventType::Start, Some(0)) });
+            let skip = !passive && k % 2 == 1;
+            let (kind, pos) = if skip { (EventType::Skip, 10_000) } else { (EventType::Complete, 200_000) };
+            events.push(Play {
+                attention: Some(if passive { 1.0 } else { 0.1 }),
+                ..Play::new(tid(track_i as u128), ts + i64::from(pos), kind, Some(pos))
+            });
+        }
+        at += 2 * DAY_MS;
+    }
+    let first_half: Vec<Play> = events.iter().filter(|p| p.ts < split_ts).copied().collect();
+    let held_out_passive: HashSet<usize> = events
+        .iter()
+        .filter(|p| p.ts >= split_ts && p.kind == EventType::Complete && p.attention.is_some_and(|a| a >= 0.9))
+        .filter_map(|p| cat.position(p.track))
+        .collect();
+    assert!(held_out_passive.len() >= 10);
+
+    let model = UserModel::build(
+        &cat,
+        &TasteInput { events: first_half, ..TasteInput::default() },
+        ModelInput { index: &idx, types: Some(&types), weights: None, graph: None },
+        split_ts,
+    );
+    assert!(model.has_behavioral_background());
+    let behav_hits = held_out_passive.iter().filter(|&&i| model.suits_background_at(i)).count();
+    let basic_hits = held_out_passive
+        .iter()
+        .filter(|&&i| Basic.suits(&BackgroundTrack { song: model.song_type_at(i), title: "Song", album: Some("Album"), artist: "Singer", background_playlist: false }))
+        .count();
+    let active_fp = (20..40).filter(|&i| model.suits_background_at(i)).count();
+    assert_eq!(basic_hits, 0, "Basic hard-bans sung background tracks");
+    assert!(behav_hits * 10 >= held_out_passive.len() * 8, "behavioral recall {behav_hits}/{}", held_out_passive.len());
+    assert_eq!(active_fp, 0, "active-only cluster must not leak into behavioral background");
+
+    let (ok, no) = (|_: usize| true, |_: usize| false);
+    let none = |_: &StreamTrack| Vec::new();
+    let ctx = WaveContext { model: &model, ok: &ok, genre: None, background: &no, artist_tracks: &none, index: Some(&idx), learned: None };
+    let w = crate::open_world::next(
+        &ctx,
+        &[],
+        &WaveFilter { novelty: 0.0, character: Character::Background, scene: crate::open_world::Scene::All },
+        &Session::default(),
+        10,
+        &HashSet::new(),
+    );
+    assert_eq!(w.picks.len(), 10);
+    assert!(
+        w.picks.iter().all(|p| matches!(p.item, Item::Track(id) if model.position(id).is_some_and(|i| i < 20))),
+        "background wave must serve tracks from the user's passive cluster"
+    );
+}
+
+/// `Dataset` preserves 40-byte `SoundSketch` rows and `new_embeddings` across
+/// JSON serialization and propagates neural preview embeddings into `open_pool`.
+#[test]
+fn dataset_round_trips_sketches_and_new_embeddings() {
+    use crate::embedding::{COMPACT_DIM, Compact};
+    use crate::sketch::{Crest, SoundSketch};
+    use crate::styles::Styles;
+    use nikgob_core::streaming::{ArtistRef, RemoteId, Service};
+
+    let mut d = synthetic::user(synthetic::Kind::Cold, 9);
+    let first_track = d.tracks[0].id;
+    let sketch = SoundSketch::new(
+        Some(Crest { peak: -8.0, low: -18.0, max: -5.0 }),
+        None,
+        None,
+        Some(&Styles { top: [(12, 0.7), (44, 0.2), (99, 0.1), (0, 0.0)], sure: 0.9 }),
+    );
+    d.sketches.push((first_track, sketch.to_bytes().to_vec()));
+
+    let mut stream = StreamTrack::new(RemoteId::new(Service::Youtube, "emb_test_1"), "Neural Preview");
+    stream.artists.push(ArtistRef::new(None, "Preview Artist"));
+    let key = crate::stream_song_key(&stream);
+    let emb = Compact { scale: 0.05, q: [7i8; COMPACT_DIM] };
+    d.new.push(DNew { track: stream, vector: Some(vec![0.1; DIM]), near: vec![first_track], weight: 0.8, artist: None });
+    d.new_embeddings.push((key, emb.scale, emb.q.to_vec()));
+
+    let json = serde_json::to_string(&d).unwrap();
+    let back: Dataset = serde_json::from_str(&json).unwrap();
+    let p = back.parts();
+    let restored = p.index.sketch(first_track).expect("sketch restored into VectorIndex");
+    assert_eq!(restored.to_bytes(), sketch.to_bytes());
+    assert!(restored.styles().is_some());
+
+    let model = p.model_at(p.input.events.iter().map(|e| e.ts).max().unwrap_or(0) + 1);
+    let pool = open_pool(&p, &model);
+    assert_eq!(pool.len(), 1);
+    assert_eq!(pool[0].embedding, Some(emb));
+
+    // `Dataset::of` also captures sketches from `VectorIndex`.
+    let again = Dataset::of("again", &p.catalog, &p.index, &p.types, &p.input, Some(&p.graph));
+    assert!(again.sketches.iter().any(|(id, b)| *id == first_track && b == &sketch.to_bytes()));
+}
+
+/// `WaveTuning::DEFAULT` guards `F_LIKED` and `F_SESS_CO` by default so
+/// negative drift cannot penalize liked tracks on the model path without
+/// mutating process-global tuning state.
+#[test]
+fn wave_tuning_guards_negative_liked_drift() {
+    use crate::model::{F, FEATURES};
+    use crate::open_world::{WaveTuning, WaveTurn, next_with};
+
+    assert!(WaveTuning::DEFAULT.guard_liked);
+    assert!(WaveTuning::DEFAULT.guard_sess_co);
+
+    let p = synthetic::user(synthetic::Kind::Omnivore, 5).parts();
+    let last = p.input.events.iter().map(|e| e.ts).max().unwrap();
+    let model = p.model_at(last + 1);
+    let mut weights = model.weights;
+    weights.next.w = [0.0; F];
+    weights.next.w[FEATURES.iter().position(|f| *f == "liked").unwrap()] = -50.0;
+
+    let ok = |_: usize| true;
+    let no = |_: usize| false;
+    let none = |_: &StreamTrack| Vec::new();
+    let ctx = WaveContext { model: &model, ok: &ok, genre: None, background: &no, artist_tracks: &none, index: None, learned: Some(&weights) };
+    let familiar = WaveFilter { novelty: 0.0, ..WaveFilter::default() };
+
+    let unguarded = next_with(
+        &ctx,
+        &[],
+        &familiar,
+        &Session::default(),
+        8,
+        &HashSet::new(),
+        true,
+        WaveTurn::default(),
+        WaveTuning { guard_liked: false, guard_sess_co: false, ..WaveTuning::DEFAULT },
+    );
+    let unguarded_liked = unguarded
+        .picks
+        .iter()
+        .filter(|pick| matches!(pick.item, Item::Track(id) if model.position(id).is_some_and(|i| model.tracks[i].liked(model.now()))))
+        .count();
+    assert_eq!(unguarded_liked, 0, "unguarded negative w[liked] suppresses liked tracks");
+
+    let guarded = next_with(&ctx, &[], &familiar, &Session::default(), 8, &HashSet::new(), true, WaveTurn::default(), WaveTuning::DEFAULT);
+    let guarded_liked = guarded
+        .picks
+        .iter()
+        .filter(|pick| matches!(pick.item, Item::Track(id) if model.position(id).is_some_and(|i| model.tracks[i].liked(model.now()))))
+        .count();
+    assert!(guarded_liked > 0, "default guard_liked must prevent negative w[liked] from suppressing liked tracks");
+}
+
+/// `WaveCalCache` evaluates cached causal snapshots cleanly and records
+/// finite quality, restart Jaccard, and `extend_wave(3)` latency percentiles.
+#[test]
+fn wave_cal_cache_evaluates_consistently() {
+    let p = synthetic::user(synthetic::Kind::Omnivore, 7).parts();
+    let cache = WaveCalCache::build(&p, 4, 2, 7 * DAY_MS);
+    assert!(cache.moments_len() > 0 && cache.mornings_len() > 0);
+    let res = cache.evaluate_wave(&p, 10, 3);
+    assert!(res.familiar.lists > 0 && res.balance.lists > 0);
+    assert!(res.balance.q_mean.is_finite() && res.familiar.q_mean.is_finite());
+    assert!(res.balance.extend3_p95_ms >= 0.0 && res.balance.extend3_p50_ms <= res.balance.extend3_p95_ms + 1e-4);
+    assert!((0.0..=1.0).contains(&res.five_starts_jaccard_balance));
 }

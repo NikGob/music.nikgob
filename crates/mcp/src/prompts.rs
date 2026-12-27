@@ -1,5 +1,6 @@
 //! Three ready scenarios a user can start from the client's prompt menu.
 
+use nikgob_core::settings::ApiActor;
 use serde_json::{Value, json};
 
 struct PromptDef {
@@ -33,6 +34,15 @@ const PROMPTS: &[PromptDef] = &[
 
 /// The `prompts/list` entries.
 pub fn list() -> Vec<Value> {
+    list_for(None)
+}
+
+/// The `prompts/list` entries visible to `actor` (`SEC-09`: built-in prompts
+/// rely on owner-only analytics, discovery, and library tools so Guests see none).
+pub fn list_for(actor: Option<ApiActor>) -> Vec<Value> {
+    if actor == Some(ApiActor::Guest) {
+        return Vec::new();
+    }
     PROMPTS
         .iter()
         .map(|p| {

@@ -57,6 +57,10 @@ pub struct Presence {
     /// among owner devices so a TV can seamlessly fail over across Pi, PC, and Phone.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub guest_tokens: Vec<SyncedGuestToken>,
+    /// True when this device runs local ONNX vocal separation and can serve
+    /// `/v1/stems/...` offload jobs for paired owner devices (e.g. Android).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub stems: bool,
 }
 
 /// What a device stores: its profile, pins for «Избранное», and the unix ms
@@ -194,6 +198,7 @@ pub fn of_view(st: &ViewState, name: &str, kind: MeshKind, version: &str, now_ms
         peer_addrs: Vec::new(),
         sync_rev: None,
         guest_tokens,
+        stems: st.karaoke.local_runtime,
     }
 }
 
@@ -233,6 +238,7 @@ pub fn differs(old: &Presence, new: &Presence) -> bool {
         || old.peer_addrs != new.peer_addrs
         || old.sync_rev != new.sync_rev
         || old.guest_tokens != new.guest_tokens
+        || old.stems != new.stems
         || transfer_differs(&old.transfer, &new.transfer)
     {
         return true;

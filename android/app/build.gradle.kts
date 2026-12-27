@@ -51,8 +51,8 @@ android {
         // API 26+ guarantees native AAudio (cpal ndk backend) and notification channels.
         minSdk = 26
         targetSdk = 35
-        versionCode = 11
-        versionName = "0.2.6"
+        versionCode = 12
+        versionName = "0.2.7"
 
         ndk {
             abiFilters += listOf("arm64-v8a")
@@ -132,6 +132,61 @@ fun registerCargoNdkTask(name: String, release: Boolean) = tasks.register<Exec>(
     workingDir = cargoRoot
     val ndkDir = System.getenv("ANDROID_NDK_HOME")?.let(::File)
         ?: android.ndkDirectory
+    val cargoHome = System.getenv("CARGO_HOME")?.takeIf { it.isNotBlank() }
+        ?: File(System.getProperty("user.home"), ".cargo").absolutePath
+    val rustupHome = System.getenv("RUSTUP_HOME")?.takeIf { it.isNotBlank() }
+        ?: File(System.getProperty("user.home"), ".rustup").absolutePath
+    val remapPrefixes = listOf(
+        cargoRoot.absolutePath to "nikgob",
+        cargoHome to "cargo",
+        rustupHome to "rustup",
+    ).filter { (prefix, _) -> prefix.none { it.isWhitespace() } }
+    val remapFlags = remapPrefixes.map { (prefix, destination) ->
+        "--remap-path-prefix=$prefix=$destination"
+    }
+    val targetRustflagVariables = mapOf(
+        "arm64-v8a" to "CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS",
+        "armeabi-v7a" to "CARGO_TARGET_ARMV7_LINUX_ANDROIDEABI_RUSTFLAGS",
+        "x86_64" to "CARGO_TARGET_X86_64_LINUX_ANDROID_RUSTFLAGS",
+    )
+    val pageFlags = listOf(
+        "-C link-arg=-Wl,-z,max-page-size=16384",
+        "-C link-arg=-Wl,-z,common-page-size=16384",
+    )
+    val computedRustflags = rustAbiTargets.associateWith { abi ->
+        val variable = targetRustflagVariables[abi] ?: return@associateWith ""
+        val existing = System.getenv(variable).orEmpty()
+        val additions = buildList {
+            remapFlags.forEach { flag ->
+                if (!existing.contains(flag)) add(flag)
+            }
+            if (abi == "arm64-v8a" && !existing.contains("max-page-size=16384")) {
+                addAll(pageFlags)
+            }
+        }
+        (listOf(existing.takeIf { it.isNotBlank() }) + additions)
+            .filterNotNull()
+            .joinToString(" ")
+    }
+    inputs.file(File(cargoRoot, "Cargo.toml"))
+    inputs.file(File(cargoRoot, "Cargo.lock"))
+    File(cargoRoot, "rust-toolchain.toml").takeIf { it.isFile }?.let { inputs.file(it) }
+    inputs.files(fileTree(File(cargoRoot, "crates")) {
+        include("**/*.rs", "**/Cargo.toml", "**/build.rs", "**/*.sql", "**/*.html", "**/*.toml")
+        exclude("**/target/**")
+    })
+    inputs.files(fileTree(File(cargoRoot, "vendor")) {
+        include("**/*.rs", "**/Cargo.toml", "**/build.rs")
+        exclude("**/target/**")
+    })
+    inputs.files(fileTree(File(cargoRoot, "assets")) {
+        include("fonts/**", "icons/**", "logos/**", "brand/**")
+    })
+    inputs.property("rustAbiTargets", rustAbiTargets.joinToString(","))
+    inputs.property("release", release)
+    inputs.property("ndkDir", ndkDir.absolutePath)
+    inputs.property("androidRustflags", computedRustflags.entries.joinToString(";") { "${it.key}=${it.value}" })
+    outputs.files(rustAbiTargets.map { abi -> jniLibsDir.file("$abi/libnikgob_android.so") })
     val clangInclude = fileTree(File(ndkDir, "toolchains/llvm/prebuilt")) {
         include("**/lib/clang/*/include/stdbool.h")
     }.files.firstOrNull()?.parentFile
@@ -144,23 +199,20 @@ fun registerCargoNdkTask(name: String, release: Boolean) = tasks.register<Exec>(
             environment("LIBCLANG_PATH", defaultLlvm.absolutePath)
         }
     }
-    val existingArm64Flags = System.getenv("CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS") ?: ""
-    if (!existingArm64Flags.contains("max-page-size=16384")) {
-        val pageFlags = "-C link-arg=-Wl,-z,max-page-size=16384 -C link-arg=-Wl,-z,common-page-size=16384"
-        environment(
-            "CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS",
-            if (existingArm64Flags.isBlank()) pageFlags else "$existingArm64Flags $pageFlags",
-        )
+    computedRustflags.forEach { (abi, flags) ->
+        val variable = targetRustflagVariables[abi]
+        if (variable != null && flags.isNotBlank()) {
+            environment(variable, flags)
+        }
     }
     val args = mutableListOf("ndk", "-P", "26")
     for (abi in rustAbiTargets) {
         args += listOf("-t", abi)
     }
-    args += listOf("-o", jniLibsDir.asFile.absolutePath, "build", "-p", "nikgob-android")
+    args += listOf("-o", jniLibsDir.asFile.absolutePath, "build", "--locked", "-p", "nikgob-android")
     if (release) {
         args += "--release"
     }
-    outputs.upToDateWhen { false }
     commandLine(listOf("cargo") + args)
     doLast {
         // Keep only our entry shared library; drop stray intermediate .so files.

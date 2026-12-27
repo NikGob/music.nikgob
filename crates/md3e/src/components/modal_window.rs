@@ -176,6 +176,9 @@ impl ModalWindow {
 
         // One layer over everything (Now Playing too): the scrim that dims
         // the player and closes on a click, then the window.
+        if open {
+            super::dialog::note_modal_open(ctx);
+        }
         let mut scrim_clicked = false;
         Area::new(id.with("dialog"))
             .fade_in(false)

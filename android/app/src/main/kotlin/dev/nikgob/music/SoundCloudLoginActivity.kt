@@ -110,8 +110,9 @@ class SoundCloudLoginActivity : AppCompatActivity() {
             val bars = insets.getInsets(
                 WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout()
             )
+            val ime = insets.getInsets(WindowInsetsCompat.Type.ime())
             header.setPadding(dp(8), bars.top + dp(6), dp(16), dp(8))
-            root.setPadding(0, 0, 0, bars.bottom)
+            root.setPadding(bars.left, 0, bars.right, maxOf(bars.bottom, ime.bottom))
             insets
         }
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {

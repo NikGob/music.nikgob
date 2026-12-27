@@ -6,7 +6,6 @@ use std::sync::Arc;
 use egui::{
     Color32, Context, Galley, Id, LayerId, Painter, Pos2, Response,
     emath::TSTransform,
-    text::TextWrapping,
 };
 use nikgob_motion::{Animated, Spring};
 
@@ -37,13 +36,13 @@ pub(crate) fn state_target(r: &Response, enabled: bool, dragged: bool) -> f32 {
 
 /// The state-layer opacity, animated with fast effects.
 pub(crate) fn layer_opacity(ctx: &Context, id: Id, r: &Response, enabled: bool) -> f32 {
+    let target = state_target(r, enabled, false);
+    let key = id.with("layer");
+    if target == 0.0 && ctx.data(|d| d.get_temp::<Animated<f32>>(key).is_none()) {
+        return 0.0;
+    }
     let motion = Theme::get(ctx).motion;
-    anim::fraction(
-        ctx,
-        id.with("layer"),
-        state_target(r, enabled, false),
-        motion.fast_effects,
-    )
+    anim::fraction_from_rest(ctx, key, 0.0, target, motion.fast_effects)
 }
 
 /// Enter/exit progress of an overlay. Both values run 0 -> 1 when `open`;
@@ -122,11 +121,7 @@ pub(crate) fn line(
     color: Color32,
     max_width: f32,
 ) -> Arc<Galley> {
-    crate::typography::layout_sized(painter, style, |style, k| {
-        let mut job = style.job(text, color);
-        job.wrap = TextWrapping::truncate_at_width((max_width * k).max(1.0));
-        job
-    })
+    crate::typography::layout_one_line(painter, text, style, color, Some(max_width.max(1.0)))
 }
 
 /// An unwrapped galley.
@@ -136,7 +131,7 @@ pub(crate) fn plain(
     style: TypeStyle,
     color: Color32,
 ) -> Arc<Galley> {
-    crate::typography::layout_sized(painter, style, |style, _| style.job(text, color))
+    crate::typography::layout_one_line(painter, text, style, color, None)
 }
 
 /// `color` at `opacity` (for disabled content and fades).

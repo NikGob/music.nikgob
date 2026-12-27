@@ -17,11 +17,11 @@ soloist = ["dep:nikgob-soloist"]
 [dependencies]
 nikgob-core.workspace = true
 log.workspace = true
-reqwest = { version = "0.13", default-features = false, features = ["json", "rustls-no-provider", "form", "query", "http2"] }
+reqwest.workspace = true
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
-tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "time", "macros", "io-util"] }
+tokio.workspace = true
 url = "2"
 base64 = "0.22"
 sha2 = "0.10"
@@ -56,7 +56,7 @@ zbus-secret-service-keyring-store = { version = "1", default-features = false, f
 [dev-dependencies]
 tempfile = "3"
 nikgob-audio = { path = "../audio" }
-tokio = { version = "1", features = ["macros", "rt", "test-util"] }
+tokio = { workspace = true, features = ["test-util"] }
 wiremock = "0.6"
 
 [lints]

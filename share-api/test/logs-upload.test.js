@@ -549,14 +549,14 @@ describe('POST /api/logs/upload HTTP integration', () => {
 			for (let i = 0; i < 2; i++) {
 				const bad = await fetch(`${base}/api/logs/upload`, {
 					method: 'POST',
-					headers: { 'CF-Connecting-IP': '198.51.100.10', 'X-Log-Key': 'bad' },
+					headers: { 'X-Forwarded-For': '198.51.100.10', 'X-Log-Key': 'bad' },
 					body: makeValidLog()
 				});
 				assert.equal(bad.status, 401);
 			}
 			const locked = await fetch(`${base}/api/logs/upload`, {
 				method: 'POST',
-				headers: { 'CF-Connecting-IP': '198.51.100.10', 'X-Log-Key': DEFAULT_TEST_KEY },
+				headers: { 'X-Forwarded-For': '198.51.100.10', 'X-Log-Key': DEFAULT_TEST_KEY },
 				body: makeValidLog()
 			});
 			assert.equal(locked.status, 429);
@@ -567,7 +567,7 @@ describe('POST /api/logs/upload HTTP integration', () => {
 				(
 					await fetch(`${base}/api/logs/upload`, {
 						method: 'POST',
-						headers: { 'CF-Connecting-IP': '2001:db8:aaaa:bbbb::1', 'X-Log-Key': DEFAULT_TEST_KEY },
+						headers: { 'X-Forwarded-For': '2001:db8:aaaa:bbbb::1', 'X-Log-Key': DEFAULT_TEST_KEY },
 						body: makeValidLog()
 					})
 				).status,
@@ -577,7 +577,7 @@ describe('POST /api/logs/upload HTTP integration', () => {
 				(
 					await fetch(`${base}/api/logs/upload`, {
 						method: 'POST',
-						headers: { 'CF-Connecting-IP': '2001:db8:aaaa:bbbb::9999', 'X-Log-Key': DEFAULT_TEST_KEY },
+						headers: { 'X-Forwarded-For': '2001:db8:aaaa:bbbb::9999', 'X-Log-Key': DEFAULT_TEST_KEY },
 						body: makeValidLog()
 					})
 				).status,
@@ -585,7 +585,7 @@ describe('POST /api/logs/upload HTTP integration', () => {
 			);
 			const burstBlocked = await fetch(`${base}/api/logs/upload`, {
 				method: 'POST',
-				headers: { 'CF-Connecting-IP': '2001:db8:aaaa:bbbb:1234::5678', 'X-Log-Key': DEFAULT_TEST_KEY },
+				headers: { 'X-Forwarded-For': '2001:db8:aaaa:bbbb:1234::5678', 'X-Log-Key': DEFAULT_TEST_KEY },
 				body: makeValidLog()
 			});
 			assert.equal(burstBlocked.status, 429);
@@ -596,7 +596,7 @@ describe('POST /api/logs/upload HTTP integration', () => {
 				(
 					await fetch(`${base}/api/logs/upload`, {
 						method: 'POST',
-						headers: { 'CF-Connecting-IP': '198.51.100.20', 'X-Log-Key': DEFAULT_TEST_KEY },
+						headers: { 'X-Forwarded-For': '198.51.100.20', 'X-Log-Key': DEFAULT_TEST_KEY },
 						body: makeValidLog()
 					})
 				).status,
@@ -606,7 +606,7 @@ describe('POST /api/logs/upload HTTP integration', () => {
 				(
 					await fetch(`${base}/api/logs/upload`, {
 						method: 'POST',
-						headers: { 'CF-Connecting-IP': '198.51.100.21', 'X-Log-Key': DEFAULT_TEST_KEY },
+						headers: { 'X-Forwarded-For': '198.51.100.21', 'X-Log-Key': DEFAULT_TEST_KEY },
 						body: makeValidLog()
 					})
 				).status,
@@ -614,7 +614,7 @@ describe('POST /api/logs/upload HTTP integration', () => {
 			);
 			const dailyBlocked = await fetch(`${base}/api/logs/upload`, {
 				method: 'POST',
-				headers: { 'CF-Connecting-IP': '198.51.100.22', 'X-Log-Key': DEFAULT_TEST_KEY },
+				headers: { 'X-Forwarded-For': '198.51.100.22', 'X-Log-Key': DEFAULT_TEST_KEY },
 				body: makeValidLog()
 			});
 			assert.equal(dailyBlocked.status, 429);
@@ -631,7 +631,7 @@ describe('POST /api/logs/upload HTTP integration', () => {
 				(
 					await fetch(`${base}/api/logs/upload`, {
 						method: 'POST',
-						headers: { 'CF-Connecting-IP': '198.51.100.30', 'X-Log-Key': DEFAULT_TEST_KEY },
+						headers: { 'X-Forwarded-For': '198.51.100.30', 'X-Log-Key': DEFAULT_TEST_KEY },
 						body: makeValidLog()
 					})
 				).status,
@@ -641,7 +641,7 @@ describe('POST /api/logs/upload HTTP integration', () => {
 				(
 					await fetch(`${base}/api/logs/upload`, {
 						method: 'POST',
-						headers: { 'CF-Connecting-IP': '198.51.100.30', 'X-Log-Key': DEFAULT_TEST_KEY },
+						headers: { 'X-Forwarded-For': '198.51.100.30', 'X-Log-Key': DEFAULT_TEST_KEY },
 						body: makeValidLog()
 					})
 				).status,
@@ -649,7 +649,7 @@ describe('POST /api/logs/upload HTTP integration', () => {
 			);
 			const hourlyBlocked = await fetch(`${base}/api/logs/upload`, {
 				method: 'POST',
-				headers: { 'CF-Connecting-IP': '198.51.100.30', 'X-Log-Key': DEFAULT_TEST_KEY },
+				headers: { 'X-Forwarded-For': '198.51.100.30', 'X-Log-Key': DEFAULT_TEST_KEY },
 				body: makeValidLog()
 			});
 			assert.equal(hourlyBlocked.status, 429);

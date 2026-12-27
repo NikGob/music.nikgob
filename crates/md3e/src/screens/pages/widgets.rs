@@ -184,8 +184,8 @@ pub fn card_row(ui: &mut Ui, id: &str, add: impl FnOnce(&mut Ui)) {
     }
     let hovered = !crate::suppress_hover(&ctx) && ui.rect_contains_pointer(view);
     let row_id = ui.id().with(("card-row-arrows", id));
-    let show_left = anim::fraction(&ctx, row_id.with("l"), f32::from(u8::from(hovered && can_left)), theme.motion.fast_effects).clamp(0.0, 1.0);
-    let show_right = anim::fraction(&ctx, row_id.with("r"), f32::from(u8::from(hovered && can_right)), theme.motion.fast_effects).clamp(0.0, 1.0);
+    let show_left = anim::fraction_from_rest(&ctx, row_id.with("l"), 0.0, f32::from(u8::from(hovered && can_left)), theme.motion.fast_effects).clamp(0.0, 1.0);
+    let show_right = anim::fraction_from_rest(&ctx, row_id.with("r"), 0.0, f32::from(u8::from(hovered && can_right)), theme.motion.fast_effects).clamp(0.0, 1.0);
     let min_cy = d * 0.5 + 4.0;
     let max_cy = view.height() - d * 0.5 - 4.0;
     let cy = if max_cy >= min_cy {
@@ -282,57 +282,67 @@ pub fn wrapped(ui: &Ui, text: &str, role: crate::TypeStyle, color: Color32, widt
     layout_job(out)
 }
 
-/// Lays out `n` rows of `row_h` one under another (the page's item
-/// spacing between them) and draws only those that meet the viewport.
-/// Returns where every row is.
+/// Geometry for playlist reordering. Uniform lists only need their first row.
+pub(super) enum RowGeom {
+    Measured(Vec<Rect>),
+    Uniform { first: Rect, step: f32, count: usize },
+}
+
+impl RowGeom {
+    fn len(&self) -> usize {
+        match self {
+            Self::Measured(rows) => rows.len(),
+            Self::Uniform { count, .. } => *count,
+        }
+    }
+
+    fn rect(&self, i: usize) -> Rect {
+        match self {
+            Self::Measured(rows) => rows[i],
+            Self::Uniform { first, step, .. } => first.translate(vec2(0.0, i as f32 * step)),
+        }
+    }
+}
+
+/// Reserve the entire list, drawing just the viewport and any menu owner.
 pub fn virtual_rows(
     ui: &mut Ui,
     id: impl std::hash::Hash + std::fmt::Debug,
     n: usize,
     row_h: f32,
     draw: impl FnMut(&mut Ui, usize),
-) -> Vec<Rect> {
-    virtual_rows_pinned(ui, id, n, row_h, None, true, draw)
+) {
+    virtual_rows_pinned(ui, id, n, row_h, None, draw);
 }
 
-/// [`virtual_rows`] that also keeps `pinned` mounted at its true rect when
-/// scrolled outside the viewport, so an active drag-reorder handle never
-/// unmounts during edge auto-scroll.
+/// Keep the drag handle mounted during edge auto-scroll, even outside the viewport.
 pub(super) fn virtual_rows_pinned(
     ui: &mut Ui,
     id: impl std::hash::Hash + std::fmt::Debug,
     n: usize,
     row_h: f32,
     pinned: Option<usize>,
-    collect_rects: bool,
     mut draw: impl FnMut(&mut Ui, usize),
-) -> Vec<Rect> {
-    if n == 0 {
-        return Vec::new();
-    }
+) -> RowGeom {
     let gap = ui.spacing().item_spacing.y;
     let step = row_h + gap;
+    if n == 0 {
+        return RowGeom::Uniform { first: Rect::NOTHING, step, count: 0 };
+    }
     let width = ui.available_width();
     let (area, _) = ui.allocate_exact_size(vec2(width, n as f32 * step - gap), Sense::hover());
-    let rect_of = |i: usize| Rect::from_min_size(pos2(area.left(), area.top() + i as f32 * step), vec2(width, row_h));
+    let first = Rect::from_min_size(area.min, vec2(width, row_h));
+    let geom = RowGeom::Uniform { first, step, count: n };
     let clip = ui.clip_rect();
-    // A row above and below the viewport stay drawn (focus, menus, hover).
-    let first = (((clip.top() - area.top()) / step).floor().max(0.0) as usize).saturating_sub(1);
-    let last = ((((clip.bottom() - area.top()) / step).ceil().max(0.0)) as usize + 1).min(n);
-    let range = first..last.max(first);
+    let now = span_range(n, area.top(), step, row_h, clip.top(), clip.bottom());
     let base = Id::new(id);
-    if let Some(p) = pinned
-        && p < n
-        && !range.contains(&p)
-    {
-        let mut child = ui.new_child(UiBuilder::new().max_rect(rect_of(p)).id_salt(base.with(p)));
-        draw(&mut child, p);
-    }
-    for i in range {
-        let mut child = ui.new_child(UiBuilder::new().max_rect(rect_of(i)).id_salt(base.with(i)));
+    let shown = Shown::of(ui.ctx(), ui.id().with(base), now);
+    let extra = pinned.filter(|&i| i < n && !shown.contains(i));
+    for i in extra.into_iter().chain(shown.indices(n)) {
+        let mut child = ui.new_child(UiBuilder::new().max_rect(geom.rect(i)).id_salt(base.with(i)));
         draw(&mut child, i);
     }
-    if collect_rects { (0..n).map(rect_of).collect() } else { Vec::new() }
+    geom
 }
 
 /// An artist's avatar where only the name and the picture are at hand (a
@@ -399,37 +409,72 @@ pub fn grid_fit(width: f32, card: f32) -> (usize, f32) {
 /// Which items of a long list are laid out this frame: those that meet
 /// the viewport and one more on each side (`now`), and those laid out last
 /// frame, so one that leaves the view still settles its hover and press as
-/// it always did. The others only take their room. While a menu is up
-/// every item is laid out (the one it belongs to stays under it).
+/// it always did. An open menu also keeps its original viewport mounted.
 pub struct Shown {
     now: std::ops::Range<usize>,
     last: std::ops::Range<usize>,
-    all: bool,
+    pinned: std::ops::Range<usize>,
 }
 
 impl Shown {
     pub fn of(ctx: &egui::Context, key: Id, now: std::ops::Range<usize>) -> Self {
-        let last = ctx.data_mut(|d| {
+        let pin_key = key.with("menu-pin");
+        let menu = Menu::shown_lately(ctx);
+        if now.is_empty() && !menu {
+            let idle = ctx.data(|d| {
+                d.get_temp::<std::ops::Range<usize>>(key).is_none_or(|r| r.is_empty())
+                    && d.get_temp::<std::ops::Range<usize>>(pin_key).is_none()
+            });
+            if idle {
+                return Self { now: 0..0, last: 0..0, pinned: 0..0 };
+            }
+        }
+        let (last, pinned) = ctx.data_mut(|d| {
             let last = d.get_temp::<std::ops::Range<usize>>(key);
+            let pinned = if menu {
+                d.get_temp::<std::ops::Range<usize>>(pin_key).or_else(|| {
+                    let range = last.clone().unwrap_or_else(|| now.clone());
+                    d.insert_temp(pin_key, range.clone());
+                    Some(range)
+                })
+            } else {
+                d.remove::<std::ops::Range<usize>>(pin_key);
+                None
+            };
             d.insert_temp(key, now.clone());
-            last.unwrap_or_default()
+            (last.unwrap_or_default(), pinned.unwrap_or_default())
         });
-        Self { now, last, all: Menu::shown_lately(ctx) }
+        Self { now, last, pinned }
+    }
+
+    /// Merge the three small windows without traversing gaps or allocating.
+    pub(super) fn indices(&self, n: usize) -> impl Iterator<Item = usize> {
+        let mut ranges = [self.now.clone(), self.last.clone(), self.pinned.clone()];
+        ranges.sort_unstable_by_key(|r| r.start);
+        let mut end = 0;
+        ranges.into_iter().flat_map(move |r| {
+            let start = r.start.max(end);
+            end = end.max(r.end.min(n));
+            start..end
+        })
     }
 
     pub fn contains(&self, i: usize) -> bool {
-        self.all || self.now.contains(&i) || self.last.contains(&i)
+        self.now.contains(&i) || self.last.contains(&i) || self.pinned.contains(&i)
     }
 }
 
 /// The items `0..n` whose spans `start + i * step .. + size` meet `lo..hi`,
 /// one more on each side.
 pub fn span_range(n: usize, start: f32, step: f32, size: f32, lo: f32, hi: f32) -> std::ops::Range<usize> {
-    if n == 0 || step <= 0.0 {
+    if n == 0 || step <= 0.0 || hi < lo {
         return 0..0;
     }
-    let first = ((lo - start - size) / step).ceil().max(0.0) as usize;
-    let last = (((hi - start) / step).floor().max(-1.0) + 1.0) as usize;
+    let first = (((lo - start - size) / step).ceil().max(0.0) as usize).min(n);
+    let last = ((((hi - start) / step).floor().max(-1.0) + 1.0) as usize).min(n);
+    if first >= last {
+        return 0..0;
+    }
     first.saturating_sub(1)..(last + 1).min(n)
 }
 
@@ -444,40 +489,79 @@ pub fn grid<T>(
     mut draw: impl FnMut(&mut Ui, &T, f32) -> Option<Route>,
 ) -> Option<Route> {
     let (cols, card) = grid_fit(ui.available_width(), min_card);
-    let key = ui.next_auto_id().with(("md3e-grid", items.len()));
-    let rows: Vec<&[T]> = items.chunks(cols).collect();
-    let heights: Vec<f32> = rows
-        .iter()
-        .map(|row| row.iter().map(|it| height(it, card)).fold(0.0, f32::max))
-        .collect();
-    // Where each row would be, and which ones meet the viewport.
     let gap = ui.spacing().item_spacing.y + CARD_GAP;
-    let clip = ui.clip_rect();
-    let mut y = ui.cursor().top();
-    let (mut first, mut last) = (usize::MAX, 0);
-    for (i, h) in heights.iter().enumerate() {
-        if y + h >= clip.top() && y <= clip.bottom() {
-            first = first.min(i);
-            last = i + 1;
-        }
-        y += h + gap;
+    let mut offsets = Vec::with_capacity(items.len().div_ceil(cols) + 1);
+    offsets.push(0.0);
+    for row in items.chunks(cols) {
+        let h = row.iter().map(|it| height(it, card)).fold(0.0, f32::max);
+        offsets.push(offsets[offsets.len() - 1] + h + gap);
     }
-    let now = if first < last { first.saturating_sub(1)..(last + 1).min(rows.len()) } else { 0..0 };
+    let rows = offsets.len() - 1;
+    let top = ui.cursor().top();
+    let clip = ui.clip_rect();
+    let start = offsets[1..].partition_point(|&bottom| top + bottom - gap < clip.top());
+    let end = offsets[..rows].partition_point(|&y| top + y <= clip.bottom());
+    let now = if start < end {
+        start.saturating_sub(1)..(end + 1).min(rows)
+    } else {
+        0..0
+    };
+    grid_rows(ui, rows, now, |i| offsets[i], |ui, row| {
+        let mut nav = None;
+        for it in &items[row * cols..((row + 1) * cols).min(items.len())] {
+            nav = draw(ui, it, card).or(nav);
+        }
+        nav
+    })
+}
+
+/// Fixed-height media cards need no per-row measurements or temporary vectors.
+pub(super) fn media_grid(
+    ui: &mut Ui,
+    count: usize,
+    mut draw: impl FnMut(&mut Ui, usize, f32) -> Option<Route>,
+) -> Option<Route> {
+    let (cols, card) = grid_fit(ui.available_width(), CARD_W);
+    let rows = count.div_ceil(cols);
+    let h = MediaCard::height(card);
+    let step = h + ui.spacing().item_spacing.y + CARD_GAP;
+    let clip = ui.clip_rect();
+    let now = span_range(rows, ui.cursor().top(), step, h, clip.top(), clip.bottom());
+    grid_rows(ui, rows, now, |i| i as f32 * step, |ui, row| {
+        let mut nav = None;
+        for i in row * cols..((row + 1) * cols).min(count) {
+            nav = draw(ui, i, card).or(nav);
+        }
+        nav
+    })
+}
+
+fn grid_rows(
+    ui: &mut Ui,
+    rows: usize,
+    now: std::ops::Range<usize>,
+    offset: impl Fn(usize) -> f32,
+    mut draw: impl FnMut(&mut Ui, usize) -> Option<Route>,
+) -> Option<Route> {
+    let key = ui.next_auto_id().with("md3e-grid");
     let shown = Shown::of(ui.ctx(), key, now);
     let mut nav = None;
-    for (i, row) in rows.into_iter().enumerate() {
-        ui.horizontal_top(|ui| {
-            ui.spacing_mut().item_spacing.x = CARD_GAP;
-            if shown.contains(i) {
-                for it in row {
-                    nav = draw(ui, it, card).or(nav.take());
-                }
-            } else {
-                let n = row.len() as f32;
-                ui.allocate_space(vec2(n * card + (n - 1.0) * CARD_GAP, heights[i]));
-            }
-        });
-        ui.add_space(CARD_GAP);
+    let mut next = 0;
+    for i in shown.indices(rows).chain(std::iter::once(rows)) {
+        if i > next {
+            // add_space has no trailing item spacing. Each skipped horizontal
+            // consumes one auto id and its full height, spacing and card gap.
+            ui.add_space(offset(i) - offset(next));
+            ui.skip_ahead_auto_ids(i - next);
+        }
+        if i < rows {
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = CARD_GAP;
+                nav = draw(ui, i).or(nav.take());
+            });
+            ui.add_space(CARD_GAP);
+            next = i + 1;
+        }
     }
     nav
 }
@@ -608,5 +692,17 @@ mod wrap_tests {
             "dangling whitespace/punctuation left before ellipsis: {rendered:?}"
         );
     }
-}
 
+    #[test]
+    fn span_range_returns_empty_for_offscreen_sections() {
+        // 10 items spanning [1000, 1980], step 100, size 80.
+        assert_eq!(span_range(10, 1000.0, 100.0, 80.0, 0.0, 500.0), 0..0);
+        assert_eq!(span_range(10, 1000.0, 100.0, 80.0, 1985.0, 2500.0), 0..0);
+        assert_eq!(span_range(10, 1000.0, 100.0, 80.0, 2500.0, 3000.0), 0..0);
+        assert_eq!(span_range(0, 0.0, 100.0, 80.0, 0.0, 500.0), 0..0);
+        // Partially visible first item yields 0..2 (item + 1 lookahead).
+        assert_eq!(span_range(10, 1000.0, 100.0, 80.0, 0.0, 1020.0), 0..2);
+        // Partially visible last item yields 8..10 (1 lookahead + item).
+        assert_eq!(span_range(10, 1000.0, 100.0, 80.0, 1950.0, 2500.0), 8..10);
+    }
+}

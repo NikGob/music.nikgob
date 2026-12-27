@@ -14,17 +14,24 @@ publish.workspace = true
 name = "nikgobd"
 path = "src/main.rs"
 
+[features]
+default = ["mimalloc"]
+# Gives freed memory back to the OS on Raspberry Pi / Linux servers instead of
+# holding glibc malloc arenas (matches nikgob-runtime's mi_collect bursts).
+mimalloc = ["dep:mimalloc", "nikgob-runtime/mimalloc"]
+
 [dependencies]
+mimalloc = { version = "0.1", default-features = false, optional = true }
 nikgob-core.workspace = true
 nikgob-view.workspace = true
-nikgob-runtime = { path = "../runtime" }
+nikgob-runtime = { path = "../runtime", default-features = false }
 # Without Soloist and SoundCloud's player.
 nikgob-playback = { path = "../playback", default-features = false }
 nikgob-library = { path = "../library" }
 nikgob-audio = { path = "../audio" }
 nikgob-api = { path = "../api" }
 nikgob-mesh = { path = "../mesh" }
-nikgob-import = { path = "../import" }
+nikgob-import = { path = "../import", default-features = false }
 nikgob-spotify = { path = "../spotify", default-features = false }
 log.workspace = true
 env_logger.workspace = true
@@ -33,7 +40,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 toml = "1.1"
 directories = "6"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "sync"] }
+tokio = { workspace = true, features = ["signal"] }
 
 [dev-dependencies]
 tempfile = "3"

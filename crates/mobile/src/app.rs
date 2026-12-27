@@ -155,7 +155,7 @@ impl<H: PlatformHooks> eframe::App for MobileApp<H> {
         let ctx = ui.ctx().clone();
         let ev = self.host.bridge.take_ui_events();
         if ev.trim_memory {
-            nikgob_md3e::covers::trim_to_current(&ctx);
+            self.host.trim_memory(Some(&ctx));
         }
         let (bass, bands) = if ev.foreground {
             self.host.levels()

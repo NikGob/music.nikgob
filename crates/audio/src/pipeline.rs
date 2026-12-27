@@ -14,14 +14,17 @@ use rtrb::Producer;
 
 use crate::cancel::{Slot, cancelled};
 use crate::channels;
-use crate::decode::{self, FrameSource, PcmFrames, ReadStatus};
+use crate::decode::{
+    self, FrameSource, PcmFrames, ProgressiveRead, ProgressiveStemPair, ProgressiveStems,
+    ReadStatus, StemPair,
+};
 use crate::formant::Formant;
 use crate::fx::Chain;
 use crate::openers::{Openers, Start as Open};
 use crate::render::{Mark, Start};
 use crate::resample::StreamResampler;
 use crate::shared::{LogLimiter, Shared, frames_to_ns, ns_to_frames};
-use crate::types::{DecodeError, ItemFx, ItemSource, PlayItem, ReuseKey, Speed, gcd};
+use crate::types::{DecodeError, ItemFx, ItemSource, PlayItem, ReuseKey, Speed, StemPaths, gcd};
 
 #[path = "pipeline_stream.rs"]
 mod pipeline_stream;
@@ -109,12 +112,43 @@ pub(crate) enum DecCmd {
         id: u64,
         gain_db: f32,
     },
+    /// Hot-attaches instrumental and vocal stems to item `id` (playing,
+    /// prepared, or opening).
+    AttachStems {
+        id: u64,
+        stems: StemPaths,
+        gen_id: u64,
+        woke: Vec<Arc<Slot>>,
+    },
+    /// Hot-attaches progressive chunk-streaming stems to item `id` (playing,
+    /// prepared, or opening).
+    AttachProgressiveStems {
+        id: u64,
+        stems: Arc<ProgressiveStems>,
+        gen_id: u64,
+        woke: Vec<Arc<Slot>>,
+    },
+    /// Detaches stems from item `id`, returning to its original source.
+    DetachStems {
+        id: u64,
+        gen_id: u64,
+        woke: Vec<Arc<Slot>>,
+    },
     /// An item (a stream, or a file set as next) finished opening on its
     /// opener thread.
     Opened {
         token: u64,
         result: Result<Item, (u64, DecodeError)>,
     },
+    /// A deferred backup stream finished opening on an opener thread for
+    /// [`DecCmd::DetachStems`].
+    BackupOpened {
+        token: u64,
+        item_id: u64,
+        result: Result<OpenedBackup, (Option<ItemSource>, DecodeError)>,
+    },
+    /// Wakes the decoder from a paused park without affecting `sh.inflight`.
+    Wake,
     Shutdown,
 }
 
@@ -145,10 +179,42 @@ pub(crate) enum DecEvent {
 enum Began {
     /// After a flush (a play, a seek): nothing older is worth keeping.
     Flush,
-    /// At a gapless join, at this index of the pushed stream.
-    Boundary(u64),
+    /// At a gapless join, at these indices of the pushed main and vocal streams.
+    Boundary { at: u64, vocal_at: u64 },
     /// Inside a crossfade: its start is mixed with the item before it.
     Mixed,
+}
+
+/// In-flight async reopen of a deferred original stream backup during stem
+/// detach, running on the opener pool instead of blocking the decoder thread.
+struct PendingDetach {
+    token: u64,
+    item_id: u64,
+    slot: Option<Arc<Slot>>,
+    reopening: bool,
+    is_next: bool,
+    detach_wanted: bool,
+    revert_on_fail: bool,
+}
+
+/// Pending or deferred stem operation for an item.
+#[derive(Clone)]
+enum StemAttach {
+    Paths(StemPaths),
+    Progressive(Arc<ProgressiveStems>),
+    Detach,
+}
+
+fn apply_stem_swap(
+    item: &mut Item,
+    stems: StemAttach,
+    pos_ns: u64,
+) -> Result<Option<u64>, DecodeError> {
+    match stems {
+        StemAttach::Paths(paths) => item.attach_stems_at(paths, pos_ns).map(Some),
+        StemAttach::Progressive(prog) => item.attach_progressive_stems_at(prog, pos_ns).map(Some),
+        StemAttach::Detach => item.detach_stems_at(pos_ns),
+    }
 }
 
 pub(crate) struct Decoder {
@@ -188,16 +254,23 @@ pub(crate) struct Decoder {
     pending_fx: Option<(u64, ItemFx)>,
     /// A gain asked for an item that is still opening: its gain when open.
     pending_gain: Option<(u64, f32)>,
+    /// Stems attached or detached for an item still opening.
+    pending_stems: Option<(u64, StemAttach)>,
+    /// Deferred original stream backups currently opening off the decoder thread.
+    pending_detaches: Vec<PendingDetach>,
     events: Sender<DecEvent>,
     sh: Arc<Shared>,
     ring: Producer<f32>,
+    vocal_ring: Producer<f32>,
     ring_capacity: usize,
     marks: Producer<Mark>,
     pushed: u64,
+    vocal_pushed: u64,
     /// Range `[at, skip_to)` of samples in the ring queued to be skipped by a
     /// pending boundary mark (`restart_unheard`), so they are not counted as
     /// playable headroom against `fill_target`.
     skip_window: Option<(u64, u64)>,
+    vocal_skip_window: Option<(u64, u64)>,
     cfg: Cfg,
     fill_target: usize,
     last_gen: u64,
@@ -213,9 +286,14 @@ pub(crate) struct Decoder {
     /// A change of speed, tone and reverb for the item being produced that
     /// has to wait until the listener reaches it (see [`Self::set_fx`]).
     deferred_fx: Option<(u64, ItemFx)>,
+    /// A stem attach/detach waiting for the listener to reach an item whose
+    /// start is mixed into a crossfade.
+    deferred_stems: Option<(u64, StemAttach)>,
 
     buf: Vec<f32>,
     buf_b: Vec<f32>,
+    vocal_buf: Vec<f32>,
+    vocal_buf_b: Vec<f32>,
     /// Wait only briefly next time: a live source had nothing yet.
     short_wait: bool,
     /// Rate limit of the slow-step warning: when it last went out, and the
@@ -235,9 +313,10 @@ impl Decoder {
         events: Sender<DecEvent>,
         sh: Arc<Shared>,
         ring: Producer<f32>,
+        vocal_ring: Producer<f32>,
         marks: Producer<Mark>,
     ) -> Self {
-        let ring_capacity = ring.buffer().capacity();
+        let ring_capacity = ring.buffer().capacity().min(vocal_ring.buffer().capacity());
         Self {
             rx,
             tx,
@@ -255,13 +334,18 @@ impl Decoder {
             pending_next_key: None,
             pending_fx: None,
             pending_gain: None,
+            pending_stems: None,
+            pending_detaches: Vec::new(),
             events,
             sh,
             ring,
+            vocal_ring,
             ring_capacity,
             marks,
             pushed: 0,
+            vocal_pushed: 0,
             skip_window: None,
+            vocal_skip_window: None,
             cfg: Cfg::default(),
             fill_target: 0,
             last_gen: 0,
@@ -272,19 +356,24 @@ impl Decoder {
             tail: None,
             cur_began: Began::Flush,
             deferred_fx: None,
+            deferred_stems: None,
             buf: Vec::with_capacity(CHUNK_FRAMES * 2),
             buf_b: Vec::with_capacity(CHUNK_FRAMES * 2),
+            vocal_buf: Vec::with_capacity(CHUNK_FRAMES * 2),
+            vocal_buf_b: Vec::with_capacity(CHUNK_FRAMES * 2),
             short_wait: false,
             slow_log: LogLimiter::new(SLOW_STEP_LOG_EVERY),
         }
     }
 
     pub(crate) fn run(mut self) {
-        // Above the background work (sound analysis, torrent hashing) that
-        // could otherwise hold the decoder up until the ring runs dry.
-        if let Err(e) =
-            thread_priority::set_current_thread_priority(thread_priority::ThreadPriority::Max)
-        {
+        // Above normal/background work (sound analysis, torrent hashing) so the
+        // ring never runs dry, without claiming TIME_CRITICAL/Highest and
+        // preempting UI rendering unnecessarily.
+        let priority = thread_priority::ThreadPriorityValue::try_from(70u8)
+            .map(thread_priority::ThreadPriority::Crossplatform)
+            .unwrap_or(thread_priority::ThreadPriority::Max);
+        if let Err(e) = thread_priority::set_current_thread_priority(priority) {
             log::debug!("audio: decoder thread priority: {e:?}");
         }
         // How late the thread woke from its last idle wait, and how much
@@ -305,6 +394,7 @@ impl Decoder {
             }
             self.check_config();
             self.try_deferred_fx();
+            self.try_deferred_stems();
             let buffered = buffered_before.take().unwrap_or_else(|| self.buffered_ms());
             let began = Instant::now();
             let step = self.pump();
@@ -314,9 +404,15 @@ impl Decoder {
                 Ordering::Release,
             );
             if matches!(step, Step::Idle) {
-                // Openers also post DecCmd::Opened on rx. No other wake
-                // source is needed until a current item needs pumping.
-                if self.cur.is_none() && self.xfade.is_none() {
+                // Park indefinitely when nothing is playing OR when paused with
+                // the ring already filled (resuming/seeking/playing wakes `rx`
+                // directly via `DecCmd::Wake` or the transport command).
+                let paused_park = self.sh.pause_req.load(Ordering::Acquire)
+                    && !self.short_wait
+                    && self.deferred_fx.is_none()
+                    && self.deferred_stems.is_none()
+                    && self.pending_detaches.is_empty();
+                if (self.cur.is_none() && self.xfade.is_none()) || paused_park {
                     let Ok(cmd) = self.rx.recv() else { return };
                     if !self.handle(cmd) {
                         return;
@@ -326,8 +422,16 @@ impl Decoder {
                 let ready_ms = self.buffered_ms();
                 let wait = if self.short_wait {
                     Duration::from_millis(2)
-                } else {
+                } else if self.deferred_fx.is_some()
+                    || self.deferred_stems.is_some()
+                    || self.xfade.is_some()
+                    || self.pending_next.is_some()
+                    || self.tail.is_some()
+                    || self.cfg.rate == 0
+                {
                     Duration::from_millis(8)
+                } else {
+                    Duration::from_millis((ready_ms / 8).clamp(8, 60))
                 };
                 buffered_before = Some(ready_ms);
                 let waited = Instant::now();
@@ -352,7 +456,7 @@ impl Decoder {
 
     /// Returns `false` to shut down.
     fn handle(&mut self, cmd: DecCmd) -> bool {
-        let counted = !matches!(cmd, DecCmd::Shutdown);
+        let counted = !matches!(cmd, DecCmd::Shutdown | DecCmd::Wake);
         let keep_going = self.dispatch(cmd);
         self.sh.decoder_idle.store(
             self.cur.is_none() && self.xfade.is_none(),
@@ -372,6 +476,7 @@ impl Decoder {
                 self.awaiting_next_cmd = false;
                 self.next = None;
                 self.release_next();
+                self.release_next_detaches();
                 self.pending_next_slot = None;
                 self.pending_next_key = None;
             }
@@ -394,8 +499,12 @@ impl Decoder {
                 self.pending_play_slot = None;
                 self.drop_pending_seek();
                 self.release_next();
+                self.release_all_detaches();
                 self.pending_next_slot = None;
                 self.pending_next_key = None;
+                self.pending_stems = None;
+                self.deferred_fx = None;
+                self.deferred_stems = None;
                 self.last_gen = gen_id;
                 self.cur = None;
                 self.next = None;
@@ -414,6 +523,34 @@ impl Decoder {
                 self.set_fx(id, fx, gen_id);
             }
             DecCmd::SetGain { id, gain_db } => self.set_gain(id, gain_db),
+            DecCmd::AttachStems {
+                id,
+                stems,
+                gen_id,
+                woke,
+            } => {
+                for s in &woke {
+                    s.end_interrupt();
+                }
+                self.set_stems(id, StemAttach::Paths(stems), gen_id);
+            }
+            DecCmd::AttachProgressiveStems {
+                id,
+                stems,
+                gen_id,
+                woke,
+            } => {
+                for s in &woke {
+                    s.end_interrupt();
+                }
+                self.set_stems(id, StemAttach::Progressive(stems), gen_id);
+            }
+            DecCmd::DetachStems { id, gen_id, woke } => {
+                for s in &woke {
+                    s.end_interrupt();
+                }
+                self.set_stems(id, StemAttach::Detach, gen_id);
+            }
             DecCmd::Opened { token, result } => {
                 if let Some(i) = self.released.iter().position(|t| *t == token) {
                     // No longer counted (see `release`): `handle` counts it
@@ -423,6 +560,18 @@ impl Decoder {
                 }
                 self.opened(token, result);
             }
+            DecCmd::BackupOpened {
+                token,
+                item_id,
+                result,
+            } => {
+                if let Some(i) = self.released.iter().position(|t| *t == token) {
+                    self.released.swap_remove(i);
+                    self.sh.inflight.fetch_add(1, Ordering::AcqRel);
+                }
+                self.backup_opened(token, item_id, result);
+            }
+            DecCmd::Wake => {}
             DecCmd::Shutdown => return false,
         }
         true
@@ -481,6 +630,149 @@ impl Decoder {
         self.released.push(token);
     }
 
+    fn release_detaches_where(&mut self, mut pred: impl FnMut(&PendingDetach) -> bool) {
+        let mut i = 0;
+        while i < self.pending_detaches.len() {
+            if pred(&self.pending_detaches[i]) {
+                let p = self.pending_detaches.swap_remove(i);
+                if p.reopening
+                    && let Some(slot) = &p.slot
+                {
+                    slot.finish_reopen();
+                }
+                self.release(p.token);
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    fn release_all_detaches(&mut self) {
+        self.release_detaches_where(|_| true);
+    }
+
+    fn release_next_detaches(&mut self) {
+        self.release_detaches_where(|p| p.is_next);
+    }
+
+    /// Reopens a deferred original stream backup on the opener thread pool so
+    /// network I/O and probing never block the real-time decoder thread.
+    fn open_backup_async(
+        &mut self,
+        item_id: u64,
+        source: ItemSource,
+        slot: Option<Arc<Slot>>,
+        fallback_total: Option<(u64, u32)>,
+        is_next: bool,
+        revert_on_fail: bool,
+    ) {
+        let reopening = slot.as_ref().is_some_and(|s| s.begin_reopen());
+        self.open_seq += 1;
+        let token = self.open_seq;
+        self.sh.inflight.fetch_add(1, Ordering::AcqRel);
+        let tx = self.tx.clone();
+        let sh = Arc::clone(&self.sh);
+        let job_slot = slot.clone();
+        self.openers.submit(
+            slot.clone(),
+            Box::new(move |start| {
+                let result = match start {
+                    Open::Run => open_backup_source(source, job_slot, fallback_total),
+                    Open::Skip => Err((Some(source), DecodeError::Stream("cancelled".into()))),
+                    Open::Failed(e) => Err((
+                        Some(source),
+                        DecodeError::Stream(format!("cannot start opener: {e}")),
+                    )),
+                };
+                if tx
+                    .send(DecCmd::BackupOpened {
+                        token,
+                        item_id,
+                        result,
+                    })
+                    .is_err()
+                {
+                    sh.inflight.fetch_sub(1, Ordering::AcqRel);
+                }
+            }),
+        );
+        self.pending_detaches.push(PendingDetach {
+            token,
+            item_id,
+            slot,
+            reopening,
+            is_next,
+            detach_wanted: true,
+            revert_on_fail,
+        });
+    }
+
+    fn backup_opened(
+        &mut self,
+        token: u64,
+        item_id: u64,
+        result: Result<OpenedBackup, (Option<ItemSource>, DecodeError)>,
+    ) {
+        let Some(pos) = self.pending_detaches.iter().position(|p| p.token == token) else {
+            return;
+        };
+        let pending = self.pending_detaches.swap_remove(pos);
+        if pending.reopening
+            && let Some(slot) = &pending.slot
+        {
+            slot.finish_reopen();
+        }
+        let target_item = if let Some(x) = self.xfade.as_mut().filter(|x| x.to.id() == item_id) {
+            Some(&mut x.to.item)
+        } else if let Some(cur) = self.cur.as_mut().filter(|c| c.id() == item_id) {
+            Some(&mut cur.item)
+        } else if let Some(next) = self.next.as_mut().filter(|n| n.id() == item_id) {
+            Some(&mut next.item)
+        } else {
+            None
+        };
+        let Some(item) = target_item else {
+            return;
+        };
+        if item.cancelled() {
+            return;
+        }
+        match result {
+            Ok(opened) => {
+                item.install_opened_backup(opened);
+                if pending.detach_wanted {
+                    let gen_id = self.last_gen;
+                    self.set_stems(item_id, StemAttach::Detach, gen_id);
+                    if pending.revert_on_fail
+                        && self
+                            .cur
+                            .as_ref()
+                            .is_some_and(|c| c.id() == item_id && c.item.is_progressive_stems())
+                    {
+                        self.finish_current();
+                    }
+                }
+            }
+            Err((maybe_source, e)) => {
+                if let Some(source) = maybe_source {
+                    item.restore_deferred_backup(source);
+                }
+                let gave_way = item.gave_way();
+                if !gave_way {
+                    self.report(Some(item_id), &e);
+                }
+                if pending.revert_on_fail
+                    && self
+                        .cur
+                        .as_ref()
+                        .is_some_and(|c| c.id() == item_id && c.item.is_progressive_stems())
+                {
+                    self.finish_current();
+                }
+            }
+        }
+    }
+
     /// A stream finished opening: start it, or make it the next item, if it
     /// is still wanted.
     fn opened(&mut self, token: u64, result: Result<Item, (u64, DecodeError)>) {
@@ -506,6 +798,11 @@ impl Decoder {
                     }
                     if let Some((_, gain)) = self.pending_gain.take_if(|(want, _)| *want == id) {
                         item.gain_db = gain;
+                    }
+                    if let Some((_, want_stems)) =
+                        self.pending_stems.take_if(|(want, _)| *want == id)
+                    {
+                        self.apply_pending_stems(&mut item, want_stems);
                     }
                     self.start_item(item, gen_id);
                     if let Some((pos, seek_gen)) = seek {
@@ -569,6 +866,17 @@ impl Decoder {
         self.awaiting_next_cmd = false;
         self.release_play();
         self.pending_play_slot = None;
+        if let Some(ref next) = promoted_next {
+            let keep_id = next.id();
+            self.release_detaches_where(|p| p.item_id != keep_id);
+            for p in &mut self.pending_detaches {
+                if p.item_id == keep_id {
+                    p.is_next = false;
+                }
+            }
+        } else {
+            self.release_all_detaches();
+        }
         if promoted_pending.is_none() {
             self.release_next();
             self.pending_next_slot = None;
@@ -576,6 +884,7 @@ impl Decoder {
         }
         self.pending_fx = None;
         self.pending_gain = None;
+        self.pending_stems = None;
         self.drop_pending_seek();
 
         // Reuse an already-preloaded `self.next` when manual Next/Play targets
@@ -590,6 +899,7 @@ impl Decoder {
             if fx_changed {
                 next.item.set_fx(item.fx);
                 next.fx = None;
+                next.voc_fx = None;
                 next.fx_cfg = None;
             }
             next.item.gain_db = if item.gain_db.is_finite() {
@@ -632,7 +942,7 @@ impl Decoder {
             return;
         }
 
-        if item.source.is_stream() {
+        if item.source.is_stream() && item.stems.is_none() {
             // Cut what plays now and start the stream once it is open. The
             // silence keeps the old generation, so until the start the
             // player reports the requested item at its start (and a seek of
@@ -675,6 +985,7 @@ impl Decoder {
 
     fn set_next(&mut self, item: PlayItem, slot: Option<Arc<Slot>>) {
         self.awaiting_next_cmd = false;
+        self.release_next_detaches();
         // A change asked for the next item that was opening is over with it
         // (the new item brings its own).
         if self
@@ -687,12 +998,21 @@ impl Decoder {
             self.pending_play
                 .is_some_and(|(_, _, playing)| playing == *id)
         });
-        // Files open on the opener thread too: probing one (a cold disk, a
-        // virus scanner, a big embedded cover) can take longer than the
-        // buffered audio, and this runs while the current item plays.
-        if !matches!(item.source, ItemSource::Pcm(_)) {
+        if self
+            .pending_stems
+            .as_ref()
+            .is_some_and(|(id, _)| self.pending_play.is_none_or(|(_, _, playing)| playing != *id))
+        {
+            self.pending_stems = None;
+        }
+        // Files (and local stem pairs) open on the opener thread too: probing
+        // one (a cold disk, a virus scanner, a big embedded cover) can take
+        // longer than the buffered audio, and this runs while the current item
+        // plays.
+        if !matches!(item.source, ItemSource::Pcm(_)) || item.stems.is_some() {
             self.next = None;
-            self.pending_next_file = matches!(item.source, ItemSource::File(_));
+            self.pending_next_file =
+                matches!(item.source, ItemSource::File(_)) || item.stems.is_some();
             self.pending_next_id = Some(item.id);
             self.pending_next_key = item.reuse_key();
             self.release_next();
@@ -714,6 +1034,11 @@ impl Decoder {
                 }
                 if let Some((_, gain)) = self.pending_gain.take_if(|(want, _)| *want == item.id) {
                     item.gain_db = gain;
+                }
+                if let Some((_, want_stems)) =
+                    self.pending_stems.take_if(|(want, _)| *want == item.id)
+                {
+                    self.apply_pending_stems(&mut item, want_stems);
                 }
                 let _ = self.events.send(DecEvent::Opened {
                     id: item.id,
@@ -798,11 +1123,7 @@ impl Decoder {
         let sh = &self.sh;
         let Some(cur) = self.cur.as_mut() else { return };
         let id = cur.id();
-        let pos_ns = if sh.consumed_id.load(Ordering::Relaxed) == id {
-            sh.consumed_pos_ns.load(Ordering::Relaxed)
-        } else {
-            0
-        };
+        let pos_ns = sh.consumed.pos_of(id).unwrap_or(0);
         let frame = ns_to_frames(pos_ns, cur.item.src_rate);
         if cur.reposition(frame).is_ok() {
             let start = cur.start_at(pos_ns, false);
@@ -864,6 +1185,7 @@ impl Decoder {
         if let Some(next) = self.next.as_mut().filter(|n| n.id() == id) {
             next.item.set_fx(fx);
             next.fx = None;
+            next.voc_fx = None;
             next.fx_cfg = None;
             if next.stream.is_some() || chained_into_it {
                 next.rewind();
@@ -882,20 +1204,20 @@ impl Decoder {
         // The item is being produced but the listener is not there yet: the
         // end of the item before it is still in the ring and must play.
         // Flushing would cut that off (up to a second of music).
-        let heard = self.sh.consumed_id.load(Ordering::Relaxed) == id;
+        let heard = self.sh.consumed.is_id(id);
         if is_current && !heard {
             match self.cur_began {
                 // It began at a clean join: start it over with the new
                 // sound and have the callback skip what was pushed of the
                 // old one, right at the join.
-                Began::Boundary(at) if self.xfade.is_none() => {
-                    self.restart_unheard(fx, at);
+                Began::Boundary { at, vocal_at } if self.xfade.is_none() => {
+                    self.restart_unheard(fx, at, vocal_at);
                     let _ = self.events.send(DecEvent::SeekDropped { gen_id });
                     return;
                 }
                 // Its start is mixed into a crossfade: nothing can be taken
                 // back. The change waits until the listener is in it.
-                Began::Boundary(_) | Began::Mixed => {
+                Began::Boundary { .. } | Began::Mixed => {
                     self.deferred_fx = Some((id, fx));
                     let _ = self.events.send(DecEvent::SeekDropped { gen_id });
                     return;
@@ -918,13 +1240,13 @@ impl Decoder {
         self.restart_current(gen_id);
     }
 
-    /// The item being produced began at a gapless join (at `at` of the
-    /// pushed stream) and nobody has heard it yet: it starts over from its
-    /// first frame with `fx`. What was pushed of it so far stays in the
-    /// ring behind the join; a mark tells the callback to skip it when it
+    /// The item being produced began at a gapless join (at `at`/`vocal_at` of
+    /// the pushed streams) and nobody has heard it yet: it starts over from
+    /// its first frame with `fx`. What was pushed of it so far stays in the
+    /// rings behind the join; a mark tells the callback to skip it when it
     /// gets there, so the item before it plays to its end and the join is
     /// as gapless as it was.
-    fn restart_unheard(&mut self, fx: ItemFx, at: u64) {
+    fn restart_unheard(&mut self, fx: ItemFx, at: u64, vocal_at: u64) {
         let Some(cur) = self.cur.as_mut() else {
             return;
         };
@@ -947,10 +1269,13 @@ impl Decoder {
         match result {
             Ok(()) => {
                 let skip_to = self.pushed;
+                let vocal_skip_to = self.vocal_pushed;
                 self.push_mark(Mark {
                     at,
+                    vocal_at,
                     flush: false,
                     skip_to: Some(skip_to),
+                    vocal_skip_to,
                     cfg_gen: self.cfg.gen_id,
                     gen_id: self.last_gen,
                     ended: None,
@@ -960,13 +1285,346 @@ impl Decoder {
                     Some((prev_at, prev_end)) if prev_end == at => Some((prev_at, skip_to)),
                     _ => Some((at, skip_to)),
                 };
-                self.cur_began = Began::Boundary(skip_to);
+                self.vocal_skip_window = match self.vocal_skip_window {
+                    Some((prev_at, prev_end)) if prev_end == vocal_at => {
+                        Some((prev_at, vocal_skip_to))
+                    }
+                    _ => Some((vocal_at, vocal_skip_to)),
+                };
+                self.cur_began = Began::Boundary {
+                    at: skip_to,
+                    vocal_at: vocal_skip_to,
+                };
             }
             Err(e) => {
                 // It cannot start over: it ends here, as on a decode error.
                 self.report(Some(id), &e);
                 self.finish_current();
             }
+        }
+    }
+
+    fn apply_pending_stems(&self, item: &mut Item, want_stems: StemAttach) {
+        if let Err(e) = apply_stem_swap(item, want_stems, 0) {
+            self.report(Some(item.id), &e);
+        }
+    }
+
+    /// Hot-attaches (file or progressive) or detaches synchronized instrumental
+    /// and vocal stems for item `id` (playing, prepared as next, or opening),
+    /// preserving `id`, `gain_db`, `fx`, position, and any preloaded `next`.
+    fn set_stems(&mut self, id: u64, stems: StemAttach, gen_id: u64) {
+        if !matches!(stems, StemAttach::Detach) {
+            for p in &mut self.pending_detaches {
+                if p.item_id == id {
+                    p.detach_wanted = false;
+                    p.revert_on_fail = false;
+                }
+            }
+        }
+        let opening = self.pending_play.is_some_and(|(_, _, want)| want == id)
+            || (self.pending_next.is_some() && self.pending_next_id == Some(id));
+        if opening {
+            self.pending_stems = Some((id, stems.clone()));
+        }
+
+        let chained_into_it = self.cur.as_ref().is_some_and(|c| {
+            c.stream
+                .as_ref()
+                .is_some_and(|s| s.chained && s.chain_id == Some(id))
+        });
+
+        let mut next_changed = false;
+        let mut next_async_detach = None;
+        if let Some(next) = self.next.as_mut().filter(|n| n.id() == id) {
+            if matches!(stems, StemAttach::Detach) && next.item.has_deferred_stream_backup() {
+                if let Some((source, fallback_total)) = next.item.take_deferred_backup() {
+                    next_async_detach = Some((source, next.item.slot.clone(), fallback_total));
+                }
+            } else if matches!(stems, StemAttach::Detach)
+                && self
+                    .pending_detaches
+                    .iter()
+                    .any(|p| p.item_id == id && p.is_next)
+            {
+                for p in &mut self.pending_detaches {
+                    if p.item_id == id && p.is_next {
+                        p.detach_wanted = true;
+                    }
+                }
+            } else {
+                match apply_stem_swap(&mut next.item, stems.clone(), 0) {
+                    Ok(Some(frame)) => {
+                        next.reset_after_source_swap(frame);
+                        next_changed = true;
+                    }
+                    Ok(None) => {}
+                    Err(e) => self.report(Some(id), &e),
+                }
+            }
+        }
+        if let Some((source, slot, fallback_total)) = next_async_detach {
+            self.open_backup_async(id, source, slot, fallback_total, true, false);
+        }
+
+        let producing = self
+            .xfade
+            .as_ref()
+            .map(|x| x.to.id())
+            .or_else(|| self.cur.as_ref().map(Active::id));
+        let is_current = producing == Some(id);
+        if !is_current {
+            if chained_into_it && next_changed {
+                self.restart_current(gen_id);
+            } else {
+                let _ = self.events.send(DecEvent::SeekDropped { gen_id });
+            }
+            return;
+        }
+
+        if matches!(stems, StemAttach::Detach) {
+            if let Some(p) = self
+                .pending_detaches
+                .iter_mut()
+                .find(|p| p.item_id == id && !p.is_next)
+            {
+                p.detach_wanted = true;
+                let _ = self.events.send(DecEvent::SeekDropped { gen_id });
+                return;
+            }
+            let current_async = {
+                let target = if let Some(x) = self.xfade.as_mut() {
+                    Some(&mut x.to)
+                } else {
+                    self.cur.as_mut()
+                };
+                target.and_then(|t| {
+                    if t.item.has_deferred_stream_backup() {
+                        t.item
+                            .take_deferred_backup()
+                            .map(|(source, fallback_total)| {
+                                (source, t.item.slot.clone(), fallback_total)
+                            })
+                    } else {
+                        None
+                    }
+                })
+            };
+            if let Some((source, slot, fallback_total)) = current_async {
+                self.open_backup_async(id, source, slot, fallback_total, false, false);
+                let _ = self.events.send(DecEvent::SeekDropped { gen_id });
+                return;
+            }
+        }
+
+        // The item is being produced ahead of the callback: avoid cutting off
+        // the preceding track still playing out of the ring.
+        let heard = self.sh.consumed.is_id(id);
+        if !heard {
+            match self.cur_began {
+                Began::Boundary { at, vocal_at } if self.xfade.is_none() => {
+                    self.restart_unheard_stems(stems, at, vocal_at);
+                    let _ = self.events.send(DecEvent::SeekDropped { gen_id });
+                    return;
+                }
+                Began::Boundary { .. } | Began::Mixed => {
+                    self.deferred_stems = Some((id, stems));
+                    let _ = self.events.send(DecEvent::SeekDropped { gen_id });
+                    return;
+                }
+                Began::Flush => {}
+            }
+        }
+
+        let cursor = self.sh.cursor.read();
+        let unapplied_play = cursor.applied_gen < self.play_gen;
+        let settled = cursor.applied_gen >= self.last_gen;
+        let in_xfade = self.xfade.is_some();
+        let target_active = if let Some(x) = self.xfade.as_mut() {
+            &mut x.to
+        } else if let Some(cur) = self.cur.as_mut() {
+            cur
+        } else {
+            let _ = self.events.send(DecEvent::SeekDropped { gen_id });
+            return;
+        };
+
+        let old_rate = target_active.item.src_rate;
+        let consumed = settled.then(|| self.sh.consumed.pos_of(id)).flatten();
+        let pos_ns = consumed.unwrap_or_else(|| frames_to_ns(target_active.start_src, old_rate));
+
+        match apply_stem_swap(&mut target_active.item, stems, pos_ns) {
+            Ok(Some(frame)) => {
+                let was_chained =
+                    !in_xfade && target_active.stream.as_ref().is_some_and(|s| s.chained);
+                target_active.reset_after_source_swap(frame);
+                let landed_ns = frames_to_ns(frame, target_active.item.src_rate);
+                let start = target_active.start_at(landed_ns, unapplied_play);
+                if let Some(x) = self.xfade.take() {
+                    self.cur = Some(x.to);
+                }
+                if was_chained && let Some(next) = self.next.as_mut() {
+                    next.rewind();
+                }
+                self.last_gen = gen_id;
+                self.push_flush(gen_id, Some(start));
+            }
+            Ok(None) => {
+                let _ = self.events.send(DecEvent::SeekDropped { gen_id });
+            }
+            Err(_) if target_active.item.gave_way() => {
+                target_active.stalled = true;
+            }
+            Err(e) => {
+                // Keep ongoing playback uninterrupted if stem open/seek fails.
+                self.report(Some(id), &e);
+                let _ = self.events.send(DecEvent::SeekDropped { gen_id });
+            }
+        }
+    }
+
+    fn restart_unheard_stems(&mut self, stems: StemAttach, at: u64, vocal_at: u64) {
+        let Some(cur) = self.cur.as_mut() else {
+            return;
+        };
+        let id = cur.id();
+        let was_chained = cur.stream.as_ref().is_some_and(|s| s.chained);
+        match apply_stem_swap(&mut cur.item, stems, 0) {
+            Ok(Some(frame)) => {
+                cur.reset_after_source_swap(frame);
+                let start = cur.start_at(0, false);
+                if was_chained && let Some(next) = self.next.as_mut() {
+                    next.rewind();
+                }
+                let skip_to = self.pushed;
+                let vocal_skip_to = self.vocal_pushed;
+                self.push_mark(Mark {
+                    at,
+                    vocal_at,
+                    flush: false,
+                    skip_to: Some(skip_to),
+                    vocal_skip_to,
+                    cfg_gen: self.cfg.gen_id,
+                    gen_id: self.last_gen,
+                    ended: None,
+                    start: Some(start),
+                });
+                self.skip_window = match self.skip_window {
+                    Some((prev_at, prev_end)) if prev_end == at => Some((prev_at, skip_to)),
+                    _ => Some((at, skip_to)),
+                };
+                self.vocal_skip_window = match self.vocal_skip_window {
+                    Some((prev_at, prev_end)) if prev_end == vocal_at => {
+                        Some((prev_at, vocal_skip_to))
+                    }
+                    _ => Some((vocal_at, vocal_skip_to)),
+                };
+                self.cur_began = Began::Boundary {
+                    at: skip_to,
+                    vocal_at: vocal_skip_to,
+                };
+            }
+            Ok(None) => {}
+            Err(e) => self.report(Some(id), &e),
+        }
+    }
+
+    /// Reverts an active progressive-stem item back to its preserved original
+    /// source at the current audible position after cancellation or failure,
+    /// falling back to ending the item if no original source can be restored.
+    fn revert_cancelled_progressive(&mut self, id: u64) {
+        if let Some(p) = self
+            .pending_detaches
+            .iter_mut()
+            .find(|p| p.item_id == id && !p.is_next)
+        {
+            p.detach_wanted = true;
+            p.revert_on_fail = true;
+            self.short_wait = true;
+            return;
+        }
+        let async_detach = self
+            .cur
+            .as_mut()
+            .filter(|c| c.id() == id && c.item.has_deferred_stream_backup())
+            .and_then(|c| {
+                c.item
+                    .take_deferred_backup()
+                    .map(|(source, fallback_total)| (source, c.item.slot.clone(), fallback_total))
+            });
+        if let Some((source, slot, fallback_total)) = async_detach {
+            self.open_backup_async(id, source, slot, fallback_total, false, true);
+            self.short_wait = true;
+            return;
+        }
+
+        let heard = self.sh.consumed.is_id(id);
+        if !heard
+            && let Began::Boundary { at, vocal_at } = self.cur_began
+            && self.xfade.is_none()
+            && self
+                .cur
+                .as_ref()
+                .is_some_and(|c| c.id() == id && c.item.backup.is_some())
+        {
+            self.restart_unheard_stems(StemAttach::Detach, at, vocal_at);
+            if self
+                .cur
+                .as_ref()
+                .is_some_and(|c| c.id() == id && !c.item.is_progressive_stems())
+            {
+                return;
+            }
+            self.finish_current();
+            return;
+        }
+
+        let cursor = self.sh.cursor.read();
+        let unapplied_play = cursor.applied_gen < self.play_gen;
+        let settled = cursor.applied_gen >= self.last_gen;
+        let Some(cur) = self.cur.as_mut().filter(|c| c.id() == id) else {
+            return;
+        };
+        let old_rate = cur.item.src_rate;
+        let consumed = settled.then(|| self.sh.consumed.pos_of(id)).flatten();
+        let pos_ns = consumed.unwrap_or_else(|| frames_to_ns(cur.start_src, old_rate));
+        match cur.item.detach_stems_at(pos_ns) {
+            Ok(Some(frame)) => {
+                cur.reset_after_source_swap(frame);
+                let landed_ns = frames_to_ns(frame, cur.item.src_rate);
+                let start = cur.start_at(landed_ns, unapplied_play);
+                let gen_id = self.last_gen;
+                self.push_flush(gen_id, Some(start));
+            }
+            Ok(None) => self.finish_current(),
+            Err(e) => {
+                self.report(Some(id), &e);
+                self.finish_current();
+            }
+        }
+    }
+
+    /// Applies a deferred stem attach/detach once the listener reaches the item.
+    fn try_deferred_stems(&mut self) {
+        let Some((id, _)) = self.deferred_stems.as_ref() else {
+            return;
+        };
+        let id = *id;
+        let producing = self
+            .xfade
+            .as_ref()
+            .map(|x| x.to.id())
+            .or_else(|| self.cur.as_ref().map(Active::id));
+        if producing != Some(id) {
+            self.deferred_stems = None;
+            return;
+        }
+        let heard = self.sh.consumed.is_id(id);
+        if (heard || self.cur_began == Began::Flush)
+            && let Some((_, stems)) = self.deferred_stems.take()
+        {
+            let gen_id = self.last_gen;
+            self.set_stems(id, stems, gen_id);
         }
     }
 
@@ -985,7 +1643,7 @@ impl Decoder {
             self.deferred_fx = None;
             return;
         }
-        let heard = self.sh.consumed_id.load(Ordering::Relaxed) == id;
+        let heard = self.sh.consumed.is_id(id);
         if heard || self.cur_began == Began::Flush {
             self.deferred_fx = None;
             // Not a request of its own any more: it keeps the generation.
@@ -1009,8 +1667,7 @@ impl Decoder {
         };
         let id = cur.id();
         let rate = cur.item.src_rate;
-        let consumed = (settled && self.sh.consumed_id.load(Ordering::Relaxed) == id)
-            .then(|| self.sh.consumed_pos_ns.load(Ordering::Relaxed));
+        let consumed = settled.then(|| self.sh.consumed.pos_of(id)).flatten();
         let pos_ns = consumed.unwrap_or_else(|| frames_to_ns(cur.start_src, rate));
         let mut frame = ns_to_frames(pos_ns, rate);
         if let Some(total) = cur.item.total_src {
@@ -1067,8 +1724,7 @@ impl Decoder {
         let mut start = None;
         if let Some(cur) = self.cur.as_mut() {
             let id = cur.id();
-            let consumed = (self.sh.consumed_id.load(Ordering::Relaxed) == id)
-                .then(|| self.sh.consumed_pos_ns.load(Ordering::Relaxed));
+            let consumed = self.sh.consumed.pos_of(id);
             let pos_ns = consumed.unwrap_or_else(|| frames_to_ns(cur.start_src, cur.item.src_rate));
             let frame = ns_to_frames(pos_ns, cur.item.src_rate);
             // Nothing was read since the source was last positioned: it is
@@ -1130,14 +1786,18 @@ impl Decoder {
         }
     }
 
-    fn effective_occupied(&mut self, occupied: usize) -> usize {
-        let popped = self.pushed.saturating_sub(occupied as u64);
-        let dead = match self.skip_window {
+    fn effective_occupied_of(
+        pushed: u64,
+        occupied: usize,
+        window: &mut Option<(u64, u64)>,
+    ) -> usize {
+        let popped = pushed.saturating_sub(occupied as u64);
+        let dead = match *window {
             Some((at, skip_to)) if popped < skip_to => {
                 skip_to.saturating_sub(popped.max(at)) as usize
             }
             Some(_) => {
-                self.skip_window = None;
+                *window = None;
                 0
             }
             None => 0,
@@ -1150,8 +1810,17 @@ impl Decoder {
         if self.cfg.rate == 0 || self.cur.is_none() {
             return Step::Idle;
         }
-        let occupied = self.ring_capacity - self.ring.slots();
-        let effective = self.effective_occupied(occupied);
+        let ring_occupied = self.ring_capacity - self.ring.slots();
+        let vocal_occupied = self.ring_capacity - self.vocal_ring.slots();
+        let occupied = ring_occupied.max(vocal_occupied);
+        let eff_ring =
+            Self::effective_occupied_of(self.pushed, ring_occupied, &mut self.skip_window);
+        let eff_vocal = Self::effective_occupied_of(
+            self.vocal_pushed,
+            vocal_occupied,
+            &mut self.vocal_skip_window,
+        );
+        let effective = eff_ring.max(eff_vocal);
         let hard_cap = self.ring_capacity.saturating_sub(self.ring_capacity / 4);
         if effective >= self.fill_target || occupied >= hard_cap {
             return Step::Idle;
@@ -1176,6 +1845,16 @@ impl Decoder {
     }
 
     fn produce_single(&mut self) -> Step {
+        if let Some(cur) = self.cur.as_ref()
+            && cur.item.is_progressive_stems()
+            && self
+                .pending_detaches
+                .iter()
+                .any(|p| p.item_id == cur.id() && !p.is_next && p.revert_on_fail)
+        {
+            self.short_wait = true;
+            return Step::Idle;
+        }
         if let Some(cur) = self.cur.as_ref().filter(|c| c.stalled) {
             let waits = |i: &Item| i.cancelled() || i.interrupted();
             if waits(&cur.item) || self.next.as_ref().is_some_and(|n| waits(&n.item)) {
@@ -1215,27 +1894,41 @@ impl Decoder {
         }
         let normalization = self.sh.normalization.load(Ordering::Relaxed);
         self.buf.clear();
+        self.vocal_buf.clear();
         let Some(cur) = self.cur.as_mut() else {
             return Step::Idle;
         };
         let id = cur.id();
-        let chain = if cross == 0 {
+        let has_vocals = cur.has_stems();
+        let chain = if cross == 0 && !has_vocals {
             self.next.as_mut().map(|n| &mut n.item)
         } else {
             None
         };
-        match cur.read(cfg, want, &mut self.buf, chain) {
+        let voc_out = has_vocals.then_some(&mut self.vocal_buf);
+        match cur.read(cfg, want, &mut self.buf, voc_out, chain) {
             Ok(StreamRead::Frames(_)) => {
                 let ch = cfg.channels.max(1);
                 let (from, to) = cur.gains(normalization, self.buf.len() / ch);
                 apply_gain_glide(&mut self.buf, ch, from, to);
-                self.mix_tail(normalization);
-                self.push_samples_buf();
+                if has_vocals {
+                    apply_gain_glide(&mut self.vocal_buf, ch, from, to);
+                }
+                self.mix_tail(normalization, has_vocals);
+                self.push_samples_buf(has_vocals);
                 Step::Worked
             }
             Ok(StreamRead::Pending) => {
                 self.short_wait = true;
                 Step::Idle
+            }
+            Ok(StreamRead::Cancelled) => {
+                if !self.rx.is_empty() {
+                    self.short_wait = true;
+                    return Step::Idle;
+                }
+                self.revert_cancelled_progressive(id);
+                Step::Worked
             }
             Ok(StreamRead::Eof) if self.pending_next.is_some() || self.awaiting_next_cmd => {
                 // The next item is a stream still opening (or a superseding
@@ -1264,15 +1957,24 @@ impl Decoder {
             }
             Err(e) => {
                 self.report(Some(id), &e);
-                self.finish_current();
+                if self
+                    .cur
+                    .as_ref()
+                    .is_some_and(|c| c.item.is_progressive_stems() && c.item.backup.is_some())
+                {
+                    self.revert_cancelled_progressive(id);
+                } else {
+                    self.finish_current();
+                }
                 Step::Worked
             }
         }
     }
 
     /// Adds what the item before a gapless join still sounds like to
-    /// `self.buf` (see [`Tail`]); eased to nothing over its last quarter.
-    fn mix_tail(&mut self, normalization: bool) {
+    /// `self.buf` (and `self.vocal_buf` when both items carry stems), eased to
+    /// nothing over its last quarter.
+    fn mix_tail(&mut self, normalization: bool, has_vocals: bool) {
         let Some(tail) = self.tail.as_mut() else {
             return;
         };
@@ -1287,16 +1989,56 @@ impl Decoder {
             1.0
         };
         let quarter = (tail.total / 4).max(1) as f32;
-        for (i, (out, add)) in self
-            .buf
-            .chunks_exact_mut(ch)
-            .zip(self.buf_b.chunks_exact(ch))
-            .enumerate()
-        {
-            let ease = ((tail.left - i as u64) as f32 / quarter).min(1.0);
-            for (o, a) in out.iter_mut().zip(add) {
-                *o += a * gain * ease;
+        if let Some(vfx) = &mut tail.voc_fx {
+            self.vocal_buf_b.clear();
+            self.vocal_buf_b.resize(n * ch, 0.0);
+            vfx.process(&mut self.vocal_buf_b);
+            if has_vocals {
+                mix_tail_add(&mut self.buf, &self.buf_b, ch, tail.left, quarter, gain);
+                mix_tail_add(
+                    &mut self.vocal_buf,
+                    &self.vocal_buf_b,
+                    ch,
+                    tail.left,
+                    quarter,
+                    gain,
+                );
+            } else {
+                let (inst_g, voc_g) = self.sh.stem_targets();
+                if inst_g > 0.0 {
+                    for (i, (out, add)) in self
+                        .buf
+                        .chunks_exact_mut(ch)
+                        .zip(self.buf_b.chunks_exact(ch))
+                        .enumerate()
+                    {
+                        let ease = ((tail.left - i as u64) as f32 / quarter).min(1.0);
+                        for (o, a) in out.iter_mut().zip(add) {
+                            *o += a * gain * ease * inst_g;
+                        }
+                    }
+                }
+                if voc_g > 0.0 {
+                    for (i, (out, add)) in self
+                        .buf
+                        .chunks_exact_mut(ch)
+                        .zip(self.vocal_buf_b.chunks_exact(ch))
+                        .enumerate()
+                    {
+                        let ease = ((tail.left - i as u64) as f32 / quarter).min(1.0);
+                        for (o, a) in out.iter_mut().zip(add) {
+                            *o += a * gain * ease * voc_g;
+                        }
+                    }
+                }
             }
+        } else {
+            let target = if has_vocals && self.sh.vocal_solo() {
+                &mut self.vocal_buf
+            } else {
+                &mut self.buf
+            };
+            mix_tail_add(target, &self.buf_b, ch, tail.left, quarter, gain);
         }
         tail.left -= n as u64;
         if tail.left == 0 {
@@ -1343,13 +2085,21 @@ impl Decoder {
         let start = to.start_at(0, true);
         self.push_mark(Mark {
             at: self.pushed,
+            vocal_at: self.vocal_pushed,
             flush: false,
             skip_to: None,
+            vocal_skip_to: 0,
             cfg_gen: cfg.gen_id,
             gen_id: self.last_gen,
             ended: from,
             start: Some(start),
         });
+        let to_id = to.id();
+        for p in &mut self.pending_detaches {
+            if p.item_id == to_id {
+                p.is_next = false;
+            }
+        }
         self.cur_began = Began::Mixed;
         self.xfade = Some(Crossfade { to, len, done: 0 });
     }
@@ -1375,26 +2125,43 @@ impl Decoder {
             return Step::Worked;
         }
         let want = (x.len - x.done).min(CHUNK_FRAMES as u64).max(1) as usize;
-        let (out_from, out_to) = cur.gains(normalization, want);
-        let (in_from, in_to) = x.to.gains(normalization, want);
         let (cur_id, to_id) = (cur.id(), x.to.id());
+        let cur_stems = cur.has_stems();
+        let to_stems = x.to.has_stems();
 
         self.buf.clear();
         self.buf_b.clear();
-        // Outgoing item: whatever it still has, silence once it is over
-        // (through its reverb, which rings on under the incoming item).
-        let mut from_err = cur.read(cfg, want, &mut self.buf, None).err();
-        let got = self.buf.len().min(want * ch);
-        self.buf.resize(want * ch, 0.0);
-        if got < want * ch && cur.fx.is_some() {
-            cur.apply_fx(cfg, &mut self.buf[got..]);
-        }
-        // Incoming item.
+        self.vocal_buf.clear();
+        self.vocal_buf_b.clear();
+
+        // Read the incoming item FIRST so StreamRead::Pending (e.g. a
+        // progressive stem chunk not yet ready) yields immediately without
+        // consuming frames from `cur`, shifting `x.done`, or pushing silence.
         let mut to_eof = false;
-        let to_err = match x.to.read(cfg, want, &mut self.buf_b, None) {
-            Ok(StreamRead::Frames(_)) => None,
+        let mut to_cancelled = false;
+        let mut to_got = None;
+        let to_err = match x.to.read(
+            cfg,
+            want,
+            &mut self.buf_b,
+            to_stems.then_some(&mut self.vocal_buf_b),
+            None,
+        ) {
+            Ok(StreamRead::Frames(_)) => {
+                let got_frames = (self.buf_b.len() / ch).min(want);
+                if got_frames == 0 {
+                    self.short_wait = true;
+                    return Step::Idle;
+                }
+                to_got = Some(got_frames);
+                None
+            }
             Ok(StreamRead::Pending) => {
                 self.short_wait = true;
+                return Step::Idle;
+            }
+            Ok(StreamRead::Cancelled) => {
+                to_cancelled = true;
                 None
             }
             Ok(StreamRead::Eof) => {
@@ -1406,11 +2173,19 @@ impl Decoder {
                 Some(e)
             }
         };
-        // Either side may be the one a read gave way in (see
-        // `produce_single`); each looks at its own source.
-        let from_gave = from_err.is_some() && cur.item.gave_way();
+        if to_cancelled {
+            if !self.rx.is_empty() {
+                self.short_wait = true;
+                return Step::Idle;
+            }
+            if let Some(x) = self.xfade.take() {
+                self.cur = Some(x.to);
+                self.revert_cancelled_progressive(to_id);
+            }
+            return Step::Worked;
+        }
         let to_gave = to_err.is_some() && x.to.item.gave_way();
-        if from_gave && cur.item.cancelled() || to_gave && x.to.item.cancelled() {
+        if to_gave && x.to.item.cancelled() {
             // A play or a stop is on its way.
             self.short_wait = true;
             return Step::Idle;
@@ -1418,6 +2193,25 @@ impl Decoder {
         if to_gave {
             // A seek is on its way: one of the incoming item takes it.
             x.to.stalled = true;
+            self.short_wait = true;
+            return Step::Idle;
+        }
+
+        let step = to_got.unwrap_or(want);
+        // Outgoing item: whatever it still has, silence once it is over
+        // (through its reverb, which rings on under the incoming item).
+        let mut from_err = cur
+            .read(
+                cfg,
+                step,
+                &mut self.buf,
+                cur_stems.then_some(&mut self.vocal_buf),
+                None,
+            )
+            .err();
+        let from_gave = from_err.is_some() && cur.item.gave_way();
+        if from_gave && cur.item.cancelled() {
+            // A play or a stop is on its way.
             self.short_wait = true;
             return Step::Idle;
         }
@@ -1429,24 +2223,48 @@ impl Decoder {
             from_err = None;
         }
 
-        // Equal-power mix over `want` frames; a side that returned fewer
-        // frames contributes silence for the rest.
-        self.buf.resize(want * ch, 0.0);
-        self.buf_b.resize(want * ch, 0.0);
-        let len = x.len as f32;
-        for i in 0..want {
-            let t = (x.done + i as u64) as f32 / len;
-            let angle = t * std::f32::consts::FRAC_PI_2;
-            let f = (i + 1) as f32 / want as f32;
-            let out_gain = out_from + (out_to - out_from) * f;
-            let in_gain = in_from + (in_to - in_from) * f;
-            let (g_out, g_in) = (angle.cos() * out_gain, angle.sin() * in_gain);
-            let base = i * ch;
-            for k in base..base + ch {
-                self.buf[k] = self.buf[k] * g_out + self.buf_b[k] * g_in;
-            }
+        let got = self.buf.len().min(step * ch);
+        self.buf.resize(step * ch, 0.0);
+        if cur_stems {
+            self.vocal_buf.resize(step * ch, 0.0);
         }
-        x.done += want as u64;
+        if got < step * ch && cur.fx.is_some() {
+            let vtail = cur_stems.then(|| &mut self.vocal_buf[got..]);
+            cur.apply_fx(cfg, &mut self.buf[got..], vtail);
+        }
+
+        let (out_from, out_to) = cur.gains(normalization, step);
+        let (in_from, in_to) = x.to.gains(normalization, step);
+
+        // Equal-power mix over `step` frames; a side that returned fewer
+        // frames contributes silence for the rest.
+        self.buf.resize(step * ch, 0.0);
+        self.buf_b.resize(step * ch, 0.0);
+        if to_stems {
+            self.vocal_buf.resize(step * ch, 0.0);
+            self.vocal_buf_b.resize(step * ch, 0.0);
+        }
+        let (inst_g, voc_g) = self.sh.stem_targets();
+        let vocal_solo = self.sh.vocal_solo();
+        mix_crossfade_block(
+            &mut self.buf,
+            &self.buf_b,
+            &mut self.vocal_buf,
+            &self.vocal_buf_b,
+            CrossfadeMix {
+                step,
+                ch,
+                done: x.done,
+                len: x.len,
+                out_gains: (out_from, out_to),
+                in_gains: (in_from, in_to),
+                cur_stems,
+                to_stems,
+                stem_targets: (inst_g, voc_g),
+                vocal_solo,
+            },
+        );
+        x.done += step as u64;
         let finished = x.done >= x.len || to_eof || from_gone;
         if let Some(e) = from_err {
             self.report(Some(cur_id), &e);
@@ -1454,8 +2272,8 @@ impl Decoder {
         if let Some(e) = to_err {
             self.report(Some(to_id), &e);
         }
-        self.mix_tail(normalization);
-        self.push_samples_buf();
+        self.mix_tail(normalization, to_stems);
+        self.push_samples_buf(to_stems);
         if finished && let Some(x) = self.xfade.take() {
             self.cur = Some(x.to);
         }
@@ -1469,6 +2287,7 @@ impl Decoder {
             return;
         };
         let ended_id = ended.id();
+        self.release_detaches_where(|p| p.item_id == ended_id && !p.is_next);
         let cfg = self.cfg;
         // A next item superseded meanwhile does not start: the current one
         // ends into nothing, and the command that superseded it follows.
@@ -1514,6 +2333,7 @@ impl Decoder {
                             let total = fx.tail_frames().max(1);
                             Tail {
                                 fx,
+                                voc_fx: ended.voc_fx.take(),
                                 gain_db: ended.item.gain_db,
                                 left: total,
                                 total,
@@ -1522,14 +2342,25 @@ impl Decoder {
                     let start = next.start_at(0, true);
                     self.push_mark(Mark {
                         at: self.pushed,
+                        vocal_at: self.vocal_pushed,
                         flush: false,
                         skip_to: None,
+                        vocal_skip_to: 0,
                         cfg_gen: cfg.gen_id,
                         gen_id: self.last_gen,
                         ended: Some(ended_id),
                         start: Some(start),
                     });
-                    self.cur_began = Began::Boundary(self.pushed);
+                    self.cur_began = Began::Boundary {
+                        at: self.pushed,
+                        vocal_at: self.vocal_pushed,
+                    };
+                    let next_id = next.id();
+                    for p in &mut self.pending_detaches {
+                        if p.item_id == next_id {
+                            p.is_next = false;
+                        }
+                    }
                     self.cur = Some(next);
                     return;
                 }
@@ -1538,8 +2369,10 @@ impl Decoder {
         }
         self.push_mark(Mark {
             at: self.pushed,
+            vocal_at: self.vocal_pushed,
             flush: false,
             skip_to: None,
+            vocal_skip_to: 0,
             cfg_gen: cfg.gen_id,
             gen_id: self.last_gen,
             ended: Some(ended_id),
@@ -1553,12 +2386,15 @@ impl Decoder {
         // What rang on from an earlier item is stale too.
         self.tail = None;
         self.skip_window = None;
+        self.vocal_skip_window = None;
         self.cur_began = Began::Flush;
 
         self.push_mark(Mark {
             at: self.pushed,
+            vocal_at: self.vocal_pushed,
             flush: true,
             skip_to: None,
+            vocal_skip_to: 0,
             cfg_gen: self.cfg.gen_id,
             gen_id,
             ended: None,
@@ -1576,22 +2412,34 @@ impl Decoder {
         log::warn!("audio: mark queue is stuck, dropping a mark");
     }
 
-    /// Writes `self.buf` (device-format frames) to the ring.
-    fn push_samples_buf(&mut self) {
-        let mut offset = 0;
-        while offset < self.buf.len() {
-            let free = self.ring.slots();
-            if free == 0 {
-                std::thread::sleep(Duration::from_millis(1));
-                continue;
-            }
-            let n = free.min(self.buf.len() - offset);
-            if let Ok(chunk) = self.ring.write_chunk_uninit(n) {
-                chunk.fill_from_iter(self.buf[offset..offset + n].iter().copied());
-                offset += n;
-            }
+    /// Writes `self.buf` (and `self.vocal_buf` first when `with_vocals`) to
+    /// the rings. Committing `vocal_ring` before `ring` guarantees that every
+    /// sample visible in `ring` for a vocal-enabled stretch already has its
+    /// companion vocal sample committed in `vocal_ring`.
+    fn push_samples_buf(&mut self, with_vocals: bool) {
+        if with_vocals {
+            debug_assert_eq!(self.vocal_buf.len(), self.buf.len());
+            push_to_ring(&mut self.vocal_ring, &self.vocal_buf);
+            self.vocal_pushed += self.vocal_buf.len() as u64;
         }
+        push_to_ring(&mut self.ring, &self.buf);
         self.pushed += self.buf.len() as u64;
+    }
+}
+
+fn push_to_ring(ring: &mut Producer<f32>, data: &[f32]) {
+    let mut offset = 0;
+    while offset < data.len() {
+        let free = ring.slots();
+        if free == 0 {
+            std::thread::sleep(Duration::from_millis(1));
+            continue;
+        }
+        let n = free.min(data.len() - offset);
+        if let Ok(chunk) = ring.write_chunk_uninit(n) {
+            chunk.fill_from_iter(data[offset..offset + n].iter().copied());
+            offset += n;
+        }
     }
 }
 
@@ -1626,6 +2474,146 @@ fn apply_gain_glide(buf: &mut [f32], channels: usize, from: f32, to: f32) {
             *s *= gain;
         }
     }
+}
+
+struct CrossfadeMix {
+    step: usize,
+    ch: usize,
+    done: u64,
+    len: u64,
+    out_gains: (f32, f32),
+    in_gains: (f32, f32),
+    cur_stems: bool,
+    to_stems: bool,
+    stem_targets: (f32, f32),
+    vocal_solo: bool,
+}
+
+fn mix_crossfade_block(
+    buf: &mut [f32],
+    buf_b: &[f32],
+    vocal_buf: &mut [f32],
+    vocal_buf_b: &[f32],
+    p: CrossfadeMix,
+) {
+    let (out_from, out_to) = p.out_gains;
+    let (in_from, in_to) = p.in_gains;
+    let (inst_g, voc_g) = p.stem_targets;
+    let len = p.len as f32;
+    for i in 0..p.step {
+        let t = (p.done + i as u64) as f32 / len;
+        let angle = t * std::f32::consts::FRAC_PI_2;
+        let f = (i + 1) as f32 / p.step as f32;
+        let out_gain = out_from + (out_to - out_from) * f;
+        let in_gain = in_from + (in_to - in_from) * f;
+        let (g_out, g_in) = (angle.cos() * out_gain, angle.sin() * in_gain);
+        let base = i * p.ch;
+        match (p.cur_stems, p.to_stems) {
+            (true, true) => {
+                for k in base..base + p.ch {
+                    buf[k] = buf[k] * g_out + buf_b[k] * g_in;
+                    vocal_buf[k] = vocal_buf[k] * g_out + vocal_buf_b[k] * g_in;
+                }
+            }
+            (false, true) => {
+                if p.vocal_solo {
+                    // Incoming renderer outputs `vocal_ring * 1.0` and mutes
+                    // `ring * 0.0`: route outgoing non-stem audio into
+                    // `vocal_buf` so it fades out smoothly instead of cutting.
+                    for k in base..base + p.ch {
+                        let cur_s = buf[k];
+                        buf[k] = buf_b[k] * g_in;
+                        vocal_buf[k] = cur_s * g_out + vocal_buf_b[k] * g_in;
+                    }
+                } else {
+                    for k in base..base + p.ch {
+                        buf[k] = buf[k] * g_out + buf_b[k] * g_in;
+                        vocal_buf[k] = vocal_buf_b[k] * g_in;
+                    }
+                }
+            }
+            (true, false) => {
+                for k in base..base + p.ch {
+                    let cur_s = inst_g * buf[k] + voc_g * vocal_buf[k];
+                    buf[k] = cur_s * g_out + buf_b[k] * g_in;
+                }
+            }
+            (false, false) => {
+                for k in base..base + p.ch {
+                    buf[k] = buf[k] * g_out + buf_b[k] * g_in;
+                }
+            }
+        }
+    }
+}
+
+fn mix_tail_add(out: &mut [f32], add: &[f32], ch: usize, left: u64, quarter: f32, gain: f32) {
+    for (i, (out, add)) in out
+        .chunks_exact_mut(ch)
+        .zip(add.chunks_exact(ch))
+        .enumerate()
+    {
+        let ease = ((left - i as u64) as f32 / quarter).min(1.0);
+        for (o, a) in out.iter_mut().zip(add) {
+            *o += a * gain * ease;
+        }
+    }
+}
+
+#[cfg(feature = "perf-bench")]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct BenchCrossfadeParams {
+    pub step: usize,
+    pub ch: usize,
+    pub done: u64,
+    pub len: u64,
+    pub out_gains: (f32, f32),
+    pub in_gains: (f32, f32),
+    pub cur_stems: bool,
+    pub to_stems: bool,
+    pub stem_targets: (f32, f32),
+    pub vocal_solo: bool,
+}
+
+#[cfg(feature = "perf-bench")]
+pub(crate) fn bench_crossfade_mix(
+    buf: &mut [f32],
+    buf_b: &[f32],
+    vocal_buf: &mut [f32],
+    vocal_buf_b: &[f32],
+    p: BenchCrossfadeParams,
+) {
+    mix_crossfade_block(
+        buf,
+        buf_b,
+        vocal_buf,
+        vocal_buf_b,
+        CrossfadeMix {
+            step: p.step,
+            ch: p.ch,
+            done: p.done,
+            len: p.len,
+            out_gains: p.out_gains,
+            in_gains: p.in_gains,
+            cur_stems: p.cur_stems,
+            to_stems: p.to_stems,
+            stem_targets: p.stem_targets,
+            vocal_solo: p.vocal_solo,
+        },
+    );
+}
+
+#[cfg(feature = "perf-bench")]
+pub(crate) fn bench_mix_tail(
+    out: &mut [f32],
+    add: &[f32],
+    ch: usize,
+    left: u64,
+    total: u64,
+    gain: f32,
+) {
+    let quarter = (total / 4).max(1) as f32;
+    mix_tail_add(out, add, ch, left, quarter, gain);
 }
 
 #[cfg(test)]

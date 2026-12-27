@@ -87,7 +87,7 @@ pub fn parse_args(args: &[String]) -> Result<CliOptions, String> {
             opts.scope = Some(v.to_owned());
             i += 1;
         } else if arg == "--scope" {
-            let v = args.get(i + 1).ok_or_else(|| "--scope requires owner or guest".to_owned())?;
+            let v = args.get(i + 1).ok_or_else(|| "--scope requires owner, control or guest".to_owned())?;
             opts.scope = Some(v.clone());
             i += 2;
         } else if let Some(v) = arg.strip_prefix("--url=") {
@@ -156,7 +156,7 @@ pub fn resolve_config(
         {
             None => "guest".to_owned(),
             Some(raw) => pair::parse_scope(raw)
-                .ok_or_else(|| format!("MCP scope must be owner or guest, got: {raw}"))?
+                .ok_or_else(|| format!("MCP scope must be owner, control or guest, got: {raw}"))?
                 .to_owned(),
         };
         AuthMode::AutoPair { force_pair: opts.pair, client_name, requested_scope }

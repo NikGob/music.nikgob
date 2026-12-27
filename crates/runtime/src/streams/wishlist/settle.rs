@@ -573,11 +573,14 @@ impl Worker {
             return;
         }
         log::info!("wishlist: {id} turned down, its torrent goes");
+        #[cfg(feature = "downloads")]
         self.with_client(Box::new(move |w, c| {
             for h in hashes {
                 w.drop_torrent(&c, &h);
             }
         }));
+        #[cfg(not(feature = "downloads"))]
+        let _ = hashes;
     }
 
     /// Removes subdirectories/files under `downloads/.sources` that are no

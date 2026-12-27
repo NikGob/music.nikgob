@@ -15,10 +15,11 @@ fastrand = "2"
 nikgob-core.workspace = true
 log.workspace = true
 # GPL-3.0. `userdata`: liked tracks, saved playlists, history.
-# rustls with webpki roots avoids native-tls / OpenSSL on Android and cross-builds.
+# rustls with ring avoids native-tls / OpenSSL on Android and cross-builds.
 rustypipe = { version = "0.11.4", default-features = false, features = ["userdata", "rustls-tls-webpki-roots"] }
-tokio = { version = "1", features = ["rt-multi-thread", "time", "sync"] }
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots", "http2"] }
+tokio.workspace = true
+reqwest.workspace = true
+rustls.workspace = true
 ogg = "0.9"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

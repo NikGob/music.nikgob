@@ -484,6 +484,7 @@ impl Worker {
             self.publish(move |s| s.mesh = view);
             // A device driven from here that is gone from the list.
             self.connect_check_target();
+            self.karaoke_mesh_changed();
         }
         // A forget or another choice reaches the masters' movers at once.
         self.replica_follow();

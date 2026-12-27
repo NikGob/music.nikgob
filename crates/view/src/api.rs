@@ -255,8 +255,12 @@ impl PartialEq for ApiReply {
 /// do, as the approval dialog offers it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum McpScope {
-    /// The whole library and the player: an agent with «Полный».
+    /// The whole library and the player: an agent with «Полный» (library edits,
+    /// likes, playlists, downloads, and user-approved destructive actions).
     Owner,
+    /// Read library, stats, search, and control playback/queue/output as an
+    /// Agent, with zero library, playlist, download, or destructive mutations.
+    Control,
     /// The catalog and the player only: no stats, likes, downloads or
     /// settings (a guest token).
     #[default]
@@ -264,19 +268,24 @@ pub enum McpScope {
 }
 
 impl McpScope {
-    pub const ALL: [Self; 2] = [Self::Owner, Self::Guest];
+    pub const ALL: [Self; 3] = [Self::Owner, Self::Control, Self::Guest];
 
-    /// `owner` or `guest`, as the pairing API spells it.
+    /// `owner`, `control`, or `guest`, as the pairing API spells it.
     pub const fn key(self) -> &'static str {
         match self {
             Self::Owner => "owner",
+            Self::Control => "control",
             Self::Guest => "guest",
         }
     }
 
-    /// The scope of [`Self::key`] (case and spaces aside).
+    /// The scope of [`Self::key`] (case and spaces aside; `"full"` is an alias
+    /// for [`Self::Owner`]).
     pub fn parse(s: &str) -> Option<Self> {
         let s = s.trim();
+        if s.eq_ignore_ascii_case("full") {
+            return Some(Self::Owner);
+        }
         Self::ALL.into_iter().find(|v| v.key().eq_ignore_ascii_case(s))
     }
 
@@ -284,6 +293,7 @@ impl McpScope {
     pub const fn grant(self) -> (ApiPreset, ApiActor) {
         match self {
             Self::Owner => (ApiPreset::Full, ApiActor::Agent),
+            Self::Control => (ApiPreset::Control, ApiActor::Agent),
             Self::Guest => (ApiPreset::Control, ApiActor::Guest),
         }
     }
@@ -395,6 +405,48 @@ impl std::fmt::Debug for McpPairAsk {
     }
 }
 
+/// A destructive MCP / API action (`trash`, `retag`, `playlist_remove`,
+/// `playlist_rename`, `playlist_delete`) waiting for explicit in-player user
+/// approval ([`crate::ViewState::mcp_approvals`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingMcpApproval {
+    /// Unique approval identifier (`ap_...`), matched by
+    /// [`crate::Command::ApproveMcpAction`] and [`crate::Command::DenyMcpAction`].
+    pub id: String,
+    /// Sanitized caller name shown to the user (e.g. `"MCP: Claude Desktop"`).
+    pub client_name: String,
+    /// Machine action key (`"trash"`, `"retag"`, `"playlist_remove"`,
+    /// `"playlist_rename"`, `"playlist_delete"`).
+    pub action: String,
+    /// Concise human-readable summary of what will change.
+    pub summary: String,
+    /// Total number of affected tracks or playlists.
+    pub affected: usize,
+    /// Preview lines of affected items (track/playlist names or tag diffs).
+    pub items_preview: Vec<String>,
+    /// Whether the operation can be undone (e.g. moved to Trash).
+    pub reversible: bool,
+    /// When the approval request lapses (unix ms).
+    pub expires_unix_ms: i64,
+}
+
+/// A destructive action approval request handed by the HTTP API to the
+/// runtime: what the player UI shows, plus where the user's decision goes
+/// (`Ok({"approved": true})` approved, `Err("denied" | "expired" | why)`).
+#[derive(Clone, PartialEq)]
+pub struct McpApprovalAsk {
+    pub approval: PendingMcpApproval,
+    pub reply: ApiReply,
+}
+
+impl std::fmt::Debug for McpApprovalAsk {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("McpApprovalAsk")
+            .field("approval", &self.approval)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Tags an API request changes on a song: a field left `None` keeps what
 /// the file has.
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -503,9 +555,12 @@ mod tests {
     fn mcp_scopes_parse_and_grant() {
         assert_eq!(McpScope::default(), McpScope::Guest, "least-privilege Guest by default");
         assert_eq!(McpScope::parse(" Owner "), Some(McpScope::Owner));
+        assert_eq!(McpScope::parse("full"), Some(McpScope::Owner));
+        assert_eq!(McpScope::parse("Control"), Some(McpScope::Control));
         assert_eq!(McpScope::parse("guest"), Some(McpScope::Guest));
         assert_eq!(McpScope::parse("admin"), None);
         assert_eq!(McpScope::Owner.grant(), (ApiPreset::Full, ApiActor::Agent));
+        assert_eq!(McpScope::Control.grant(), (ApiPreset::Control, ApiActor::Agent));
         assert_eq!(McpScope::Guest.grant(), (ApiPreset::Control, ApiActor::Guest));
         assert_eq!(mcp_token_name(" Claude Desktop "), "MCP: Claude Desktop");
         assert!(is_mcp_token("MCP: Claude Desktop") && is_mcp_token("  mcp: Cursor ") && !is_mcp_token("Claude") && !is_mcp_token("ТВ"));

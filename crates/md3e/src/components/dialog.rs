@@ -23,6 +23,24 @@ pub const MAX_WIDTH: f32 = 560.0;
 /// Misclick safety cooldown for destructive confirmation dialogs (seconds).
 pub const DESTRUCTIVE_COOLDOWN_S: f32 = 2.0;
 
+const MODAL_PASS_KEY: &str = "md3e-modal-open-pass";
+
+/// Marks that an interactive modal surface (`Dialog`, `SideSheet`,
+/// `BottomSheet`, `ModalWindow`) was open on the current pass so global
+/// shortcuts running after overlays skip background hotkeys without blocking
+/// on passive hover tooltips.
+pub(crate) fn note_modal_open(ctx: &Context) {
+    let pass = ctx.cumulative_pass_nr();
+    ctx.data_mut(|d| d.insert_temp(Id::new(MODAL_PASS_KEY), pass));
+}
+
+/// True when any interactive modal surface was open on the current pass.
+pub(crate) fn modal_shown_lately(ctx: &Context) -> bool {
+    let pass = ctx.cumulative_pass_nr();
+    ctx.data(|d| d.get_temp::<u64>(Id::new(MODAL_PASS_KEY)))
+        .is_some_and(|p| p == pass)
+}
+
 /// A text button at the bottom of a dialog.
 #[derive(Clone, Debug)]
 pub struct DialogAction {
@@ -193,6 +211,9 @@ impl Dialog {
             motion.fast_effects,
         );
         let mut out = DialogOutput::default();
+        if was_open {
+            note_modal_open(ctx);
+        }
         if !pres.visible() {
             common::layer_scale(ctx, layer, egui::Pos2::ZERO, 1.0);
             return out;
@@ -201,8 +222,7 @@ impl Dialog {
 
         let scrim = scrim(ctx, self.id.with("scrim"), pres.alpha());
         if was_open && self.dismissible {
-            let esc = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
-            if scrim.clicked() || esc {
+            if scrim.clicked() {
                 out.dismissed = true;
             }
         }
@@ -315,6 +335,13 @@ impl Dialog {
                         .paint_at(ui.painter(), at);
                 }
             });
+        if was_open
+            && self.dismissible
+            && !out.dismissed
+            && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
+        {
+            out.dismissed = true;
+        }
         common::layer_scale(
             ctx,
             area.response.layer_id,
@@ -591,5 +618,61 @@ mod tests {
         let _ = texts_at(13.15, &mut open);
         let reopened = texts_at(13.20, &mut open);
         assert!(reopened.iter().any(|s| s == "Delete (2)"), "fresh cooldown after reopen: {reopened:?}");
+    }
+
+    #[test]
+    fn escape_is_consumed_after_dialog_content_runs() {
+        let ctx = Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        crate::typography::install_fonts(&mut fonts);
+        ctx.set_fonts(fonts);
+        crate::icons::install(&ctx);
+        Theme::default().with_reduced_motion(true).install(&ctx);
+
+        let esc = || {
+            vec![egui::Event::Key {
+                key: Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }]
+        };
+        let mut t = 0.0;
+        let mut step = |open: &mut bool, events: Vec<egui::Event>, swallow_esc: bool| {
+            t += 0.1;
+            let mut out = DialogOutput::default();
+            let mut ran = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(800.0, 600.0))),
+                    time: Some(t),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    out = Dialog::new("esc-order-dialog", "Title").show_with(ui.ctx(), open, |ui| {
+                        if swallow_esc {
+                            let _ = ui.ctx().input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
+                        }
+                    });
+                },
+            );
+            ran.textures_delta.clear();
+            out
+        };
+
+        let mut open = true;
+        step(&mut open, vec![], false);
+        step(&mut open, vec![], false);
+
+        // When inner content consumes Escape (e.g. a nested menu/popover), the dialog stays open.
+        let out_inner = step(&mut open, esc(), true);
+        assert!(!out_inner.dismissed);
+        assert!(open);
+
+        // When inner content leaves Escape unconsumed, the dialog dismisses.
+        let out_outer = step(&mut open, esc(), false);
+        assert!(out_outer.dismissed);
+        assert!(!open);
     }
 }

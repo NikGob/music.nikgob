@@ -71,8 +71,13 @@ fn blake3_of(path: &FsPath) -> std::io::Result<String> {
 }
 
 /// `GET /v1/replica/masters`.
-pub async fn masters(State(sh): State<Arc<Shared>>, Extension(caller): Extension<Caller>, RawQuery(raw): RawQuery) -> Result<Json<MastersPage>, ApiError> {
-    peer_of(&caller)?;
+pub async fn masters(
+    State(sh): State<Arc<Shared>>,
+    Extension(caller): Extension<Caller>,
+    paired: Option<Extension<crate::Paired>>,
+    RawQuery(raw): RawQuery,
+) -> Result<Json<MastersPage>, ApiError> {
+    peer_of(&caller, paired.is_some())?;
     let raw = raw.as_deref();
     let after = query_value(raw, "after").unwrap_or_default();
     if !after.is_empty() && !is_hash(&after) {
@@ -106,8 +111,14 @@ pub async fn masters(State(sh): State<Arc<Shared>>, Extension(caller): Extension
 }
 
 /// `GET /v1/replica/masters/{hash}`.
-pub async fn master_file(State(sh): State<Arc<Shared>>, Extension(caller): Extension<Caller>, Path(hash): Path<String>, headers: HeaderMap) -> Result<Response, ApiError> {
-    peer_of(&caller)?;
+pub async fn master_file(
+    State(sh): State<Arc<Shared>>,
+    Extension(caller): Extension<Caller>,
+    paired: Option<Extension<crate::Paired>>,
+    Path(hash): Path<String>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    peer_of(&caller, paired.is_some())?;
     if !is_hash(&hash) {
         return Err(ApiError::bad_request("Invalid hash"));
     }
@@ -140,8 +151,13 @@ pub async fn master_file(State(sh): State<Arc<Shared>>, Extension(caller): Exten
 }
 
 /// `POST /v1/replica/check`.
-pub async fn check(State(sh): State<Arc<Shared>>, Extension(caller): Extension<Caller>, bytes: Bytes) -> Result<Json<CheckAnswer>, ApiError> {
-    peer_of(&caller)?;
+pub async fn check(
+    State(sh): State<Arc<Shared>>,
+    Extension(caller): Extension<Caller>,
+    paired: Option<Extension<crate::Paired>>,
+    bytes: Bytes,
+) -> Result<Json<CheckAnswer>, ApiError> {
+    peer_of(&caller, paired.is_some())?;
     let ask: CheckAsk = serde_json::from_slice(&bytes).map_err(|e| ApiError::bad_request(format!("Invalid request body: {e}")))?;
     if ask.hashes.len() > CHECK_MAX {
         return Err(ApiError::bad_request(format!("No more than {CHECK_MAX} files at a time")));

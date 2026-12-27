@@ -69,6 +69,16 @@ pub struct Hooks {
     pub changed: Arc<dyn Fn() + Send + Sync>,
 }
 
+/// Formats Soloist's `--cache-size` argument in MiB (`0` disables disk
+/// caching; positive budgets keep a small 16 MiB floor instead of 100 MiB).
+fn cache_size_arg(cache_mb: u32) -> String {
+    if cache_mb == 0 {
+        "0".to_owned()
+    } else {
+        cache_mb.max(16).to_string()
+    }
+}
+
 /// Runs Soloist once.
 pub async fn run(launch: &Launch, live: &Shared, hooks: &Hooks, mut stop: watch::Receiver<bool>) -> Outcome {
     if let Err(e) = std::fs::create_dir_all(&launch.data_dir).and_then(|()| std::fs::create_dir_all(&launch.cache_dir)) {
@@ -92,7 +102,7 @@ pub async fn run(launch: &Launch, live: &Shared, hooks: &Hooks, mut stop: watch:
         .arg("--cache-dir")
         .arg(&launch.cache_dir)
         .arg("--cache-size")
-        .arg(launch.cache_mb.max(100).to_string())
+        .arg(cache_size_arg(launch.cache_mb))
         .arg("--initial-volume")
         .arg(launch.initial_volume.min(100).to_string());
     if cfg!(target_os = "linux")
@@ -329,6 +339,10 @@ mod tests {
         assert!(says_bad_key("error: Developer key revoked"));
         assert!(!says_bad_key("03:27:33.762 I [/f:462 ] ready, device_name=x"));
         assert!(!says_bad_key("03:27:33.741 E [/f:47 ] Unable to open settings file for reading"));
+        assert_eq!(cache_size_arg(0), "0");
+        assert_eq!(cache_size_arg(8), "16");
+        assert_eq!(cache_size_arg(50), "50");
+        assert_eq!(cache_size_arg(250), "250");
     }
 
     #[tokio::test]

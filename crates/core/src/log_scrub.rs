@@ -60,6 +60,13 @@ pub fn home_spellings(home: &str) -> Vec<String> {
     all
 }
 
+/// Returns [`home_spellings`] for the current OS user's home directory, if available.
+pub fn current_home_spellings() -> Vec<String> {
+    directories::BaseDirs::new()
+        .map(|d| home_spellings(&d.home_dir().to_string_lossy()))
+        .unwrap_or_default()
+}
+
 /// Pass configuration for [`scrub_line`] and [`scrub_cow`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ScrubOptions {
@@ -178,8 +185,8 @@ pub fn scrub_cow<'a>(line: &'a str, opts: &ScrubOptions) -> Cow<'a, str> {
     }
 
     // Single-pass byte check so clean log records skip inapplicable passes.
-    let (mut sep, mut dot, mut colon, mut at, mut eq, mut lt, mut has_n, mut has_p, mut has_b, mut long_hex) =
-        (false, false, false, false, false, false, false, false, false, false);
+    let (mut sep, mut dot, mut colon, mut at, mut eq, mut lt, mut has_n, mut has_u, mut has_p, mut has_b, mut long_hex) =
+        (false, false, false, false, false, false, false, false, false, false, false);
     let mut hex_run = 0usize;
     for &b in out.as_bytes() {
         match b {
@@ -190,6 +197,7 @@ pub fn scrub_cow<'a>(line: &'a str, opts: &ScrubOptions) -> Cow<'a, str> {
             b'=' => eq = true,
             b'<' => lt = true,
             b'n' | b'N' => has_n = true,
+            b'_' => has_u = true,
             b'p' | b'P' => has_p = true,
             b'b' | b'B' => has_b = true,
             _ => {}
@@ -204,7 +212,7 @@ pub fn scrub_cow<'a>(line: &'a str, opts: &ScrubOptions) -> Cow<'a, str> {
         }
     }
 
-    if opts.nikgob_secrets && has_n {
+    if opts.nikgob_secrets && (has_n || has_u) {
         out = rewrite(out, next_nikgob_secret);
     }
     if opts.pairing_codes && has_p {
@@ -216,7 +224,7 @@ pub fn scrub_cow<'a>(line: &'a str, opts: &ScrubOptions) -> Cow<'a, str> {
     if opts.headers && colon {
         out = rewrite(out, next_header_secret);
     }
-    if opts.kv_secrets && eq {
+    if opts.kv_secrets && (eq || colon) {
         out = rewrite(out, next_kv_secret);
     }
     if !opts.homes.is_empty() && (sep || opts.homes.iter().any(|h| !h.contains(['\\', '/']))) {
@@ -384,6 +392,8 @@ fn already_redacted_len(s: &[u8]) -> Option<usize> {
         b"nkj1<redacted>",
         b"nklg_<redacted>",
         b"nk_<redacted>",
+        b"ap_<redacted>",
+        b"ct_<redacted>",
     ];
     MARKERS.iter().find_map(|m| {
         (s.starts_with(m) && (s.len() == m.len() || is_secret_delim(s[m.len()]))).then_some(m.len())
@@ -391,8 +401,9 @@ fn already_redacted_len(s: &[u8]) -> Option<usize> {
 }
 
 /// Redacts Mesh pairing tickets (`nkm1<base32>`, `nkj1<base32>`), log upload keys
-/// (`nklg_<token>`), and local REST API tokens (`nk_<base62>`), even immediately
-/// following a percent-encoded delimiter such as `%23`, `%2F`, or `%3D`.
+/// (`nklg_<token>`), local REST API tokens (`nk_<base62>`), and MCP approval /
+/// confirmation tokens (`ap_<base62>`, `ct_<base62>`), even immediately following
+/// a percent-encoded delimiter such as `%23`, `%2F`, or `%3D`.
 fn next_nikgob_secret(text: &str, from: usize) -> Option<Hit> {
     let b = text.as_bytes();
     let mut i = from;
@@ -429,6 +440,23 @@ fn next_nikgob_secret(text: &str, from: usize) -> Option<Hit> {
                 if end - (i + 3) >= 20 && !word_at(b, end) {
                     return Some((i, end, Cow::Borrowed("nk_<redacted>")));
                 }
+            }
+        } else if matches!(b[i], b'a' | b'A' | b'c' | b'C')
+            && b.len() - i >= 23
+            && (b[i..i + 3].eq_ignore_ascii_case(b"ap_") || b[i..i + 3].eq_ignore_ascii_case(b"ct_"))
+            && secret_boundary_before(b, i)
+        {
+            let mut end = i + 3;
+            while end < b.len() && b[end].is_ascii_alphanumeric() {
+                end += 1;
+            }
+            if end - (i + 3) >= 20 && !word_at(b, end) {
+                let repl = if b[i..i + 3].eq_ignore_ascii_case(b"ap_") {
+                    "ap_<redacted>"
+                } else {
+                    "ct_<redacted>"
+                };
+                return Some((i, end, Cow::Borrowed(repl)));
             }
         }
         i += 1;
@@ -506,6 +534,7 @@ fn next_bearer(text: &str, from: usize) -> Option<Hit> {
 }
 
 /// Redacts `Cookie: ...`, `Set-Cookie: ...`, `X-Log-Key: ...`, `X-Share-Token: ...`,
+/// `X-Pair-Secret: ...`, `X-Api-Key: ...`, `Proxy-Authorization: ...`, `X-Internal-Token: ...`,
 /// `log_upload_key: ...`, and non-Bearer `Authorization: ...` header values.
 fn next_header_secret(text: &str, from: usize) -> Option<Hit> {
     const HEADERS: &[&[u8]] = &[
@@ -513,6 +542,10 @@ fn next_header_secret(text: &str, from: usize) -> Option<Hit> {
         b"cookie:",
         b"x-log-key:",
         b"x-share-token:",
+        b"x-pair-secret:",
+        b"x-api-key:",
+        b"x-internal-token:",
+        b"proxy-authorization:",
         b"authorization:",
         b"log_upload_key:",
     ];
@@ -567,46 +600,154 @@ fn next_header_secret(text: &str, from: usize) -> Option<Hit> {
     None
 }
 
-/// Redacts `token=...`, `api_key=...`, `password=...`, `secret=...`, etc.
-fn next_kv_secret(text: &str, from: usize) -> Option<Hit> {
-    const KEYS: &[&[u8]] = &[
-        b"access_token=",
-        b"refresh_token=",
-        b"oauth_token=",
-        b"log_upload_key=",
-        b"client_secret=",
-        b"api_key=",
-        b"apikey=",
-        b"password=",
-        b"secret=",
-        b"token=",
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum KvKeyKind {
+    /// Standard secret key (`password`, `*_token`, `*_secret`, `api_key`, etc.).
+    Standard,
+    /// Cookie token (`SAPISID`, `LOGIN_INFO`, `sp_dc`) — `=` separator only.
+    Cookie,
+    /// Query/auth code (`code=`) — `=` only, value length >= 6 (avoids `code=200` / `code=0`).
+    Code,
+    /// Signature/session query param (`sk=`, `api_sig=`) — `=` only, value length >= 8.
+    ShortQuery,
+    /// Subsonic encoded password (`p=enc:...`) — `=` only, value must start with `enc:`.
+    EncPassword,
+}
+
+fn classify_kv_key(raw: &[u8]) -> Option<KvKeyKind> {
+    if raw.is_empty() || raw.len() > 64 {
+        return None;
+    }
+    let mut lower = [0u8; 64];
+    for (dst, &src) in lower.iter_mut().zip(raw.iter()) {
+        *dst = src.to_ascii_lowercase();
+    }
+    let k = &lower[..raw.len()];
+    match k {
+        b"p" => return Some(KvKeyKind::EncPassword),
+        b"code" => return Some(KvKeyKind::Code),
+        b"sk" | b"api_sig" => return Some(KvKeyKind::ShortQuery),
+        b"sapisid" | b"login_info" | b"sp_dc" => return Some(KvKeyKind::Cookie),
+        b"token"
+        | b"secret"
+        | b"password"
+        | b"passwd"
+        | b"apikey"
+        | b"api_key"
+        | b"acoustid_key"
+        | b"lastfm_key"
+        | b"musiclink_key"
+        | b"log_upload_key"
+        | b"session_key"
+        | b"poll_secret"
+        | b"remote_token"
+        | b"client_secret"
+        | b"access_token"
+        | b"refresh_token"
+        | b"oauth_token"
+        | b"youtube_cookies" => return Some(KvKeyKind::Standard),
+        _ => {}
+    }
+    const SUFFIXES: &[&[u8]] = &[
+        b"_token",
+        b"_secret",
+        b"_password",
+        b"_passwd",
+        b"_pass",
+        b"_cookie",
+        b"_cookies",
+        b"_api_key",
+        b"_session_key",
+        b"_upload_key",
+        b"_access_key",
+        b"_private_key",
+        b"_auth_key",
+        b"_client_key",
     ];
+    if SUFFIXES.iter().any(|s| k.len() > s.len() && k.ends_with(s)) {
+        return Some(KvKeyKind::Standard);
+    }
+    None
+}
+
+/// Redacts `key=value` / `key = "value"` / `"key": "value"` secrets including
+/// underscore-compound keys (`gdrive_refresh_token=`, `subsonic_password=`,
+/// `listenbrainz_token=`, `lastfm_session_key=`, `poll_secret=`, etc.),
+/// OAuth/Subsonic query params (`code=`, `sk=`, `api_sig=`, `p=enc:`),
+/// and sensitive cookie params (`SAPISID=`, `LOGIN_INFO=`, `sp_dc=`).
+fn next_kv_secret(text: &str, from: usize) -> Option<Hit> {
     let b = text.as_bytes();
     let mut i = from;
     while i < b.len() {
-        let matched = KEYS
-            .iter()
-            .find(|k| eq_ascii_ci(&b[i..], k) && !word_before(b, i));
-        if let Some(key) = matched {
-            let mut val_start = i + key.len();
-            if b.get(val_start).is_some_and(|c| matches!(*c, b'"' | b'\'')) {
-                val_start += 1;
-            }
-            if let Some(done) = already_redacted_len(&b[val_start..]) {
-                i = val_start + done;
-                continue;
-            }
-            let val_end = b[val_start..]
-                .iter()
-                .position(|c| is_secret_delim(*c))
-                .map_or(b.len(), |n| val_start + n);
-            if val_end > val_start {
-                return Some((val_start, val_end, Cow::Borrowed("<redacted>")));
-            }
-            i = val_end;
+        if !is_word(b[i]) || word_before(b, i) {
+            i += 1;
             continue;
         }
-        i += 1;
+        let mut key_end = i;
+        while key_end < b.len() && is_word(b[key_end]) {
+            key_end += 1;
+        }
+        let Some(kind) = classify_kv_key(&b[i..key_end]) else {
+            i = key_end;
+            continue;
+        };
+        let mut p = key_end;
+        // Support JSON-quoted keys such as `"access_token": "..."`.
+        if i > 0 && matches!(b[i - 1], b'"' | b'\'') && b.get(p) == Some(&b[i - 1]) {
+            p += 1;
+        }
+        while p < b.len() && matches!(b[p], b' ' | b'\t') {
+            p += 1;
+        }
+        let sep = match b.get(p).copied() {
+            Some(b'=') => b'=',
+            Some(b':') if kind == KvKeyKind::Standard && b.get(p + 1) != Some(&b':') => b':',
+            _ => {
+                i = key_end;
+                continue;
+            }
+        };
+        // Avoid matching `==` comparisons.
+        if sep == b'=' && b.get(p + 1) == Some(&b'=') {
+            i = key_end;
+            continue;
+        }
+        p += 1;
+        while p < b.len() && matches!(b[p], b' ' | b'\t') {
+            p += 1;
+        }
+        let quote = b.get(p).copied().filter(|c| matches!(*c, b'"' | b'\''));
+        let val_start = if quote.is_some() { p + 1 } else { p };
+        if val_start >= b.len() {
+            i = key_end;
+            continue;
+        }
+        if let Some(done) = already_redacted_len(&b[val_start..]) {
+            i = val_start + done;
+            continue;
+        }
+        let val_end = if let Some(q) = quote {
+            b[val_start..]
+                .iter()
+                .position(|&c| c == q || matches!(c, b'\n' | b'\r'))
+                .map_or(b.len(), |n| val_start + n)
+        } else {
+            b[val_start..]
+                .iter()
+                .position(|c| is_secret_delim(*c))
+                .map_or(b.len(), |n| val_start + n)
+        };
+        let val = &b[val_start..val_end];
+        let should_redact = match kind {
+            KvKeyKind::Standard | KvKeyKind::Cookie => !val.is_empty(),
+            KvKeyKind::Code => val.len() >= 6,
+            KvKeyKind::ShortQuery => val.len() >= 8,
+            KvKeyKind::EncPassword => eq_ascii_ci(val, b"enc:") && val.len() > 4,
+        };
+        if should_redact {
+            return Some((val_start, val_end, Cow::Borrowed("<redacted>")));
+        }
+        i = val_end.max(key_end);
     }
     None
 }
@@ -1054,5 +1195,61 @@ mod tests {
     fn single_line_preset_flattens_newlines_for_logcat() {
         let opts = ScrubOptions::log_file(None).with_single_line(true);
         assert_eq!(scrub_line("line1\r\nline2\t2001:db8::1", &opts), "line1  line2\t<ip>");
+    }
+
+    #[test]
+    fn spaced_kv_compound_keys_headers_and_query_params_are_scrubbed() {
+        let opts = ScrubOptions::log_file(None);
+        let raw = concat!(
+            "gdrive_refresh_token = \"1//0gSecretRefreshValue\"\n",
+            "subsonic_password = \"my secret pass\"\n",
+            "listenbrainz_token: \"lb-tok-12345\"\n",
+            "lastfm_session_key=\"lf-sess-999\"\n",
+            "poll_secret=ps_abcdef123456\n",
+            "remote_token = slsk_tok_987\n",
+            "\"access_token\": \"json-tok-555\"\n",
+            "X-Pair-Secret: pair-hdr-secret\n",
+            "X-Api-Key: api-hdr-secret\n",
+            "Proxy-Authorization: Basic cHJveHk6cGFzcw==\n",
+            "X-Internal-Token: internal-hdr-secret\n",
+            "https://sub.example/rest/ping?u=me&p=enc:61626364&code=482917&sk=lastfmsession123&api_sig=deadbeef123456\n",
+            "SAPISID=sap123; LOGIN_INFO=linfo456; sp_dc=spdc789\n",
+            "status code=200 exit code: 0 p=plain\n",
+        );
+        let clean = scrub_line(raw, &opts);
+        for leaked in [
+            "1//0gSecretRefreshValue",
+            "my secret pass",
+            "lb-tok-12345",
+            "lf-sess-999",
+            "ps_abcdef123456",
+            "slsk_tok_987",
+            "json-tok-555",
+            "pair-hdr-secret",
+            "api-hdr-secret",
+            "cHJveHk6cGFzcw==",
+            "internal-hdr-secret",
+            "61626364",
+            "482917",
+            "lastfmsession123",
+            "deadbeef123456",
+            "sap123",
+            "linfo456",
+            "spdc789",
+        ] {
+            assert!(!clean.contains(leaked), "secret `{leaked}` leaked in:\n{clean}");
+        }
+        assert!(clean.contains("status code=200 exit code: 0 p=plain"), "benign text preserved:\n{clean}");
+        assert_eq!(scrub_line(&clean, &opts), clean, "must be idempotent");
+
+        // MCP approval_id (`ap_...`) and confirm_token (`ct_...`) tokens are scrubbed even without `n`.
+        let ap_line = "api: MCP asks approval ap_AbCdEf0123456789GhIjKlMnOp for trash";
+        let ap_clean = scrub_line(ap_line, &opts);
+        assert_eq!(ap_clean, "api: MCP asks approval ap_<redacted> for trash");
+        assert_eq!(scrub_line(&ap_clean, &opts), ap_clean);
+        let ct_line = "confirm ct_ZzYyXx9876543210WwVvUuTtSs ok";
+        let ct_clean = scrub_line(ct_line, &opts);
+        assert_eq!(ct_clean, "confirm ct_<redacted> ok");
+        assert_eq!(scrub_line(&ct_clean, &opts), ct_clean);
     }
 }

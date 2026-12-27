@@ -15,7 +15,8 @@
 //! left without tracks, albums and like goes ([`drop_orphan_artist_in`]).
 
 use std::cell::Cell;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
 
 use nikgob_core::model::{ArtistId, ReleaseId, Source};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
@@ -30,6 +31,11 @@ use crate::util::{meta_get, meta_set, now_ms};
 pub(crate) const ORPHANS_KEY: &str = "orphans_dropped.v1";
 /// `meta` key of [`Library::settle_downloaded_wishes`].
 pub(crate) const WISHES_KEY: &str = "downloaded_wishes_settled.v1";
+
+/// Maximum number of `backup-before-*` directories kept beside `library.sqlite`.
+pub(crate) const BACKUP_BEFORE_KEEP: usize = 2;
+/// Maximum age (days) for `backup-before-*` and `after-takeout-import-*` backups.
+pub(crate) const BACKUP_MAX_AGE_DAYS: i64 = 30;
 
 thread_local! {
     static COUNTING: Cell<bool> = const { Cell::new(false) };
@@ -53,6 +59,92 @@ pub(crate) fn ymd(ms: i64) -> String {
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let y = yoe + era * 400 + i64::from(m <= 2);
     format!("{y:04}{m:02}{d:02}")
+}
+
+/// Converts a trailing `-YYYYMMDD` date suffix into days since Unix epoch
+/// (inverse of Hinnant's algorithm), or `None` if no valid date suffix exists.
+fn parse_trailing_ymd_days(name: &str) -> Option<i64> {
+    let suffix = name.rsplit('-').next()?;
+    if suffix.len() != 8 || !suffix.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let y: i64 = suffix[0..4].parse().ok()?;
+    let m: i64 = suffix[4..6].parse().ok()?;
+    let d: i64 = suffix[6..8].parse().ok()?;
+    if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+        return None;
+    }
+    let y = y - i64::from(m <= 2);
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = if m > 2 { m - 3 } else { m + 9 };
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    Some(era * 146_097 + doe - 719_468)
+}
+
+/// Rotates pre-migration/pre-repair `backup-before-*` directories (keeping at
+/// most [`BACKUP_BEFORE_KEEP`] newest within [`BACKUP_MAX_AGE_DAYS`] days,
+/// always preserving `protect`) and removes `after-takeout-import-*`
+/// directories older than [`BACKUP_MAX_AGE_DAYS`] days.
+pub(crate) fn prune_old_backups(parent: &Path, protect: Option<&Path>) {
+    prune_old_backups_at(parent, protect, now_ms(), SystemTime::now());
+}
+
+fn prune_old_backups_at(parent: &Path, protect: Option<&Path>, now_unix_ms: i64, now_sys: SystemTime) {
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return;
+    };
+    let today_days = now_unix_ms.div_euclid(86_400_000);
+    let max_age = Duration::from_secs((BACKUP_MAX_AGE_DAYS as u64) * 86_400);
+    let protect_name = protect.and_then(|p| p.file_name()).map(|n| n.to_os_string());
+
+    let mut before_dirs: Vec<(i64, u64, String, PathBuf, bool)> = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let is_protected = protect_name.as_deref() == Some(entry.file_name().as_os_str());
+        let mtime = entry.metadata().ok().and_then(|m| m.modified().ok());
+        let mtime_secs = mtime
+            .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_secs());
+        let parsed_day = parse_trailing_ymd_days(&name);
+        let expired_by_name = parsed_day.is_some_and(|d| today_days - d > BACKUP_MAX_AGE_DAYS);
+        let expired_by_mtime = mtime
+            .and_then(|t| now_sys.duration_since(t).ok())
+            .is_some_and(|age| age > max_age);
+        let expired = expired_by_name || expired_by_mtime;
+
+        if name.starts_with("backup-before-") {
+            before_dirs.push((parsed_day.unwrap_or(i64::MIN), mtime_secs, name, path, is_protected || !expired));
+        } else if name.starts_with("after-takeout-import-") && !is_protected && expired {
+            if let Err(e) = std::fs::remove_dir_all(&path) {
+                log::warn!("library: failed to remove old takeout backup {}: {e}", path.display());
+            } else {
+                log::info!("library: removed old takeout backup {}", path.display());
+            }
+        }
+    }
+
+    // Sort newest first by parsed date, then mtime, then directory name.
+    before_dirs.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)).then(b.2.cmp(&a.2)));
+
+    let mut kept = 0usize;
+    for (_, _, name, path, keep_eligible) in before_dirs {
+        let is_protected = protect_name.as_deref() == Some(std::ffi::OsStr::new(&name));
+        if is_protected || (keep_eligible && kept < BACKUP_BEFORE_KEEP) {
+            kept += 1;
+            continue;
+        }
+        if let Err(e) = std::fs::remove_dir_all(&path) {
+            log::warn!("library: failed to prune old backup {}: {e}", path.display());
+        } else {
+            log::info!("library: pruned old backup {}", path.display());
+        }
+    }
 }
 
 /// Two releases are one album: titles that agree (one an extension of the
@@ -338,12 +430,15 @@ impl Library {
 
     /// Copies the library to `backup-before-<key>-<yyyymmdd>/library.sqlite`
     /// next to it (one consistent copy, WAL included). Nothing in memory, or
-    /// when that copy exists. Returns where it went.
+    /// when that copy exists. Prunes older `backup-before-*` directories after
+    /// creating the copy. Returns where it went.
     pub fn backup_before(&self, key: &str) -> Result<Option<PathBuf>> {
         let Some(db) = self.db_path()? else { return Ok(None) };
-        let dir = db.parent().map(PathBuf::from).unwrap_or_default().join(format!("backup-before-{key}-{}", ymd(now_ms())));
+        let parent = db.parent().map(PathBuf::from).unwrap_or_default();
+        let dir = parent.join(format!("backup-before-{key}-{}", ymd(now_ms())));
         let file = dir.join("library.sqlite");
         if file.exists() {
+            prune_old_backups(&parent, Some(&dir));
             return Ok(Some(file));
         }
         std::fs::create_dir_all(&dir)?;
@@ -352,6 +447,7 @@ impl Library {
             Ok(())
         })?;
         log::info!("library: backed up to {} before {key}", file.display());
+        prune_old_backups(&parent, Some(&dir));
         Ok(Some(file))
     }
 
@@ -394,6 +490,41 @@ impl Library {
                 return Ok(None);
             }
             let (out, done) = apply(tx)?;
+            meta_set(tx, key, &stamp)?;
+            log::info!("library: {key}: {done} changes made");
+            Ok(Some(out))
+        })
+    }
+
+    /// Like [`Self::repair`], but splits read-only planning from writing so
+    /// expensive planners run once instead of twice when changes exist.
+    pub(crate) fn repair_with_plan<P, T>(
+        &self,
+        key: &str,
+        plan: impl FnOnce(&Connection) -> Result<(P, usize)>,
+        apply: impl FnOnce(&Transaction<'_>, P) -> Result<(T, usize)>,
+    ) -> Result<Option<T>> {
+        if self.read(|c| meta_get(c, key))?.is_some() {
+            return Ok(None);
+        }
+        let (planned, n) = self.read(plan)?;
+        let stamp = now_ms().to_string();
+        if n == 0 {
+            self.write(|tx| {
+                if meta_get(tx, key)?.is_some() {
+                    return Ok(());
+                }
+                meta_set(tx, key, &stamp)
+            })?;
+            return Ok(None);
+        }
+        log::info!("library: {key}: {n} changes");
+        self.backup_before(key)?;
+        self.write(|tx| {
+            if meta_get(tx, key)?.is_some() {
+                return Ok(None);
+            }
+            let (out, done) = apply(tx, planned)?;
             meta_set(tx, key, &stamp)?;
             log::info!("library: {key}: {done} changes made");
             Ok(Some(out))
@@ -693,5 +824,42 @@ mod tests {
         assert_eq!(lib.backup_before("test.v1").unwrap(), Some(file), "once a day");
         drop((lib, copy));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn old_backups_are_rotated_to_last_two_and_thirty_days() {
+        let dir = tempfile::tempdir().unwrap();
+        // Fixed reference day: 2026-12-26 (unix ms).
+        let now_day = parse_trailing_ymd_days("x-20261226").unwrap();
+        let now_unix_ms = now_day * 86_400_000 + 43_200_000;
+        let names = [
+            "backup-before-schema-v36-20261001", // > 30 days old
+            "backup-before-schema-v37-20261220", // within 30d, 3rd newest -> pruned by count
+            "backup-before-schema-v38-20261224", // 2nd newest -> kept
+            "backup-before-schema-v39-20261226", // newest (protected) -> kept
+            "after-takeout-import-20261010",     // > 30 days old -> pruned
+            "after-takeout-import-20261220",     // within 30 days -> kept
+            "unrelated-dir",                     // untouched
+        ];
+        for n in names {
+            std::fs::create_dir_all(dir.path().join(n)).unwrap();
+        }
+        let protect = dir.path().join("backup-before-schema-v39-20261226");
+        prune_old_backups_at(dir.path(), Some(&protect), now_unix_ms, SystemTime::now());
+        let mut left: Vec<String> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        left.sort();
+        assert_eq!(
+            left,
+            vec![
+                "after-takeout-import-20261220",
+                "backup-before-schema-v38-20261224",
+                "backup-before-schema-v39-20261226",
+                "unrelated-dir",
+            ]
+        );
     }
 }

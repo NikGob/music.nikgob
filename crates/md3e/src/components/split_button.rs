@@ -71,6 +71,10 @@ pub struct SplitButton {
 }
 
 impl SplitButton {
+    pub(crate) fn is_enabled(&self) -> bool {
+        self.enabled
+    }
+
     pub fn new(id_salt: impl egui::AsId, label: impl Into<String>) -> Self {
         Self {
             id: Id::new(id_salt),
@@ -173,7 +177,15 @@ impl SplitButton {
                 let (v, _) = ui.allocate_exact_size(vec2(tw, height), Sense::hover());
                 visual = v;
                 let tid = id.with("trigger");
-                let resp = ui.interact(hit_rect(v), tid, Sense::click());
+                let resp = ui.interact(
+                    hit_rect(v),
+                    tid,
+                    if self.enabled {
+                        Sense::click()
+                    } else {
+                        Sense::hover()
+                    },
+                );
                 if ui.is_rect_visible(v) {
                     let rest = if open {
                         Radii::all(shape::FULL)

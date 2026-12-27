@@ -43,6 +43,9 @@ pub const FILE: &str = "nikgob.log";
 pub const SUBDIR: &str = "logs";
 /// The panics' file, next to the log.
 pub const CRASH: &str = "crash.log";
+/// Marker file recording that legacy log files in `log_dir` were already
+/// scrubbed in place so startup does not re-read 10+ MB on every launch.
+const SCRUB_MARKER: &str = ".scrubbed-v2";
 /// Size at which the log starts over (the old one becomes `nikgob.log.1`).
 const MAX_BYTES: u64 = 5 * 1024 * 1024;
 // Other crates' INFO was most of the log (symphonia alone 13 %): only their
@@ -71,26 +74,34 @@ fn log_dir_for(state_dir: Option<&Path>, data_dir: &Path) -> PathBuf {
     state_dir.unwrap_or(data_dir).join(SUBDIR)
 }
 
-/// Legacy pre-`logs/` directory where earlier versions wrote `nikgob.log`
-/// directly alongside `library.sqlite`, used to migrate old logs on startup.
-fn legacy_dir() -> Option<PathBuf> {
+/// Legacy directories where earlier versions wrote `nikgob.log` (directly
+/// alongside `library.sqlite` or inside Roaming `<data_dir>/logs`), used to
+/// migrate old logs once on startup.
+fn legacy_dirs() -> Vec<PathBuf> {
     #[cfg(feature = "dev")]
     {
         if crate::profile::requested() {
-            return Some(crate::profile::dir());
+            return vec![crate::profile::dir()];
         }
         if let Some(dir) = std::env::var_os("NIKGOB_DATA") {
-            return Some(PathBuf::from(dir));
+            return vec![PathBuf::from(dir)];
         }
         if std::env::var_os("NIKGOB_DEMO").is_some() {
-            return Some(std::env::temp_dir().join("nikgob-demo"));
+            return vec![std::env::temp_dir().join("nikgob-demo")];
         }
     }
-    directories::ProjectDirs::from("dev", "nikgob", "music.nikgob").map(|d| d.data_dir().to_owned())
+    let Some(d) = directories::ProjectDirs::from("dev", "nikgob", "music.nikgob") else {
+        return Vec::new();
+    };
+    let mut out = vec![d.data_dir().join(SUBDIR), d.data_dir().to_owned()];
+    if d.data_local_dir() != d.data_dir() {
+        out.push(d.data_local_dir().to_owned());
+    }
+    out
 }
 
 /// Where the log lives: a dedicated `logs/` folder (`$XDG_STATE_HOME/music.nikgob/logs`
-/// on Linux, `<data_dir>/logs` on Windows/macOS, and `<dir>/logs` in demo or
+/// on Linux, `<data_local_dir>/logs` on Windows/macOS, and `<dir>/logs` in demo or
 /// developer profile mode).
 pub fn dir() -> PathBuf {
     #[cfg(feature = "dev")]
@@ -106,7 +117,7 @@ pub fn dir() -> PathBuf {
         }
     }
     directories::ProjectDirs::from("dev", "nikgob", "music.nikgob")
-        .map_or_else(|| PathBuf::from(SUBDIR), |d| log_dir_for(d.state_dir(), d.data_dir()))
+        .map_or_else(|| PathBuf::from(SUBDIR), |d| log_dir_for(d.state_dir(), d.data_local_dir()))
 }
 
 /// Moves pre-upgrade log files out of `legacy_dir` into `target_dir` without
@@ -130,17 +141,17 @@ fn migrate_legacy_logs(legacy_dir: &Path, target_dir: &Path) {
     }
 }
 
-/// Installs the logger, after migrating and scrubbing any existing log files.
+/// Installs the logger, after migrating and one-time scrubbing any legacy log files.
 /// Without a writable file the log goes to stderr.
 pub fn init() {
     let mut builder =
         env_logger::Builder::from_env(env_logger::Env::default().default_filter_or(FILTER));
     builder.format_timestamp_millis();
     let log_dir = dir();
-    if let Some(old) = legacy_dir() {
+    for old in legacy_dirs() {
         migrate_legacy_logs(&old, &log_dir);
     }
-    scrub_files(&log_dir, homes());
+    scrub_files_once(&log_dir, homes());
     if let Some(w) = Rotating::open(&log_dir) {
         builder.target(env_logger::Target::Pipe(Box::new(w)));
     }
@@ -239,6 +250,19 @@ fn reworded_line(line: &str) -> Option<Cow<'_, str>> {
         }
     }
     Some(Cow::Borrowed(line))
+}
+
+/// Scrubs legacy log files in `dir` at most once per scrubber version so normal
+/// startups skip re-reading 10+ MB of already-scrubbed logs.
+fn scrub_files_once(dir: &Path, homes: &[String]) {
+    let marker = dir.join(SCRUB_MARKER);
+    if marker.is_file() {
+        return;
+    }
+    scrub_files(dir, homes);
+    if std::fs::create_dir_all(dir).is_ok() {
+        let _ = std::fs::write(&marker, b"v2\n");
+    }
 }
 
 /// Scrubs the log files and `crash.log` already in `dir`: an earlier
@@ -694,5 +718,20 @@ mod tests {
         assert_eq!(std::fs::read_to_string(target.join(FILE)).unwrap(), "old main log");
         assert_eq!(std::fs::read_to_string(target.join(CRASH)).unwrap(), "old crash log");
         assert_eq!(std::fs::read_to_string(target.join(format!("{FILE}.1"))).unwrap(), "existing rotated log");
+    }
+
+    #[test]
+    fn scrub_files_once_writes_marker_and_skips_repeat_passes() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join(FILE);
+        std::fs::write(&file, "peer 203.0.113.7\n").unwrap();
+        scrub_files_once(dir.path(), &home());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "peer <ip>\n");
+        assert!(dir.path().join(SCRUB_MARKER).is_file());
+
+        // Overwrite with a sentinel to prove a second startup skips re-reading the log.
+        std::fs::write(&file, "peer 198.51.100.1\n").unwrap();
+        scrub_files_once(dir.path(), &home());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "peer 198.51.100.1\n");
     }
 }

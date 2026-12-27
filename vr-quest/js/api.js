@@ -8,13 +8,15 @@ export class ApiError extends Error {
 }
 
 export function origin(input) {
+  if (typeof input !== 'string') throw new ApiError('address')
   const raw = input.trim()
   if (!raw || /[\\?#@\s]/.test(raw)) throw new ApiError('address')
+  const hasScheme = raw.includes('://')
   let url
-  try { url = new URL(raw.includes('://') ? raw : 'http://' + raw) }
+  try { url = new URL(hasScheme ? raw : 'http://' + raw) }
   catch { throw new ApiError('address') }
   if (!/^https?:$/.test(url.protocol) || url.pathname !== '/') throw new ApiError('address')
-  if (!/:\d+\/?$/.test(raw)) url.port = '47210'
+  if (!hasScheme && !/:\d+\/?$/.test(raw)) url.port = '47210'
   return url.origin
 }
 
@@ -53,6 +55,7 @@ export class Api {
     if (!this.token || /\s/.test(this.token)) throw new ApiError('unauthorized')
     this.request = (...args) => request(...args)
     this.rights = []
+    this.actor = null
   }
   async json(path, body, method = body === undefined ? 'GET' : 'POST') {
     const controller = new AbortController()
@@ -76,22 +79,42 @@ export class Api {
   has(right) { return this.rights.includes(right) }
   async connect() {
     this.rights = []
+    this.actor = null
     const info = await this.json('token')
+    if (info.actor !== 'guest') throw new ApiError('guestOnly')
     const rights = list(info.rights)
+    if (rights.includes('library')) throw new ApiError('guestOnly')
     if (!rights.includes('read')) throw new ApiError('unauthorized')
     if (!rights.includes('media') && !rights.includes('player')) throw new ApiError('needMedia')
     const state = stateOf(await this.json('state'))
+    this.actor = info.actor
     this.rights = rights
     return state
   }
-  tokenUrl(path) { return this.base + '/v1/' + path + '?token=' + enc(this.token) }
   audio(id) {
+    if (this.actor !== 'guest') throw new ApiError('guestOnly')
     if (!this.has('media')) throw new ApiError('needMedia')
-    return this.tokenUrl('media/tracks/' + enc(id) + '/audio')
+    return this.base + '/v1/media/tracks/' + enc(id) + '/audio?token=' + enc(this.token)
   }
   cover(track) {
-    const match = /^\/v1\/media\/albums\/([\w-]+)\/cover$/.exec(track?.cover)
-    return match && this.has('media') ? this.tokenUrl('media/albums/' + match[1] + '/cover') : ''
+    if (this.actor !== 'guest' || !this.has('media') || typeof track?.cover !== 'string') return ''
+    const match = /^\/v1\/media\/albums\/([\w-]+)\/cover$/.exec(track.cover)
+    return match ? this.base + '/v1/media/albums/' + match[1] + '/cover' : ''
+  }
+  async fetchCover(track) {
+    const url = this.cover(track)
+    if (!url) return null
+    try {
+      const response = await this.request(url, {
+        method: 'GET', headers: {
+          Authorization: 'Bearer ' + this.token,
+          Accept: 'image/*'
+        }, credentials: 'omit', redirect: 'error', cache: 'no-store', referrerPolicy: 'no-referrer'
+      })
+      const ok = response.ok ?? (response.status >= 200 && response.status < 300)
+      if (!ok) return null
+      return await response.blob()
+    } catch { return null }
   }
   async playlists() { return list(await this.json('playlists')) }
   async track(id) { return item(await this.json('tracks/' + enc(id))) }
@@ -133,28 +156,99 @@ export class Api {
     requireValid(Number.isSafeInteger(entry) && entry >= 0)
     return stateOf(await this.json('queue/' + entry + '/play', {}))
   }
-  subscribe(receive, offline, Source = EventSource) {
-    let source, timer, closed = false, delay = 1000
-    const open = () => {
+  subscribe(receive, offline) {
+    let timer, reader, controller, closed = false, delay = 1000
+    const reconnect = () => {
       if (closed) return
-      source = new Source(this.tokenUrl('events'))
-      source.addEventListener('state', e => {
-        const s = eventState(e)
-        if (!closed && s && e.target === source) {
-          delay = 1000
-          receive(s)
+      offline()
+      if (closed) return
+      timer = setTimeout(open, delay)
+      delay = Math.min(delay * 2, 30000)
+    }
+    const open = async () => {
+      if (closed) return
+      controller = new AbortController()
+      try {
+        const response = await this.request(this.base + '/v1/events', {
+          method: 'GET',
+          headers: {
+            Authorization: 'Bearer ' + this.token,
+            Accept: 'text/event-stream'
+          },
+          signal: controller.signal,
+          credentials: 'omit', redirect: 'error', cache: 'no-store', referrerPolicy: 'no-referrer'
+        })
+        if (closed) {
+          Promise.resolve(response.body?.cancel?.()).catch(() => {})
+          return
         }
-      })
-      source.onerror = () => {
-        source.onerror = null
-        source.close()
-        if (closed) return
-        offline()
-        timer = setTimeout(open, delay)
-        delay = Math.min(delay * 2, 30000)
+        const ok = response.ok ?? (response.status >= 200 && response.status < 300)
+        if (!ok) {
+          if (response.status === 401 || response.status === 403) {
+            offline()
+            closed = true
+            return
+          }
+          Promise.resolve(response.body?.cancel?.()).catch(() => {})
+          reconnect()
+          return
+        }
+        if (!response.body?.getReader) {
+          reconnect()
+          return
+        }
+        reader = response.body.getReader()
+        const decoder = new TextDecoder()
+        let buffer = '', type = '', data = []
+        const dispatch = () => {
+          if (!data.length) { type = ''; return }
+          const state = eventState({type: type || 'message', data: data.join('\n')})
+          if (!closed && state) {
+            delay = 1000
+            receive(state)
+          }
+          type = ''
+          data = []
+        }
+        const line = value => {
+          if (!value) return dispatch()
+          if (value.startsWith(':')) return
+          const separator = value.indexOf(':')
+          const field = separator < 0 ? value : value.slice(0, separator)
+          const content = separator < 0 ? '' : value.slice(separator + (value[separator + 1] === ' ' ? 2 : 1))
+          if (field === 'event') type = content
+          else if (field === 'data') data.push(content)
+        }
+        while (!closed) {
+          const result = await reader.read()
+          if (result.done) {
+            buffer += decoder.decode()
+            if (buffer) {
+              for (const part of buffer.split(/\r\n|\n|\r/)) line(part)
+              buffer = ''
+            }
+            break
+          }
+          buffer += decoder.decode(result.value, {stream:true})
+          let match
+          while ((match = /\r\n|\n|\r(?!$)/.exec(buffer))) {
+            line(buffer.slice(0, match.index))
+            buffer = buffer.slice(match.index + match[0].length)
+          }
+        }
+        if (!closed) reconnect()
+      } catch (error) {
+        if (!closed && !controller.signal.aborted) reconnect()
+      } finally {
+        reader = null
       }
     }
     open()
-    return () => { closed = true; clearTimeout(timer); source.close() }
+    return () => {
+      closed = true
+      clearTimeout(timer)
+      controller?.abort()
+      Promise.resolve(reader?.cancel()).catch(() => {})
+    }
   }
 }

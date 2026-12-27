@@ -11,7 +11,7 @@ use nikgob_md3e::components::{TextInputDialog, TextInputResult, anim};
 use nikgob_md3e::screens::phone::{self, PhonePages, TrackAct};
 use nikgob_md3e::tokens::Elevation;
 use nikgob_md3e::{Icon, Theme, TypeRole, lerp_color};
-use nikgob_core::i18n::{common, mobile, nav};
+use nikgob_core::i18n::{common, karaoke_in, mobile, nav};
 use nikgob_view::{Command, LIKED_PLAYLIST, LikeTarget, Route, ShareTarget, TrackRow, ViewState};
 
 use crate::gesture::Sprung;
@@ -49,6 +49,7 @@ struct SheetDrag {
 enum MenuItemAct {
     Track(TrackAct),
     SaveYoutube,
+    Karaoke,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -72,6 +73,13 @@ pub struct TrackMenu {
     name: String,
     /// The grouped items, made once each time it opens.
     entries: Option<Vec<Vec<MenuEntry>>>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum TrackMenuOut {
+    None,
+    Nav(Route),
+    OpenKaraoke,
 }
 
 impl Default for TrackMenu {
@@ -160,9 +168,9 @@ impl TrackMenu {
         }
     }
 
-    /// Draws the sheet; returns a page an item leads to.
-    pub fn show(&mut self, ctx: &Context, shell: &mut PhonePages, state: &ViewState, min_top: f32, out: &mut Vec<Command>) -> Option<Route> {
-        let mut nav = None;
+    /// Draws the sheet and reports navigation or a karaoke request.
+    pub fn show(&mut self, ctx: &Context, shell: &mut PhonePages, state: &ViewState, min_top: f32, out: &mut Vec<Command>) -> TrackMenuOut {
+        let mut nav = TrackMenuOut::None;
         if let Some(track_id) = self.naming {
             let mut open = true;
             let m = mobile();
@@ -184,14 +192,14 @@ impl TrackMenu {
             self.track = None;
             self.here = None;
             self.entries = None;
-            return None;
+            return TrackMenuOut::None;
         }
         let theme = Theme::get(ctx);
         let s = theme.scheme;
         let spring = theme.motion.default_spatial;
         let mut track = match self.track.clone() {
             Some(t) => t,
-            None => return None,
+            None => return TrackMenuOut::None,
         };
         track.liked = live_liked(state, track.id, track.liked);
         let here = self.here.clone().unwrap_or(Route::Home);
@@ -230,6 +238,18 @@ impl TrackMenu {
                         first.insert(0, eq);
                     } else {
                         g.push(vec![eq]);
+                    }
+                }
+                if from_player && state.karaoke.available {
+                    let entry = MenuEntry {
+                        label: karaoke_in(state.prefs.resolved_locale()).title.to_owned(),
+                        icon: Some(Icon::GraphicEq),
+                        act: MenuItemAct::Karaoke,
+                    };
+                    if let Some(first) = g.first_mut() {
+                        first.insert(0, entry);
+                    } else {
+                        g.push(vec![entry]);
                     }
                 }
                 self.entries = Some(g.clone());
@@ -450,9 +470,14 @@ impl TrackMenu {
                 self.height.go(0.0, spring, now);
             }
             Some(Act::Item(a)) => {
-                nav = shell.apply(ctx, a, &track, &here, state, out);
+                nav = shell.apply(ctx, a, &track, &here, state, out).map_or(TrackMenuOut::None, TrackMenuOut::Nav);
                 self.open = false;
                 self.height.go(0.0, spring, now);
+            }
+            Some(Act::Karaoke) => {
+                self.open = false;
+                self.height.go(0.0, spring, now);
+                nav = TrackMenuOut::OpenKaraoke;
             }
             None => {}
         }
@@ -521,6 +546,7 @@ enum Act {
     Into(nikgob_view::PlaylistId),
     NewPlaylist,
     Item(TrackAct),
+    Karaoke,
 }
 
 fn body(
@@ -627,6 +653,7 @@ fn body(
                 if item(ui, ("item", gi, local_i), local_i, gn, e.icon.unwrap_or(Icon::MoreHoriz), &e.label) {
                     act = Some(match e.act {
                         MenuItemAct::SaveYoutube => Act::SaveYoutube,
+                        MenuItemAct::Karaoke => Act::Karaoke,
                         MenuItemAct::Track(a) => Act::Item(a),
                     });
                 }
@@ -753,7 +780,7 @@ mod tests {
         menu.entries = Some(vec![vec![]]);
         menu.close();
         let mut out = Vec::new();
-        assert!(menu.show(&Context::default(), &mut PhonePages::new(), &ViewState::default(), 0.0, &mut out).is_none());
+        assert!(matches!(menu.show(&Context::default(), &mut PhonePages::new(), &ViewState::default(), 0.0, &mut out), TrackMenuOut::None));
         assert!(menu.track.is_none() && menu.entries.is_none());
         assert!(out.is_empty());
     }

@@ -418,8 +418,20 @@ pub(super) fn track_pick(
         A::Dislike => out.push(stream_dislike(t, &super::marks(ctx))),
         A::Ban => out.push(Command::RecFeedback { target: nikgob_view::RecTarget::StreamArtist(t.artist.clone()), dislike: true }),
         // Only a library track has these.
-        A::AlsoOn | A::Apart | A::Speed | A::Equalizer | A::Better | A::PickRelease | A::ToMp3 | A::FindSong | A::WrongFile
-        | A::RefreshCover | A::Remove | A::Trash | A::Purge => {}
+        A::AlsoOn
+        | A::Apart
+        | A::Speed
+        | A::Equalizer
+        | A::Better
+        | A::PickRelease
+        | A::ToMp3
+        | A::FindSong
+        | A::WrongFile
+        | A::RefreshCover
+        | A::PrepareKaraoke
+        | A::Remove
+        | A::Trash
+        | A::Purge => {}
     }
     None
 }
@@ -1046,8 +1058,16 @@ fn album_page(
     // «Скачать» downloads without a like; once on its way, the button says
     // how far it is and opens «Хочу скачать».
     let si = nikgob_core::i18n::streams_ui();
-    let dl = r[2].clone().on_hover_text(if dl_can { si.album_to_wishlist } else { si.open_wishlist });
-    if dl.clicked() {
+    let dl = if all_local {
+        r[2].clone()
+    } else {
+        r[2].clone().on_hover_text(if dl_can {
+            si.album_to_wishlist
+        } else {
+            si.open_wishlist
+        })
+    };
+    if !all_local && dl.clicked() {
         if dl_can {
             out.push(Command::DownloadStreamAlbum(id.clone()));
         } else {

@@ -191,7 +191,7 @@ pub(crate) struct Aligned {
     pub(crate) hash: String,
     /// The recording spells it: this song's text.
     pub(crate) fits: bool,
-    pub(crate) timing: nikgob_align::fit::Timing,
+    pub(crate) timing: crate::align::Timing,
     /// Source line time − voice.
     pub(crate) offset: Duration,
     pub(crate) offset_early: bool,
@@ -207,7 +207,7 @@ pub(crate) struct Aligned {
 
 impl Aligned {
     pub(crate) fn from_row(row: &nikgob_library::AlignedLyrics) -> Option<(LyricsSource, Self)> {
-        use nikgob_align::fit::Timing;
+        use crate::align::Timing;
         let source = LyricsSource::from_key(&row.source)?;
         // A text that does not fit keeps its timing in the library (synced,
         // never made again) but is shown as before: as not fitting.
@@ -320,7 +320,7 @@ impl Text {
     /// no times). The second value says whether the line times are real.
     pub(crate) fn align_lines(&self) -> (Vec<LyricLine>, bool) {
         if self.lines.is_empty() {
-            (nikgob_align::fit::plain_lines(self.plain.as_deref().unwrap_or_default()), false)
+            (crate::align::plain_lines(self.plain.as_deref().unwrap_or_default()), false)
         } else {
             (self.lines.clone(), true)
         }
@@ -466,7 +466,7 @@ impl TrackLyrics {
     /// the made words; else a line text's own lines (moved, or the made
     /// lines of another version) and a plain text's made lines.
     pub(crate) fn shown(&self, source: LyricsSource) -> (Vec<LyricLine>, bool) {
-        use nikgob_align::fit::Timing;
+        use crate::align::Timing;
         let Some(text) = self.texts.get(&source) else { return (Vec::new(), false) };
         if source == LyricsSource::Recognized {
             return (text.lines.clone(), true);
@@ -685,7 +685,7 @@ impl TrackLyrics {
     /// times were another take's, so Genius is asked once too, and its text
     /// is there to pick in the source menu.
     fn chosen_moved(&self) -> bool {
-        use nikgob_align::fit::Timing;
+        use crate::align::Timing;
         self.chosen()
             .filter(|s| !matches!(s, LyricsSource::Recognized | LyricsSource::Genius))
             .and_then(|s| self.aligned(s))
@@ -702,7 +702,7 @@ impl TrackLyrics {
     /// re-recording that opens with a spoken line: «космоцветок», 2.14 s).
     /// Its words may be that take's too, so a plain text is worth a look.
     fn other_take(&self, source: LyricsSource) -> bool {
-        use nikgob_align::fit::Timing;
+        use crate::align::Timing;
         self.aligned(source).is_some_and(|a| a.fits && (a.timing == Timing::Elsewhere || (a.timing == Timing::Shifted && a.offset >= OTHER_TAKE)))
     }
 
@@ -1126,10 +1126,28 @@ impl Worker {
         if svc.lyrics_cache.get(&track).is_some_and(|t| !t.pending.is_empty() || t.embedding) { return }
         let view = tl.view(track);
         self.cache_lyrics(track, tl);
+        let mut old = None;
         self.publish(|s| {
-            if s.lyrics.track == Some(track) { s.lyrics = view; }
+            if s.lyrics.track == Some(track) {
+                old = Some(std::mem::replace(&mut s.lyrics, view));
+            }
         });
+        if let Some(old) = old {
+            self.drop_off_loop(old);
+        }
         self.embed_lyrics(track);
+    }
+
+    /// Publishes `view` as `state.lyrics`, dropping the replaced `LyricsView`
+    /// off the worker loop after releasing the `ViewState` write lock.
+    fn publish_lyrics_view(&mut self, view: v::LyricsView) {
+        let mut old = None;
+        self.publish(|s| {
+            old = Some(std::mem::replace(&mut s.lyrics, view));
+        });
+        if let Some(old) = old {
+            self.drop_off_loop(old);
+        }
     }
 
     /// Publishes already-cached/saved lyrics immediately while a local file's
@@ -1140,7 +1158,7 @@ impl Worker {
             && tl.cache_usable()
         {
             let view = tl.view(track);
-            self.publish(|s| s.lyrics = view);
+            self.publish_lyrics_view(view);
             return;
         }
         let genius = self.state.read().prefs.lyrics_genius;
@@ -1152,10 +1170,10 @@ impl Worker {
             tl.clip = self.clip_audio(track).is_some();
             tl.pending.clear();
             let view = tl.view(track);
-            self.publish(|s| s.lyrics = view);
+            self.publish_lyrics_view(view);
         } else {
             let loading = !self.effective_offline() || path.is_some();
-            self.publish(|s| s.lyrics = v::LyricsView { track: Some(track), loading, ..Default::default() });
+            self.publish_lyrics_view(v::LyricsView { track: Some(track), loading, ..Default::default() });
         }
     }
 
@@ -1314,7 +1332,7 @@ impl Worker {
             if !offline && !defer_online && self.state.read().prefs.lyrics_from_streams {
                 self.maybe_load_caption_languages(track);
             }
-            self.publish(|s| s.lyrics = view);
+            self.publish_lyrics_view(view);
             self.embed_lyrics(track);
             self.check_if_playing(track);
             return;
@@ -1351,7 +1369,7 @@ impl Worker {
             }
         }
         let view = self.import.as_ref().and_then(|s| s.lyrics_cache.get(&track)).unwrap_or(&tl).view(track);
-        self.publish(|s| s.lyrics = view);
+        self.publish_lyrics_view(view);
         self.embed_lyrics(track);
         self.check_if_playing(track);
     }

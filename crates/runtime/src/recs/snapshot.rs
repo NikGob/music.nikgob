@@ -5,6 +5,9 @@ use super::*;
 pub(super) struct BuildInput {
     pub(super) lib: Library,
     pub(super) index: SoundIndex,
+    /// Previous snapshot's `(index_sig, Arc<VectorIndex<TrackId>>)` so
+    /// unchanged rebuilds reuse the filtered index with zero clones.
+    pub(super) prev_index: Option<((u64, u64), Arc<VectorIndex<TrackId>>)>,
     pub(super) day: String,
     pub(super) locale: Locale,
     /// The home's epoch: «Миксы для тебя» are its.
@@ -47,9 +50,17 @@ pub(super) struct BuildInput {
 
 pub(super) fn build(input: BuildInput) -> Result<Built, String> {
     let started = Instant::now();
-    let (snap, tiles_input, index_len) =
-        read_parts(&input.lib, &input.index, input.now, input.utc_offset_min, &input.suggested, input.local_only, &input.extra)
-            .map(|(snap, tiles, len, _)| (snap, tiles, len))?;
+    let (snap, tiles_input, index_len) = read_parts_with_prev(
+        &input.lib,
+        &input.index,
+        input.prev_index.clone(),
+        input.now,
+        input.utc_offset_min,
+        &input.suggested,
+        input.local_only,
+        &input.extra,
+    )
+    .map(|(snap, tiles, len, _)| (snap, tiles, len))?;
     let home = build_home(&snap, &input, &tiles_input);
     log::info!(
         "recs: {} tracks, {} vectors, {} events in {:?}",
@@ -119,10 +130,37 @@ impl ReadExtra {
     }
 }
 
+/// Compact deterministic hash of a catalog's ordered track ids for checking
+/// whether a cached filtered `Arc<VectorIndex<TrackId>>` can be reused.
+fn catalog_hash(catalog: &Catalog) -> u64 {
+    const PRIME: u64 = 0x100_0000_01b3;
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for t in catalog.tracks() {
+        for &b in t.id.as_uuid().as_bytes() {
+            h = (h ^ u64::from(b)).wrapping_mul(PRIME);
+        }
+    }
+    h
+}
+
 /// [`read_snapshot`] and the history its model was built of.
 pub(super) fn read_parts(
     lib: &Library,
     index: &SoundIndex,
+    now: UnixMs,
+    utc_offset_min: i32,
+    suggested: &[suggest::Kept],
+    local_only: bool,
+    extra: &ReadExtra,
+) -> Result<(Snapshot, nikgob_recs::TilesInput, usize, TasteInput), String> {
+    read_parts_with_prev(lib, index, None, now, utc_offset_min, suggested, local_only, extra)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn read_parts_with_prev(
+    lib: &Library,
+    index: &SoundIndex,
+    prev_index: Option<((u64, u64), Arc<VectorIndex<TrackId>>)>,
     now: UnixMs,
     utc_offset_min: i32,
     suggested: &[suggest::Kept],
@@ -138,14 +176,23 @@ pub(super) fn read_parts(
         stage = Instant::now();
     };
     let rows = lib.rec_tracks().map_err(|e| err("tracks", e))?;
-    let mut events = lib.listening_events().map_err(|e| err("events", e))?;
+    let events_shared = lib.listening_events_shared().map_err(|e| err("events", e))?;
     let mut like_times = lib.liked_track_times().map_err(|e| err("likes", e))?;
     // One song on two albums is one recording: the copy standing for it
     // takes the other copies' plays and likes, and only it is picked.
     let spares = lib.recording_spares().unwrap_or_default();
     let in_library: HashSet<TrackId> = rows.iter().filter(|r| r.in_library).map(|r| r.id).collect();
     let spares: HashMap<TrackId, TrackId> = spares.into_iter().filter(|(_, canon)| in_library.contains(canon)).collect();
-    fold_recordings(&spares, &mut events, &mut like_times);
+    let events_owned: Option<Vec<nikgob_core::model::Event>> =
+        if !spares.is_empty() && events_shared.iter().any(|e| spares.contains_key(&e.track_id)) {
+            let mut owned = events_shared.as_ref().clone();
+            fold_recordings(&spares, &mut owned, &mut like_times);
+            Some(owned)
+        } else {
+            fold_recordings(&spares, &mut [], &mut like_times);
+            None
+        };
+    let events: &[nikgob_core::model::Event] = events_owned.as_deref().unwrap_or(events_shared.as_slice());
     let saved = lib.saved_tracks().map_err(|e| err("saved songs", e))?;
     let entries = lib.playlist_entry_times().map_err(|e| err("playlists", e))?;
     let feedback = lib.rec_dislikes().map_err(|e| err("feedback", e))?;
@@ -162,7 +209,7 @@ pub(super) fn read_parts(
         names.insert(*id, name.clone());
     }
     lap("rows", &mut stages);
-    let tiles_input = tiles::input(lib, &rows, &events, names.clone());
+    let tiles_input = tiles::input(lib, &rows, events, names.clone());
     lap("tiles", &mut stages);
     // The songs saved in a service's library that the library lacks: the
     // taste of their artists and seeds of the new music, no catalog track.
@@ -257,24 +304,29 @@ pub(super) fn read_parts(
     filter.known_ids = remote.into_iter().collect();
     // A song's versions are the song (an off vocal, a TV size: its work,
     // [`nikgob_recs::work_title`]): a service's version of a library song
-    // is no new music.
-    filter.known_songs = rows
-        .iter()
-        .filter(|r| r.in_library)
-        .flat_map(|r| [song_key(&r.title, &r.artist), song_key(&nikgob_recs::work_title(&r.title).0, &r.artist)])
-        .collect();
+    // is no new music. Stored as compact 64-bit hashes to avoid per-track
+    // String allocations at 50k+ scale.
+    filter.known_songs = HashSet::with_capacity(rows.len());
+    for r in rows.iter().filter(|r| r.in_library) {
+        let sk = song_key(&r.title, &r.artist);
+        filter.known_songs.insert(song_key_hash(&sk));
+        let (work, marked) = nikgob_recs::work_title(&r.title);
+        if marked {
+            filter.known_songs.insert(song_key_hash(&song_key(&work, &r.artist)));
+        }
+    }
     filter.known_artists = artist_keys.keys().cloned().collect();
     // A song the user keeps elsewhere is no new music, nor its artist.
     for r in &elsewhere {
-        filter.known_songs.insert(song_key(&r.title, &r.artist));
+        filter.insert_known_song(&song_key(&r.title, &r.artist));
         filter.known_ids.extend(lib.external_ids(nikgob_core::streaming::EntityKind::Track, *r.id.as_uuid()).unwrap_or_default());
     }
     filter.known_artists.extend(elsewhere_names.values().map(|n| artist_key(n)));
     let played: HashSet<TrackId> = events.iter().map(|e| e.track_id).collect();
-    let played_songs = played
+    let played_songs: HashSet<u64> = played
         .iter()
         .filter_map(|t| by_id.get(t))
-        .map(|r| song_key(&r.title, &r.artist))
+        .map(|r| song_key_hash(&song_key(&r.title, &r.artist)))
         .collect();
     let known_albums = releases.iter().map(|(t, a)| album_key(t, a)).collect();
 
@@ -288,10 +340,15 @@ pub(super) fn read_parts(
             artists: &k.artists,
         })
         .collect();
-    let mut by_song: HashMap<String, TrackId> = HashMap::new();
-    for r in rows.iter().filter(|r| r.in_library) {
-        by_song.entry(song_key(&r.title, &r.artist)).or_insert(r.id);
-    }
+    let by_song: HashMap<u64, TrackId> = if lists.is_empty() {
+        HashMap::new()
+    } else {
+        let mut map = HashMap::with_capacity(catalog.len());
+        for r in rows.iter().filter(|r| r.in_library) {
+            map.entry(song_key_hash(&song_key(&r.title, &r.artist))).or_insert(r.id);
+        }
+        map
+    };
     let matched = match_suggestions(
         &lists,
         |t| {
@@ -299,41 +356,44 @@ pub(super) fn read_parts(
                 .ok()
                 .flatten()
                 .filter(|id| catalog.position(*id).is_some())
-                .or_else(|| by_song.get(&stream_song_key(t)).copied())
+                .or_else(|| by_song.get(&song_key_hash(&stream_song_key(t))).copied())
         },
         |name| artist_keys.get(&artist_key(name)).copied(),
     );
     let suggested_new: Vec<(StreamTrack, f32)> =
         matched.unmatched.into_iter().filter(|(t, _)| is_new(&filter, t) && nikgob_recs::junk(t, None).is_none()).collect();
 
-    // The analysed previews of the new music found and the model's vectors
-    // of them (their tracks are not the catalog's: the snapshot's index
-    // drops them below).
-    // Take the snapshot once. Remote lookups below can block on SQLite.
-    let mut index = index.read().clone();
-    let (new_vectors, new_embeddings) = {
+    // Resolve preview remote ids before taking the shared index read lock so
+    // SQLite never blocks writers to `SoundIndex`.
+    let new_ids: Vec<(String, TrackId)> = extra
+        .new
+        .iter()
+        .filter_map(|t| Some((stream_song_key(t), lib.track_by_remote(&t.id).ok()??)))
+        .collect();
+    // Reuse the previous snapshot's filtered `Arc<VectorIndex>` whenever both
+    // the shared index revision and catalog ids are unchanged; otherwise clone
+    // only catalog rows with exact capacity in one pass.
+    let (index, index_sig, index_len, new_vectors, new_embeddings) = {
+        let guard = index.read();
+        let index_len = guard.len();
         let mut vectors: HashMap<String, nikgob_recs::Vector> = HashMap::new();
         let mut embeddings: HashMap<String, nikgob_recs::Compact> = HashMap::new();
-        for t in &extra.new {
-            let Some(id) = lib.track_by_remote(&t.id).ok().flatten() else { continue };
-            let Some(v) = index.get(id) else { continue };
-            let key = stream_song_key(t);
-            if let Some(c) = index.embedding(id) {
+        for (key, id) in new_ids {
+            let Some(v) = guard.get(id) else { continue };
+            if let Some(c) = guard.embedding(id) {
                 embeddings.insert(key.clone(), c);
             }
             vectors.insert(key, *v);
         }
-        (vectors, embeddings)
+        let sig = (guard.revision(), catalog_hash(&catalog));
+        let snap_index = match prev_index {
+            Some((prev_sig, prev_arc)) if prev_sig == sig => prev_arc,
+            _ => Arc::new(guard.clone_filtered(|id| catalog.position(id).is_some())),
+        };
+        (snap_index, sig, index_len, vectors, embeddings)
     };
-    // Vectors of tracks that are gone (or left the library) stay in the
-    // shared index until a restart; not in the snapshot.
-    let index_len = index.len();
-    let stale: Vec<TrackId> = index.iter().map(|(id, _)| id).filter(|id| catalog.position(*id).is_none()).collect();
-    for id in stale {
-        index.remove(id);
-    }
     lap("catalog", &mut stages);
-    let types = read_song_types(lib, &catalog, &index, &tiles_input, &names);
+    let types = read_song_types(lib, &catalog, index.as_ref(), &tiles_input, &names);
     lap("types", &mut stages);
     let cached: Option<Weights> = lib
         .cache_get(MODEL_KEY)
@@ -382,7 +442,7 @@ pub(super) fn read_parts(
     let mut model = UserModel::build(
         &catalog,
         &history,
-        ModelInput { index: &index, types: Some(&types), weights: cached, graph: (!similar.input.is_empty()).then_some(&similar.input) },
+        ModelInput { index: index.as_ref(), types: Some(&types), weights: cached, graph: (!similar.input.is_empty()).then_some(&similar.input) },
         now,
     );
     // The library's works by the keys new songs are known by, so the wave
@@ -434,7 +494,7 @@ pub(super) fn read_parts(
             tags.entry(*a).or_default().push((t.clone(), *w));
         }
         let mut genres: HashMap<ArtistId, u8> = tags.iter().filter_map(|(a, t)| Some((*a, nikgob_recs::mix_names::leading(t)?))).collect();
-        let untagged = style_families(&catalog, &index, &|a| tags.contains_key(&a), &genres);
+        let untagged = style_families(&catalog, index.as_ref(), &|a| tags.contains_key(&a), &genres);
         genres.extend(untagged);
         genres
     };
@@ -450,6 +510,7 @@ pub(super) fn read_parts(
         model,
         types,
         index,
+        index_sig,
         filter,
         artist_keys,
         known_albums,
@@ -458,7 +519,7 @@ pub(super) fn read_parts(
         local_only,
         worlds,
     };
-    snap.background = background_fit(&snap, &tiles_input, &events);
+    snap.background = background_fit(&snap, &tiles_input, events);
     Ok((snap, tiles_input, index_len, history))
 }
 
@@ -853,47 +914,104 @@ pub(crate) fn profile_lines(model: &UserModel, tiles: &nikgob_recs::TilesInput, 
 #[derive(Serialize, Deserialize)]
 struct SongTypesCache {
     rules: u32,
-    /// [`fingerprint`] of the inputs.
+    /// Full [`fingerprint`] of the inputs (including lyrics text).
     of: u64,
+    /// Pre-lyrics fingerprint of catalog metadata, sound vectors, sketches,
+    /// and embeddings; paired with [`Self::lyrics_stamp`] so cache hits skip
+    /// `Library::lyrics_samples()` completely.
+    #[serde(default)]
+    fast_of: Option<u64>,
+    /// [`Library::lyrics_stamp`] when cached.
+    #[serde(default)]
+    lyrics_stamp: Option<u64>,
     types: SongTypes,
 }
 
-/// A stable hash of everything the song types are told from.
+fn hash_bytes(mut h: u64, bytes: &[u8]) -> u64 {
+    const PRIME: u64 = 0x100_0000_01b3;
+    for b in bytes {
+        h = (h ^ u64::from(*b)).wrapping_mul(PRIME);
+    }
+    (h ^ 0xff).wrapping_mul(PRIME)
+}
+
+/// Fast pre-lyrics fingerprint over catalog tracks (in canonical `id` order),
+/// their facts, normalized sound vectors, sketches, and embeddings — zero
+/// lyrics bodies loaded and zero per-track `String` clones.
+fn fast_song_types_fingerprint(
+    catalog: &Catalog,
+    order: &[usize],
+    index: &VectorIndex<TrackId>,
+    norm: &nikgob_recs::Normalizer,
+    tiles: &nikgob_recs::TilesInput,
+    names: &HashMap<ArtistId, String>,
+) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let tracks = catalog.tracks();
+    for &idx in order {
+        let t = &tracks[idx];
+        let f = tiles.facts.get(&t.id);
+        let main = t.artists.first().copied();
+        let album = f.and_then(|f| f.album.as_deref());
+        let ost = album.and_then(nikgob_recs::tiles::franchise).is_some();
+        let synced_lyrics = f.is_some_and(|f| matches!(f.lyrics, nikgob_recs::LyricsKind::Synced | nikgob_recs::LyricsKind::Words));
+        h = hash_bytes(h, t.id.as_uuid().as_bytes());
+        h = hash_bytes(h, main.map(|a| *a.as_uuid().as_bytes()).unwrap_or_default().as_slice());
+        h = hash_bytes(h, main.and_then(|a| names.get(&a)).map_or("", String::as_str).as_bytes());
+        h = hash_bytes(h, f.map_or("", |f| f.title.as_str()).as_bytes());
+        h = hash_bytes(h, f.map_or("", |f| f.artist.as_str()).as_bytes());
+        h = hash_bytes(h, album.unwrap_or_default().as_bytes());
+        h = hash_bytes(h, &[u8::from(ost), u8::from(synced_lyrics)]);
+        if let Some(v) = index.get(t.id) {
+            for x in norm.z(v) {
+                h = hash_bytes(h, &x.to_le_bytes());
+            }
+        }
+        match index.sketch(t.id) {
+            Some(s) => h = hash_bytes(h, &s.to_bytes()),
+            None => h = hash_bytes(h, b"-"),
+        }
+        h = embedding_fingerprint(h, index.embedding(t.id).as_ref());
+    }
+    h
+}
+
+/// A stable hash of everything the song types are told from (zero heap
+/// allocations while hashing lyrics).
 fn fingerprint(inputs: &[SongInput]) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    let mut eat = |bytes: &[u8]| {
-        for b in bytes {
-            h = (h ^ u64::from(*b)).wrapping_mul(0x100_0000_01b3);
-        }
-        h = (h ^ 0xff).wrapping_mul(0x100_0000_01b3);
-    };
     for t in inputs {
-        eat(t.id.as_uuid().as_bytes());
-        eat(t.main_artist.map(|a| *a.as_uuid().as_bytes()).unwrap_or_default().as_slice());
-        eat(t.artist_name.as_bytes());
-        eat(t.title.as_bytes());
-        eat(t.credit.as_bytes());
-        eat(t.album.as_deref().unwrap_or_default().as_bytes());
-        eat(&[u8::from(t.ost), u8::from(t.synced_lyrics)]);
+        h = hash_bytes(h, t.id.as_uuid().as_bytes());
+        h = hash_bytes(h, t.main_artist.map(|a| *a.as_uuid().as_bytes()).unwrap_or_default().as_slice());
+        h = hash_bytes(h, t.artist_name.as_bytes());
+        h = hash_bytes(h, t.title.as_bytes());
+        h = hash_bytes(h, t.credit.as_bytes());
+        h = hash_bytes(h, t.album.as_deref().unwrap_or_default().as_bytes());
+        h = hash_bytes(h, &[u8::from(t.ost), u8::from(t.synced_lyrics)]);
         match &t.lyrics {
-            Some((flag, text)) => eat(format!("{flag}{text}").as_bytes()),
-            None => eat(b"-"),
+            Some((flag, text)) => {
+                h = hash_bytes(h, &[u8::from(*flag)]);
+                h = hash_bytes(h, text.as_bytes());
+            }
+            None => h = hash_bytes(h, b"-"),
         }
         if let Some(z) = &t.z {
             for x in z {
-                eat(&x.to_le_bytes());
+                h = hash_bytes(h, &x.to_le_bytes());
             }
         }
         match &t.sketch {
-            Some(s) => eat(&s.to_bytes()),
-            None => eat(b"-"),
+            Some(s) => h = hash_bytes(h, &s.to_bytes()),
+            None => h = hash_bytes(h, b"-"),
         }
     }
     h
 }
 
 /// The types of the catalog's tracks: kept in `recs.song_types` while
-/// their lyrics, sound, names and the rules are the same.
+/// their lyrics, sound, names and the rules are the same. Checks the cache
+/// via `(fast_of, lyrics_stamp)` BEFORE loading `lyrics_samples()` so cache
+/// hits never load or clone lyrics text bodies into RAM.
 fn read_song_types(
     lib: &Library,
     catalog: &Catalog,
@@ -901,54 +1019,89 @@ fn read_song_types(
     tiles: &nikgob_recs::TilesInput,
     names: &HashMap<ArtistId, String>,
 ) -> SongTypes {
-    let samples = lib.lyrics_samples().unwrap_or_else(|e| {
-        log::warn!("recs: lyrics for the song types: {e}");
-        Vec::new()
-    });
-    let lyrics: HashMap<TrackId, (bool, String)> = samples.into_iter().map(|s| (s.id, (s.instrumental, s.text))).collect();
+    let tracks = catalog.tracks();
+    let mut order: Vec<usize> = (0..tracks.len()).collect();
+    order.sort_by_key(|&i| tracks[i].id);
     let norm = index.normalizer();
-    let mut inputs: Vec<SongInput> = catalog
-        .tracks()
-        .iter()
-        .map(|t| {
-            let f = tiles.facts.get(&t.id);
-            let main = t.artists.first().copied();
-            let album = f.and_then(|f| f.album.clone());
-            SongInput {
-                id: t.id,
-                main_artist: main,
-                artist_name: main.and_then(|a| names.get(&a)).cloned().unwrap_or_default(),
-                title: f.map(|f| f.title.clone()).unwrap_or_default(),
-                credit: f.map(|f| f.artist.clone()).unwrap_or_default(),
-                ost: album.as_deref().and_then(nikgob_recs::tiles::franchise).is_some(),
-                album,
-                lyrics: lyrics.get(&t.id).cloned(),
-                synced_lyrics: f.is_some_and(|f| matches!(f.lyrics, nikgob_recs::LyricsKind::Synced | nikgob_recs::LyricsKind::Words)),
-                z: index.get(t.id).map(|v| norm.z(v)),
-                sketch: index.sketch(t.id).copied(),
-            }
-        })
-        .collect();
-    inputs.sort_by_key(|t| t.id);
-    // The model's vectors tell the voice too (their probe is trained on the
-    // library's labels and their mean): which tracks have one, and each
-    // vector whole, change the types.
-    let of = inputs.iter().fold(fingerprint(&inputs), |h, t| embedding_fingerprint(h, index.embedding(t.id).as_ref()));
+    let fast_of = fast_song_types_fingerprint(catalog, &order, index, &norm, tiles, names);
+    let lyrics_stamp = lib.lyrics_stamp().ok();
     let cached: Option<SongTypesCache> = lib
         .cache_get(SONG_TYPES_KEY)
         .ok()
         .flatten()
         .and_then(|(_, json)| serde_json::from_str(&json).ok())
-        .filter(|c: &SongTypesCache| c.rules == SONGTYPE_RULES && c.of == of);
-    if let Some(c) = cached {
+        .filter(|c: &SongTypesCache| c.rules == SONGTYPE_RULES);
+    // Fast cache hit: neither catalog/sound nor any lyrics row changed — skip
+    // loading `lyrics_samples()` completely (saves 100-420 MiB at 50k scale).
+    let fast_hit = cached
+        .as_ref()
+        .is_some_and(|c| c.fast_of == Some(fast_of) && lyrics_stamp.is_some() && c.lyrics_stamp == lyrics_stamp);
+    if fast_hit {
+        return cached.expect("checked Some above").types;
+    }
+    let samples = lib.lyrics_samples().unwrap_or_else(|e| {
+        log::warn!("recs: lyrics for the song types: {e}");
+        Vec::new()
+    });
+    let mut lyrics: HashMap<TrackId, (bool, String)> =
+        samples.into_iter().map(|s| (s.id, (s.instrumental, s.text))).collect();
+    let inputs = build_song_inputs(tracks, &order, index, &norm, tiles, names, &mut lyrics);
+    drop(lyrics);
+    let of = inputs.iter().fold(fingerprint(&inputs), |h, t| embedding_fingerprint(h, index.embedding(t.id).as_ref()));
+    // Legacy cache entry (missing `fast_of`/`lyrics_stamp`) or an unrelated
+    // lyrics row changed: upgrade cache metadata without recomputing types.
+    if let Some(mut c) = cached.filter(|c| c.of == of) {
+        drop(inputs);
+        c.fast_of = Some(fast_of);
+        c.lyrics_stamp = lyrics_stamp;
+        if let Ok(json) = serde_json::to_string(&c)
+            && let Err(e) = lib.cache_put(SONG_TYPES_KEY, now_ms(), &json)
+        {
+            log::warn!("recs: cannot keep the song types: {e}");
+        }
         return c.types;
     }
     let types = nikgob_recs::song_types_with(&inputs, &|id| index.embedding(id));
-    let cache = SongTypesCache { rules: SONGTYPE_RULES, of, types };
+    drop(inputs);
+    let cache = SongTypesCache { rules: SONGTYPE_RULES, of, fast_of: Some(fast_of), lyrics_stamp, types };
     if let Ok(json) = serde_json::to_string(&cache)
         && let Err(e) = lib.cache_put(SONG_TYPES_KEY, now_ms(), &json)
     {
         log::warn!("recs: cannot keep the song types: {e}");
     }
     cache.types
+}
+
+/// Builds canonical-order [`SongInput`]s, moving lyrics strings out of `lyrics`
+/// via `HashMap::remove` (zero per-track lyrics clones).
+fn build_song_inputs(
+    tracks: &[TrackInfo],
+    order: &[usize],
+    index: &VectorIndex<TrackId>,
+    norm: &nikgob_recs::Normalizer,
+    tiles: &nikgob_recs::TilesInput,
+    names: &HashMap<ArtistId, String>,
+    lyrics: &mut HashMap<TrackId, (bool, String)>,
+) -> Vec<SongInput> {
+    let mut inputs = Vec::with_capacity(order.len());
+    for &idx in order {
+        let t = &tracks[idx];
+        let f = tiles.facts.get(&t.id);
+        let main = t.artists.first().copied();
+        let album = f.and_then(|f| f.album.clone());
+        inputs.push(SongInput {
+            id: t.id,
+            main_artist: main,
+            artist_name: main.and_then(|a| names.get(&a)).cloned().unwrap_or_default(),
+            title: f.map(|f| f.title.clone()).unwrap_or_default(),
+            credit: f.map(|f| f.artist.clone()).unwrap_or_default(),
+            ost: album.as_deref().and_then(nikgob_recs::tiles::franchise).is_some(),
+            album,
+            lyrics: lyrics.remove(&t.id),
+            synced_lyrics: f.is_some_and(|f| matches!(f.lyrics, nikgob_recs::LyricsKind::Synced | nikgob_recs::LyricsKind::Words)),
+            z: index.get(t.id).map(|v| norm.z(v)),
+            sketch: index.sketch(t.id).copied(),
+        });
+    }
+    inputs
 }

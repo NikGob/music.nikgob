@@ -14,11 +14,16 @@ pub(crate) const IOS_CLIENT_ID: &str = "58bd3c95768941ea9eb4350aaa033eb3";
 pub const OS: &str = std::env::consts::OS;
 
 // valid versions for some os:
-// 'android': 30
+// 'android': 14
 // 'ios': 17
-/// See [sysinfo::System::os_version]
 pub fn os_version() -> String {
-    sysinfo::System::os_version().unwrap_or("0".into())
+    match OS {
+        "android" => "14".into(),
+        "ios" => "17".into(),
+        "macos" => "14.0".into(),
+        "windows" => "10".into(),
+        _ => "0".into(),
+    }
 }
 
 #[derive(Clone, Debug)]

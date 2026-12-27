@@ -1,21 +1,12 @@
 import type { Handle } from '@sveltejs/kit';
 import { detectServerLocale, LOCALE_COOKIE } from '$lib/i18n';
 import { buildPairCsp } from '$lib/mesh-pair';
+import { extractClientIp } from '$lib/server/client-ip';
 
 const isDev = Boolean((import.meta as { env?: { DEV?: boolean } }).env?.DEV);
 
 export const handle: Handle = async ({ event, resolve }) => {
-	const cfIp = event.request.headers.get('cf-connecting-ip')?.trim();
-	const fwd = event.request.headers.get('x-forwarded-for')?.split(',')[0]?.trim();
-	let ip = cfIp || fwd || '';
-	if (!ip) {
-		try {
-			ip = event.getClientAddress();
-		} catch {
-			ip = 'unknown';
-		}
-	}
-	event.locals.clientIp = ip;
+	event.locals.clientIp = extractClientIp(event);
 
 	const locale = detectServerLocale({
 		queryLang: event.url.searchParams.get('lang'),

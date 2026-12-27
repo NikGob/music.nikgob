@@ -17,15 +17,16 @@
 //!    atomically to `settings.toml` (superseding older same-device Guest tokens);
 //!    on failure or cancellation simply drop the in-memory pending token.
 
-use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use nikgob_core::i18n::{Locale, mesh_in};
 use nikgob_core::settings::{ApiAccess, ApiActor, ApiPreset, ApiSettings, ApiTokenRecord};
-use nikgob_view::{ApiNewToken, ApiTokenView, MeshKind, MeshScope, MeshView, TvPairStatus, ViewState};
+use nikgob_view::{ApiNewToken, ApiTokenView, ApiView, Command, MeshKind, MeshScope, MeshView, TvPairStatus, ViewState};
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::{Later, Worker};
 
@@ -35,14 +36,44 @@ const RELAY_TIMEOUT: Duration = Duration::from_secs(10);
 const API_BIND_WAIT: Duration = Duration::from_secs(3);
 /// Poll cadence while waiting for `nikgob-api` to report its listening socket.
 const API_BIND_POLL: Duration = Duration::from_millis(50);
+/// Default Hashcash SHA-256 leading-zero-bit difficulty for `POST /api/tv-pair/approve`.
+const TV_PAIR_POW_BITS: u32 = 16;
+/// Maximum Hashcash PoW difficulty we will solve on a single server-requested retry.
+const MAX_TV_PAIR_POW_RETRY_BITS: u32 = 22;
+
+fn is_loopback_http_url(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("http://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return false;
+    }
+    let host = if let Some(after) = authority.strip_prefix('[') {
+        let Some((inside, _)) = after.split_once(']') else {
+            return false;
+        };
+        inside
+    } else {
+        authority.split(':').next().unwrap_or("")
+    };
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<IpAddr>()
+            .is_ok_and(|ip| ip.to_canonical().is_loopback())
+}
+
+fn is_allowed_relay_base(url: &str) -> bool {
+    url.starts_with("https://") || is_loopback_http_url(url)
+}
 
 /// Default relay base URL (matches `streams::share::DEFAULT_SHARE_API`, overridable
-/// via `NIKGOB_TV_PAIR_API` for local testing).
+/// via `NIKGOB_TV_PAIR_API` for HTTPS or loopback local testing).
 pub(crate) fn relay_api_base() -> String {
     std::env::var("NIKGOB_TV_PAIR_API")
         .ok()
         .map(|s| s.trim().trim_end_matches('/').to_owned())
-        .filter(|s| s.starts_with("https://") || s.starts_with("http://"))
+        .filter(|s| is_allowed_relay_base(s))
         .unwrap_or_else(|| crate::streams::DEFAULT_SHARE_API.to_owned())
 }
 
@@ -61,7 +92,9 @@ pub(crate) fn normalize_code(raw: &str) -> Option<String> {
 }
 
 /// Validates an optional explicit target host URL (`http://...` or `https://...`),
-/// rejecting loopback/unspecified addresses, control characters, and overlong URLs.
+/// rejecting loopback/unspecified/link-local/multicast/CGNAT/benchmark addresses
+/// (including IPv4-mapped IPv6 via `IpAddr::to_canonical()`), userinfo (`@`),
+/// control characters, and overlong URLs (`SEC-03` / `SEC-13`).
 pub(crate) fn validate_target_host(raw: &str) -> Option<String> {
     let trimmed = raw.trim().trim_end_matches('/');
     if trimmed.is_empty() || trimmed.len() > 256 {
@@ -73,29 +106,60 @@ pub(crate) fn validate_target_host(raw: &str) -> Option<String> {
     let rest = trimmed
         .strip_prefix("http://")
         .or_else(|| trimmed.strip_prefix("https://"))?;
-    let authority = rest.split('/').next()?;
-    if authority.is_empty() {
+    let authority = rest.split(['/', '?', '#']).next()?;
+    if authority.is_empty() || authority.contains('@') {
         return None;
     }
-    let host_only = if let Some(after_open) = authority.strip_prefix('[') {
-        after_open.split(']').next()?
+    let (host_only, port_str) = if let Some(after_open) = authority.strip_prefix('[') {
+        let (inside, after_close) = after_open.split_once(']')?;
+        if inside.is_empty() || inside.contains('[') || inside.contains(']') {
+            return None;
+        }
+        let port = if after_close.is_empty() {
+            None
+        } else {
+            Some(after_close.strip_prefix(':')?)
+        };
+        (inside, port)
     } else {
-        authority.split(':').next()?
+        if authority.contains('[') || authority.contains(']') {
+            return None;
+        }
+        match authority.split_once(':') {
+            Some((h, p)) => (h, Some(p)),
+            None => (authority, None),
+        }
     };
-    if host_only.is_empty()
-        || host_only.eq_ignore_ascii_case("localhost")
-        || host_only == "127.0.0.1"
-        || host_only == "0.0.0.0"
-        || host_only == "::1"
+    if let Some(port) = port_str
+        && (port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) || !port.parse::<u16>().is_ok_and(|p| p > 0))
     {
         return None;
     }
-    if let Ok(ip) = host_only.parse::<Ipv4Addr>()
-        && !is_usable_lan_ipv4(ip)
-    {
+    if host_only.is_empty() || host_only.eq_ignore_ascii_case("localhost") || host_only.ends_with(".localhost") {
+        return None;
+    }
+    if let Ok(ip) = host_only.parse::<IpAddr>() {
+        if !is_usable_lan_ip(ip) {
+            return None;
+        }
+    } else if authority.starts_with('[') {
+        // Bracketed authority MUST be a valid IPv6 literal.
         return None;
     }
     Some(trimmed.to_owned())
+}
+
+fn is_usable_lan_ip(ip: IpAddr) -> bool {
+    match ip.to_canonical() {
+        IpAddr::V4(v4) => is_usable_lan_ipv4(v4),
+        IpAddr::V6(v6) => is_usable_lan_ipv6(v6),
+    }
+}
+
+fn is_usable_lan_ipv6(ip: Ipv6Addr) -> bool {
+    let s0 = ip.segments()[0];
+    let is_link_local = (s0 & 0xffc0) == 0xfe80;
+    !ip.is_loopback() && !ip.is_unspecified() && !ip.is_multicast() && !is_link_local
 }
 
 fn is_usable_lan_ipv4(ip: Ipv4Addr) -> bool {
@@ -517,7 +581,59 @@ impl RelayError {
 
 fn build_http_client() -> Result<reqwest::Client, reqwest::Error> {
     let _ = rustls::crypto::ring::default_provider().install_default();
-    reqwest::Client::builder().timeout(RELAY_TIMEOUT).build()
+    reqwest::Client::builder()
+        .timeout(RELAY_TIMEOUT)
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+}
+
+fn hex_lower(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn count_leading_zero_bits(bytes: &[u8]) -> u32 {
+    let mut bits = 0u32;
+    for &b in bytes {
+        if b == 0 {
+            bits += 8;
+        } else {
+            bits += b.leading_zeros();
+            break;
+        }
+    }
+    bits
+}
+
+/// Computes a Hashcash v1 `X-Share-PoW` header (`v1:<ts>:<bits>:<nonce>`) bound
+/// to the raw request `body` bytes (matching `share-api/src/pow.ts`).
+pub(crate) fn solve_tv_pair_pow(body: &[u8], bits: u32, timestamp_sec: u64) -> String {
+    let body_hash = hex_lower(&Sha256::digest(body));
+    let prefix = format!("nikgob-pow:v1:{timestamp_sec}:{bits}:{body_hash}:");
+    let mut base = Sha256::new();
+    base.update(prefix.as_bytes());
+    let mut nonce = 0u64;
+    loop {
+        let nonce_str = format!("{nonce:x}");
+        let mut h = base.clone();
+        h.update(nonce_str.as_bytes());
+        let digest = h.finalize();
+        if count_leading_zero_bits(&digest) >= bits {
+            return format!("v1:{timestamp_sec}:{bits}:{nonce_str}");
+        }
+        nonce = nonce.wrapping_add(1);
+    }
+}
+
+#[derive(Deserialize)]
+struct PowChallengeBody {
+    pow_bits: Option<u32>,
+    error: Option<String>,
 }
 
 pub(crate) async fn fetch_pair_info(
@@ -554,19 +670,88 @@ pub(crate) async fn post_pair_approve(
     payload: &ApprovePayload,
 ) -> Result<(), RelayError> {
     let url = format!("{}/api/tv-pair/approve", api_base.trim_end_matches('/'));
-    let resp = client.post(&url).json(payload).send().await.map_err(|e| {
-        log::warn!("tv_pair: approve request failed: {e}");
+    let body_bytes = serde_json::to_vec(payload).map_err(|e| {
+        log::warn!("tv_pair: approve serialize failed: {e}");
         RelayError::Network
     })?;
-    let status = resp.status();
-    if status == reqwest::StatusCode::NOT_FOUND {
-        return Err(RelayError::NotFound);
-    }
-    if !status.is_success() {
+
+    let mut bits = TV_PAIR_POW_BITS;
+    let mut retried_pow = false;
+    loop {
+        let now_sec = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let pow_input = body_bytes.clone();
+        let pow_header = tokio::task::spawn_blocking(move || solve_tv_pair_pow(&pow_input, bits, now_sec))
+            .await
+            .map_err(|_| RelayError::Network)?;
+
+        let resp = client
+            .post(&url)
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .header("X-Share-PoW", pow_header)
+            .body(body_bytes.clone())
+            .send()
+            .await
+            .map_err(|e| {
+                log::warn!("tv_pair: approve request failed: {e}");
+                RelayError::Network
+            })?;
+        let status = resp.status();
+        if status.is_success() {
+            return Ok(());
+        }
+        if status == reqwest::StatusCode::NOT_FOUND {
+            return Err(RelayError::NotFound);
+        }
+        if status == reqwest::StatusCode::FORBIDDEN && !retried_pow {
+            let parsed = resp.json::<PowChallengeBody>().await.ok();
+            if let Some(need_bits) = parsed.as_ref().and_then(|b| b.pow_bits)
+                && need_bits > bits
+                && need_bits <= MAX_TV_PAIR_POW_RETRY_BITS
+            {
+                bits = need_bits;
+                retried_pow = true;
+                continue;
+            }
+            let detail = parsed
+                .and_then(|b| b.error)
+                .map(|s| s.trim().to_owned())
+                .unwrap_or_default();
+            return Err(RelayError::Server(status.as_u16(), detail));
+        }
         let detail = extract_error_detail(resp).await;
         return Err(RelayError::Server(status.as_u16(), detail));
     }
-    Ok(())
+}
+
+/// True when the local API is already configured to accept home-network
+/// connections (not disabled and not restricted to loopback).
+pub(crate) fn api_exposes_lan(api: &ApiView) -> bool {
+    if !api.enabled {
+        return false;
+    }
+    let addr = api.address.trim();
+    if addr.is_empty() {
+        api.access == ApiAccess::Network
+    } else {
+        !addr.eq_ignore_ascii_case("localhost")
+            && addr != "127.0.0.1"
+            && addr != "::1"
+            && addr
+                .trim_start_matches('[')
+                .trim_end_matches(']')
+                .parse::<IpAddr>()
+                .ok()
+                .is_none_or(|ip| !ip.to_canonical().is_loopback())
+    }
+}
+
+fn lan_api_confirmation_message(loc: Locale) -> String {
+    match loc {
+        Locale::Ru => "Для подключения ТВ сначала явно включите локальный API для домашней сети (0.0.0.0) в Настройках → Сеть → API и MCP — это откроет локальный API для устройств в вашей Wi‑Fi сети.".to_owned(),
+        _ => "To connect a TV, explicitly enable the Local API for the home network (0.0.0.0) in Settings → Network → API & MCP first — this exposes the local API on your LAN.".to_owned(),
+    }
 }
 
 async fn extract_error_detail(resp: reqwest::Response) -> String {
@@ -762,39 +947,38 @@ impl Worker {
         let m = mesh_in(loc);
         let device_name = sanitize_tv_device_name(info.device.as_deref());
 
-        // Enable LAN API in settings.toml WITHOUT persisting the unapproved
-        // TV token yet; the token stays strictly in memory until relay approval.
-        if let Err(why) = self.api_save(move |a| {
-            let mut changed = false;
-            if !a.enabled {
-                a.enabled = true;
-                changed = true;
-            }
-            let trimmed_addr = a.address.trim();
-            if trimmed_addr == "127.0.0.1"
-                || trimmed_addr == "::1"
-                || trimmed_addr.eq_ignore_ascii_case("localhost")
-            {
-                a.address.clear();
-                changed = true;
-            }
-            if a.address.trim().is_empty() && a.access == ApiAccess::Local {
-                a.access = ApiAccess::Network;
-                changed = true;
-            }
-            changed
-        }) {
-            self.tv_pair_fail(why.to_owned());
+        // SEC-03: Never silently flip a disabled or loopback-only Owner API onto
+        // 0.0.0.0 (`ApiAccess::Network`) — require explicit user confirmation first.
+        let (api_view, explicit_addr, api_port, mesh_snapshot) = {
+            let st = self.state.read();
+            (st.api.clone(), st.api.address.clone(), st.api.port, st.mesh.clone())
+        };
+        if api_view.configurable && !api_exposes_lan(&api_view) {
+            let msg = lan_api_confirmation_message(loc);
+            let action = if api_view.enabled && api_view.address.trim().is_empty() {
+                let label = match loc {
+                    Locale::Ru => "Включить в сети (0.0.0.0)".to_owned(),
+                    _ => "Enable on LAN (0.0.0.0)".to_owned(),
+                };
+                Some((label, Command::SetApiAccess(ApiAccess::Network)))
+            } else if !api_view.enabled && api_view.access == ApiAccess::Network && api_view.address.trim().is_empty() {
+                let label = match loc {
+                    Locale::Ru => "Включить API".to_owned(),
+                    _ => "Enable API".to_owned(),
+                };
+                Some((label, Command::SetApiEnabled(true)))
+            } else {
+                None
+            };
+            let toast_msg = msg.clone();
+            self.publish(move |s| s.tv_pair.status = TvPairStatus::Error(msg));
+            self.toast_err(toast_msg, action);
             return;
         }
 
-        // Clear any stale bind error before waiting for the API server to rebind on LAN.
+        // Clear any stale bind error before waiting for the API server on LAN.
         self.publish(|s| s.api.error = None);
 
-        let (explicit_addr, api_port, mesh_snapshot) = {
-            let st = self.state.read();
-            (st.api.address.clone(), st.api.port, st.mesh.clone())
-        };
         let self_ip = detect_lan_ipv4(&explicit_addr, mesh_snapshot.this.addr.as_deref());
         let mut ring_hosts = collect_ring_hosts(&mesh_snapshot, self_ip, api_port, loc);
         if let Some(explicit) = validated_host {
@@ -926,7 +1110,7 @@ impl Worker {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use wiremock::matchers::{body_json, method, path, query_param};
+    use wiremock::matchers::{body_json, header_exists, method, path, query_param};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     #[test]
@@ -951,13 +1135,62 @@ mod tests {
             validate_target_host("https://music-lan.home:47210").as_deref(),
             Some("https://music-lan.home:47210")
         );
+        assert_eq!(
+            validate_target_host("http://[fd00::1]:47210").as_deref(),
+            Some("http://[fd00::1]:47210")
+        );
         assert_eq!(validate_target_host("http://127.0.0.1:47210"), None);
         assert_eq!(validate_target_host("http://localhost:47210"), None);
         assert_eq!(validate_target_host("http://0.0.0.0:47210"), None);
         assert_eq!(validate_target_host("http://[::1]:47210"), None);
+        assert_eq!(validate_target_host("http://[0:0:0:0:0:0:0:1]:47210"), None);
+        assert_eq!(validate_target_host("http://[::ffff:127.0.0.1]:47210"), None);
+        assert_eq!(validate_target_host("http://[::]:47210"), None);
+        assert_eq!(validate_target_host("http://[fe80::1]:47210"), None);
+        assert_eq!(validate_target_host("http://[ff02::1]:47210"), None);
+        assert_eq!(validate_target_host("http://[::ffff:100.64.0.1]:47210"), None);
+        assert_eq!(validate_target_host("http://[::ffff:198.18.0.1]:47210"), None);
+        assert_eq!(validate_target_host("http://user@192.168.0.10:47210"), None);
         assert_eq!(validate_target_host("ftp://192.168.0.10:21"), None);
         assert_eq!(validate_target_host("http://192.168.0.10:47210\nEvil"), None);
         assert_eq!(validate_target_host(""), None);
+
+        assert!(is_allowed_relay_base("https://music-api.nikgob.com"));
+        assert!(is_allowed_relay_base("http://127.0.0.1:4800"));
+        assert!(is_allowed_relay_base("http://localhost:4800"));
+        assert!(is_allowed_relay_base("http://[::1]:4800"));
+        assert!(!is_allowed_relay_base("http://evil.example"));
+    }
+
+    #[test]
+    fn api_exposes_lan_requires_explicit_network_or_non_loopback_address() {
+        let mut api = ApiView::default();
+        assert!(!api_exposes_lan(&api), "disabled api does not expose LAN");
+        api.enabled = true;
+        api.access = ApiAccess::Local;
+        assert!(!api_exposes_lan(&api), "loopback-only api does not expose LAN");
+        api.access = ApiAccess::Network;
+        assert!(api_exposes_lan(&api), "enabled Network api exposes LAN");
+        api.address = "127.0.0.1".into();
+        assert!(!api_exposes_lan(&api), "explicit loopback address overrides Network");
+        api.address = "[::ffff:127.0.0.1]".into();
+        assert!(!api_exposes_lan(&api), "mapped IPv6 loopback does not expose LAN");
+        api.address = "192.168.0.50".into();
+        assert!(api_exposes_lan(&api));
+    }
+
+    #[test]
+    fn tv_pair_pow_produces_valid_hashcash_v1_header() {
+        let body = br#"{"code":"482917"}"#;
+        let hdr = solve_tv_pair_pow(body, 12, 1_700_000_000);
+        let parts: Vec<&str> = hdr.split(':').collect();
+        assert_eq!(parts.len(), 4);
+        assert_eq!(parts[0], "v1");
+        assert_eq!(parts[1], "1700000000");
+        assert_eq!(parts[2], "12");
+        let body_hash = hex_lower(&Sha256::digest(body));
+        let digest = Sha256::digest(format!("nikgob-pow:v1:1700000000:12:{body_hash}:{}", parts[3]).as_bytes());
+        assert!(count_leading_zero_bits(&digest) >= 12);
     }
 
     #[test]
@@ -1057,12 +1290,34 @@ mod tests {
 
         Mock::given(method("POST"))
             .and(path("/api/tv-pair/approve"))
+            .and(header_exists("x-share-pow"))
             .and(body_json(&payload))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({ "ok": true })))
             .mount(&server)
             .await;
 
         post_pair_approve(&client, &server.uri(), &payload).await.unwrap();
+
+        // 403 pow_bits challenge retries once at the requested difficulty.
+        let retry_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api/tv-pair/approve"))
+            .and(header_exists("x-share-pow"))
+            .respond_with(ResponseTemplate::new(403).set_body_json(serde_json::json!({
+                "error": "Higher PoW difficulty required",
+                "pow_bits": 17
+            })))
+            .up_to_n_times(1)
+            .mount(&retry_server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/api/tv-pair/approve"))
+            .and(header_exists("x-share-pow"))
+            .and(body_json(&payload))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({ "ok": true })))
+            .mount(&retry_server)
+            .await;
+        post_pair_approve(&client, &retry_server.uri(), &payload).await.unwrap();
 
         Mock::given(method("GET"))
             .and(path("/api/tv-pair/info"))

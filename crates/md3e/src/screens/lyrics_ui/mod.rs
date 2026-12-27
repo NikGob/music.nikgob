@@ -522,6 +522,8 @@ fn stage_label(stage: AlignStage, bytes: Option<(u64, u64)>) -> String {
 const HEIGHT: f32 = 32.0;
 const ICON: f32 = 18.0;
 const SLOT: f32 = ICON + 8.0;
+const KARAOKE_GAP: f32 = 10.0;
+const STACK_GAP: f32 = 8.0;
 
 /// What sits before the label.
 #[derive(Clone, Copy, PartialEq)]
@@ -529,6 +531,49 @@ enum Lead {
     None,
     Progress(f32),
     Error,
+}
+
+fn chip_target_width(ui: &Ui, control_id: Id, state: &ViewState) -> f32 {
+    let ctx = ui.ctx();
+    let s = Theme::get(ctx).scheme;
+    let (label, lead) = match (busy(state), failed(state)) {
+        (Some(b), _) => (b.label, Lead::Progress(b.fraction)),
+        (None, Some(e)) => (e.to_owned(), Lead::Error),
+        _ => (chip_label(&state.lyrics), Lead::None),
+    };
+    let content = if lead == Lead::Error {
+        s.error
+    } else {
+        s.on_secondary_container
+    };
+    let galley = crate::typography::layout(
+        ui.painter(),
+        TypeRole::LabelLarge.style().job(label, content),
+    );
+    let slot = anim::peek_f32(ctx, control_id.with("slot"))
+        .unwrap_or(if lead == Lead::None { 0.0 } else { SLOT })
+        .max(0.0);
+    let slot_k = (slot / SLOT).clamp(0.0, 1.0);
+    let left = 12.0 - 4.0 * slot_k;
+    left + slot + galley.size().x + 4.0 + ICON + 10.0
+}
+
+/// Height reserved for the lyrics control row (`32 dp` normally, `40 dp` with
+/// an inline wide karaoke pill, or two stacked rows when an active karaoke pill
+/// needs its own line on a narrow view).
+pub(crate) fn control_height(ui: &Ui, avail_w: f32, state: &ViewState) -> f32 {
+    if !state.karaoke.available {
+        return HEIGHT;
+    }
+    let child_id = ui.id().with("lyrics-control-edge");
+    let prev_kw = super::karaoke_ui::lyrics_control_peek_width(ui.ctx(), child_id);
+    let karaoke_h = super::karaoke_ui::lyrics_pill_height(avail_w, state, prev_kw);
+    let lyrics_w = chip_target_width(ui, child_id.with("lyrics-control"), state);
+    if super::karaoke_ui::lyrics_control_stacked(avail_w, lyrics_w, KARAOKE_GAP, state, prev_kw) {
+        HEIGHT + STACK_GAP + karaoke_h
+    } else {
+        HEIGHT.max(karaoke_h)
+    }
 }
 
 /// The control: a tonal extra-small button in a row as wide as `ui`, on its
@@ -554,17 +599,63 @@ pub(crate) fn chip(ui: &mut Ui, state: &ViewState, open: f32, at: Option<f32>, o
     let left = 12.0 - 4.0 * slot_k;
     let target_w = left + slot + galley.size().x + 4.0 + ICON + 10.0;
     let w = anim::f32(&ctx, id.with("w"), target_w, motion.fast_spatial).max(HEIGHT);
-    let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), HEIGHT), Sense::hover());
+    let avail_w = ui.available_width().max(HEIGHT);
+    let prev_kw = super::karaoke_ui::lyrics_control_peek_width(&ctx, ui.id());
+    let karaoke_h = super::karaoke_ui::lyrics_pill_height(avail_w, state, prev_kw);
+    let stacked =
+        super::karaoke_ui::lyrics_control_stacked(avail_w, target_w, KARAOKE_GAP, state, prev_kw);
+    let max_kw = if stacked {
+        avail_w
+    } else {
+        (avail_w - w - KARAOKE_GAP).max(0.0)
+    };
+    let karaoke_w = super::karaoke_ui::lyrics_control_width(ui, state, avail_w, max_kw);
+    let inline_karaoke = !stacked && karaoke_w > 0.0;
+    let chip_w = w.min(avail_w);
+    let total_w = if inline_karaoke {
+        (chip_w + KARAOKE_GAP + karaoke_w).min(avail_w)
+    } else {
+        chip_w
+    };
+    let stacked_now = stacked && karaoke_w > 0.0;
+    let top_h = if inline_karaoke {
+        HEIGHT.max(karaoke_h)
+    } else {
+        HEIGHT
+    };
+    let row_h = if stacked_now {
+        HEIGHT + STACK_GAP + karaoke_h
+    } else {
+        top_h
+    };
+    let (row, _) = ui.allocate_exact_size(vec2(avail_w, row_h), Sense::hover());
+    let top_row = Rect::from_min_size(row.min, vec2(row.width(), top_h));
     let visual = match at {
         Some(x) => {
             let x = anim::f32(&ctx, id.with("x"), x, motion.default_spatial);
-            let x = x.min(row.right() - w).max(row.left());
-            Rect::from_min_size(pos2(x, row.center().y - HEIGHT * 0.5), vec2(w, HEIGHT))
+            let x = x.min(top_row.right() - total_w).max(top_row.left());
+            Rect::from_min_size(
+                pos2(x, top_row.center().y - HEIGHT * 0.5),
+                vec2(chip_w, HEIGHT),
+            )
         }
-        None => Rect::from_center_size(row.center(), vec2(w, HEIGHT)),
+        None => {
+            let x = (top_row.center().x - total_w * 0.5).max(top_row.left());
+            Rect::from_min_size(
+                pos2(x, top_row.center().y - HEIGHT * 0.5),
+                vec2(chip_w, HEIGHT),
+            )
+        }
     };
+    let hit = Rect::from_min_max(
+        pos2(visual.left(), visual.top() - 8.0),
+        pos2(
+            visual.right(),
+            visual.bottom() + if stacked_now { 2.0 } else { 8.0 },
+        ),
+    );
     let response = ui
-        .interact(visual.expand2(vec2(0.0, 8.0)), id, Sense::click())
+        .interact(hit, id, Sense::click())
         .on_hover_cursor(egui::CursorIcon::PointingHand);
     ctx.data_mut(|d| d.insert_temp(Id::new(LAST), (id, visual)));
     if response.clicked() && lead == Lead::Error {
@@ -626,6 +717,25 @@ pub(crate) fn chip(ui: &mut Ui, state: &ViewState, open: f32, at: Option<f32>, o
             .paint_at(ui, chevron);
     }
     response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &label));
+    if karaoke_w > 0.0 {
+        let karaoke_rect = if stacked {
+            let bottom_y = top_row.bottom() + STACK_GAP;
+            let kx = match at {
+                Some(_) => visual.left().min(row.right() - karaoke_w).max(row.left()),
+                None => (row.center().x - karaoke_w * 0.5).max(row.left()),
+            };
+            Rect::from_min_size(pos2(kx, bottom_y), vec2(karaoke_w, karaoke_h))
+        } else {
+            let kx = (visual.right() + KARAOKE_GAP)
+                .min(top_row.right() - karaoke_w)
+                .max(top_row.left());
+            Rect::from_min_size(
+                pos2(kx, top_row.center().y - karaoke_h * 0.5),
+                vec2(karaoke_w, karaoke_h),
+            )
+        };
+        super::karaoke_ui::show_lyrics_control(ui, karaoke_rect, state, out);
+    }
     response
 }
 

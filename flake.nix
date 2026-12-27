@@ -80,8 +80,7 @@
         };
 
       # Linked by the binary: the sign-in window's GTK and WebKitGTK (and the
-      # file dialogs' GTK), ALSA under cpal, libwayland-client under winit,
-      # OpenSSL under native-tls.
+      # file dialogs' GTK), ALSA under cpal, libwayland-client under winit.
       desktopLinked =
         pkgs: with pkgs; [
           alsa-lib
@@ -90,7 +89,6 @@
           glib
           gtk3
           libsoup_3
-          openssl
           pango
           wayland
           webkitgtk_4_1
@@ -136,7 +134,6 @@
           doCheck = false;
 
           nativeBuildInputs = with pkgs; [
-            cmake
             pkg-config
             wrapGAppsHook3
           ];
@@ -252,7 +249,6 @@
           doCheck = false;
 
           nativeBuildInputs = with pkgs; [
-            cmake
             pkg-config
           ];
           buildInputs = with pkgs; [

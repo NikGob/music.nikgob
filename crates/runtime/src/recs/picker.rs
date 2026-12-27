@@ -23,8 +23,6 @@ use crossbeam_channel::{Receiver, Sender};
 pub(crate) enum Lane {
     /// A radio's (or a wave's) next picks.
     Radio,
-    /// The guests of the playlist playing.
-    Plus,
     /// The niches' top-ups: their plans and the library's writes of their
     /// budgets and finds — every one runs, in the order sent (none is
     /// replaced).
@@ -117,14 +115,14 @@ mod tests {
             .unwrap();
         has_started.recv_timeout(Duration::from_secs(10)).expect("the first request runs");
         let t = Instant::now();
-        for (lane, name) in [(Lane::Radio, "radio a"), (Lane::Niche, "niche 1"), (Lane::Radio, "radio b"), (Lane::Plus, "plus c"), (Lane::Niche, "niche 2"), (Lane::Radio, "radio d")] {
+        for (lane, name) in [(Lane::Radio, "radio a"), (Lane::Niche, "niche 1"), (Lane::Radio, "radio b"), (Lane::Niche, "niche 2"), (Lane::Radio, "radio d")] {
             let r = ran.clone();
             picker.send(lane, move || { let _ = r.send(name); }).unwrap();
         }
         assert!(t.elapsed() < Duration::from_millis(500), "sending never waits for the work");
         open.send(()).unwrap();
-        let got: Vec<_> = (0..5).map(|_| done.recv_timeout(Duration::from_secs(10)).expect("a request ran")).collect();
-        assert_eq!(got, ["first", "niche 1", "plus c", "niche 2", "radio d"], "the niches' requests all run, in order");
+        let got: Vec<_> = (0..4).map(|_| done.recv_timeout(Duration::from_secs(10)).expect("a request ran")).collect();
+        assert_eq!(got, ["first", "niche 1", "niche 2", "radio d"], "the niches' requests all run, in order");
         assert!(done.recv_timeout(Duration::from_millis(200)).is_err(), "the older ones never run");
     }
 
@@ -132,9 +130,9 @@ mod tests {
     #[test]
     fn a_failed_request_leaves_the_thread() {
         let picker = Picker::default();
-        picker.send(Lane::Plus, || panic!("a broken request")).unwrap();
+        picker.send(Lane::Radio, || panic!("a broken request")).unwrap();
         let (ran, done) = crossbeam_channel::unbounded();
-        picker.send(Lane::Plus, move || { let _ = ran.send(()); }).unwrap();
+        picker.send(Lane::Radio, move || { let _ = ran.send(()); }).unwrap();
         // (The first may have been replaced before it ran; either way the
         // second runs.)
         done.recv_timeout(Duration::from_secs(10)).expect("the thread goes on");

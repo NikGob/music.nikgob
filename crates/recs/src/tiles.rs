@@ -487,16 +487,28 @@ fn ost_at(lower: &str) -> Option<usize> {
 /// trailing season or volume («Made in Abyss Original Soundtrack 2» →
 /// «Made in Abyss»). `None` for an album not marked a soundtrack.
 pub fn franchise(album: &str) -> Option<(String, String)> {
-    let lower = album.to_lowercase();
-    // Byte offsets of `lower` match `album` only while lowering keeps the
-    // lengths; cut on characters to stay safe.
+    // Map each lowercase byte offset back to its original UTF-8 byte boundary
+    // in `album` so multi-char case expansions (e.g. Turkish 'İ' -> "i\u{307}")
+    // never shift the slice index or panic on mid-char boundaries.
+    let mut lower = String::with_capacity(album.len());
+    let mut orig_byte_of_lower: Vec<(usize, usize)> = Vec::new();
+    for (byte_idx, ch) in album.char_indices() {
+        let lower_start = lower.len();
+        for lc in ch.to_lowercase() {
+            lower.push(lc);
+        }
+        orig_byte_of_lower.push((lower_start, byte_idx));
+    }
     let marker = MARKERS
         .iter()
         .filter_map(|m| lower.find(m))
         .chain(ost_at(&lower))
         .min()?;
-    let chars_before = lower[..marker].chars().count();
-    let mut name: String = album.chars().take(chars_before).collect();
+    let cut = orig_byte_of_lower
+        .iter()
+        .find(|&&(ls, _)| ls >= marker)
+        .map_or(album.len(), |&(_, ob)| ob);
+    let mut name = album[..cut].to_owned();
     for sep in ["(", "[", "（", "「", " - ", " – ", ":", "：", "~", "〜"] {
         if let Some(i) = name.find(sep) {
             name.truncate(i);
@@ -1639,5 +1651,21 @@ mod tests {
         };
         assert_eq!(legacy.title_in(Locale::Ru), "Похоже на Underground River");
         assert_eq!(legacy.title_in(Locale::En), "Similar to Underground River");
+    }
+
+    #[test]
+    fn franchise_handles_case_expanding_unicode_safely() {
+        assert_eq!(
+            franchise("İstanbul Original Soundtrack"),
+            Some(("i\u{307}stanbul".to_owned(), "İstanbul".to_owned()))
+        );
+        assert_eq!(
+            franchise("İstanbul Straße OST Vol. 2"),
+            Some(("i\u{307}stanbul straße".to_owned(), "İstanbul Straße".to_owned()))
+        );
+        assert_eq!(
+            franchise("İẞ Original Motion Picture Soundtrack"),
+            Some(("i\u{307}ß".to_owned(), "İẞ".to_owned()))
+        );
     }
 }

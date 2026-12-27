@@ -24,6 +24,7 @@ const TAG: &[u8] = b"nikgob\0";
 const SUBDIR: &str = "logs";
 const FILE: &str = "nikgob.log";
 const CRASH: &str = "crash.log";
+const CRASH_MAX_BYTES: u64 = 1024 * 1024;
 /// Rotate `nikgob.log` -> `nikgob.log.1` at 5 MiB (keeping max ~10 MiB on disk).
 const MAX_BYTES: u64 = 5 * 1024 * 1024;
 /// Maximum pre-init lines buffered until `set_crash_log_dir` provides `data_dir`.
@@ -62,8 +63,9 @@ impl RotatingFile {
         let _ = std::fs::rename(&self.path, &old);
         if let Ok(f) = OpenOptions::new().create(true).append(true).open(&self.path) {
             self.file = f;
-            self.written = 0;
         }
+        // Keep the old handle on failure and wait a full interval before retrying.
+        self.written = 0;
     }
 
     fn write_line(&mut self, line: &str) {
@@ -227,6 +229,11 @@ pub fn init() {
             if let Some(path) = CRASH_LOG.get() {
                 if let Some(parent) = path.parent() {
                     let _ = std::fs::create_dir_all(parent);
+                }
+                if std::fs::metadata(path).is_ok_and(|meta| meta.len() >= CRASH_MAX_BYTES) {
+                    let rotated = path.with_file_name(format!("{CRASH}.1"));
+                    let _ = std::fs::remove_file(&rotated);
+                    let _ = std::fs::rename(path, rotated);
                 }
                 if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(path) {
                     let _ = writeln!(f, "{line}");

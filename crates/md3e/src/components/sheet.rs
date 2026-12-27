@@ -393,6 +393,9 @@ impl SideSheet {
         let theme = Theme::get(ctx);
         let (s, motion) = (theme.scheme, theme.motion);
         let was_open = *open;
+        if was_open {
+            super::dialog::note_modal_open(ctx);
+        }
         let pres = common::presence(
             ctx,
             self.id,
@@ -407,11 +410,7 @@ impl SideSheet {
         let mut out = SheetOutput::default();
 
         let scrim = super::dialog::scrim(ctx, self.id.with("scrim"), pres.alpha());
-        if was_open
-            && (scrim.clicked()
-                || take_close_request(ctx, self.id)
-                || ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)))
-        {
+        if was_open && (scrim.clicked() || take_close_request(ctx, self.id)) {
             out.dismissed = true;
         }
 
@@ -504,6 +503,12 @@ impl SideSheet {
                     run_inner(ui);
                 }
             });
+        if was_open
+            && !out.dismissed
+            && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
+        {
+            out.dismissed = true;
+        }
         if was_open && close_clicked {
             out.dismissed = true;
         }
@@ -751,10 +756,10 @@ impl BottomSheet {
         );
 
         let mut out = SheetOutput::default();
-        if was_open
-            && (take_close_request(ctx, self.id)
-                || (self.escape && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))))
-        {
+        if was_open {
+            super::dialog::note_modal_open(ctx);
+        }
+        if was_open && take_close_request(ctx, self.id) {
             out.dismissed = true;
         }
 
@@ -1008,6 +1013,14 @@ impl BottomSheet {
                     run_content(&mut child);
                 }
             });
+
+        if was_open
+            && self.escape
+            && !out.dismissed
+            && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
+        {
+            out.dismissed = true;
+        }
 
         if out.dismissed {
             *open = false;
@@ -1437,5 +1450,54 @@ mod tests {
         );
         assert!(!out.dismissed, "downward swipe on scrolled body must not dismiss");
         assert!(open);
+    }
+
+    #[test]
+    fn side_sheet_consumes_escape_after_inner_content() {
+        let ctx = test_ctx();
+        Theme::default().with_reduced_motion(true).install(&ctx);
+        let esc = || {
+            vec![Event::Key {
+                key: Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }]
+        };
+        let mut t = 0.0;
+        let mut step = |open: &mut bool, events: Vec<Event>, swallow_esc: bool| {
+            t += 0.1;
+            let mut out = SheetOutput::default();
+            let mut ran = ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1000.0, 700.0))),
+                    time: Some(t),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    out = SideSheet::new("esc-order-side").show(ui.ctx(), open, |ui| {
+                        if swallow_esc {
+                            let _ = ui.ctx().input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
+                        }
+                    });
+                },
+            );
+            ran.textures_delta.clear();
+            out
+        };
+
+        let mut open = true;
+        step(&mut open, vec![], false);
+        step(&mut open, vec![], false);
+
+        let inner = step(&mut open, esc(), true);
+        assert!(!inner.dismissed);
+        assert!(open);
+
+        let outer = step(&mut open, esc(), false);
+        assert!(outer.dismissed);
+        assert!(!open);
     }
 }

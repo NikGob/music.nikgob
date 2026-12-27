@@ -2,11 +2,17 @@
 
 mod opus;
 mod pcm;
+mod progressive;
+mod stems;
 mod symphonia_src;
 
 use std::path::Path;
 
+pub use progressive::ProgressiveStems;
+
 pub(crate) use pcm::PcmFrames;
+pub(crate) use progressive::{ProgressiveRead, ProgressiveStemPair};
+pub(crate) use stems::StemPair;
 pub(crate) use symphonia_src::{StreamInfo, SymphoniaSource};
 
 use crate::types::{ByteSource, DecodeError};

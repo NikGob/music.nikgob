@@ -408,6 +408,7 @@ mod tests {
         let input = BuildInput {
             lib: lib.clone(),
             index: index.clone(),
+            prev_index: None,
             day: "2026-10-25".into(),
             locale: Locale::Ru,
             epoch: crate::home_v2::Epoch::default(),

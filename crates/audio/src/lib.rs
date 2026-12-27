@@ -127,7 +127,12 @@ mod shared;
 mod tap;
 mod types;
 
+#[cfg(feature = "perf-bench")]
+#[doc(hidden)]
+pub mod bench_hooks;
+
 pub use analyzer::Analyzer;
+pub use decode::ProgressiveStems;
 pub use devices::{OutputDevice, output_devices, resolve_device};
 pub use eq::{EQ_BANDS, EQ_FREQS, EQ_MAX_DB, eq_preamp_db, eq_response_db};
 pub use fastframe_audio::{Buffer, BufferSize, Device, OutputOptions, output_device_names};
@@ -137,7 +142,7 @@ pub use player::{Player, PlayerOptions, WakeFn};
 pub use tap::{SNAPSHOT_LEN, VisualizerTap};
 pub use types::{
     ByteSource, DecodeError, Event, Interrupter, ItemFx, ItemSource, PcmError, PcmRead, PcmSource,
-    PlayItem, Reverb, SpawnError, StreamOpener,
+    PlayItem, Reverb, SpawnError, StemPaths, StreamOpener,
 };
 
 /// Sample-accurate seekable PCM file decoder for progressive streaming transcode

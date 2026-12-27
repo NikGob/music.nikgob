@@ -144,7 +144,10 @@ fn event_writer_loop(
 }
 
 /// Up to this far apart, our position and the heard one are the same.
-const POSITION_JITTER: Duration = Duration::from_millis(4);
+/// Covers 1–2 WASAPI callback periods (~5.3–10 ms) so normal audio callback
+/// quantization does not trigger spurious slew writes while keeping 0.3% clock
+/// drift error well below 20 ms.
+const POSITION_JITTER: Duration = Duration::from_millis(10);
 /// Further apart than this, our position jumps to the heard one (a seek, a
 /// loop, a long stall); closer, it runs faster or slower until they meet.
 pub(super) const POSITION_SNAP: Duration = Duration::from_millis(300);
@@ -444,11 +447,6 @@ impl Worker {
             // leaves the queue tail and skip streak untouched.
             if steer_radio && self.play_actor != guest && actor != guest {
                 self.radio_feedback(e.track, complete, position_ms, dur);
-            }
-            // «Дальше» on a guest is a skip at any point of it, except when
-            // triggered by a Guest actor (never alter owner Playlist-Plus runs).
-            if self.play_actor != guest && actor != guest {
-                self.plus_ended(e.id, reason == EndReason::UserNext || (by_user && !complete));
             }
         }
         self.heard_tick();

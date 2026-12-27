@@ -122,6 +122,7 @@ use utoipa::openapi::security::{ApiKey, ApiKeyValue, Http, HttpAuthScheme, Secur
         crate::library::LyricsWord,
         crate::auth::TokenInfo,
         crate::confirm::PlanAnswer,
+        crate::confirm::ApprovalAnswer,
         crate::mutate::FeedbackBody,
         crate::mutate::DoneAnswer,
         crate::mutate::PlaylistAddBody,

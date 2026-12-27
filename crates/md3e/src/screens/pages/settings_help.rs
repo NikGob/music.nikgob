@@ -159,6 +159,12 @@ pub enum SettingId {
     /// What a song without a file keeps once its text is saved.
     LyricsStreamKeep,
     LyricsModels,
+    /// «Караоке»: neural vocal separation model.
+    KaraokeModel,
+    /// «Кэш караоке»: disk budget in MiB.
+    KaraokeCache,
+    /// «Кнопка караоке у текста».
+    KaraokeShowButton,
     /// «Перемешивание» of a new list of one kind: shuffled, in order, or
     /// as the button is.
     ListShuffle(v::ListKind),

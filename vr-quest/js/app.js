@@ -3,6 +3,7 @@ import { Room } from './library.js'
 import { Renderer } from './renderer.js'
 import { Controls } from './input.js'
 import { kinds, phrases, t, icons } from './ui.js'
+import { sanitizeProfiles, readSessionTokens, saveSessionToken, removeSessionToken } from './storage.js'
 
 const el = id => document.getElementById(id)
 const settings = el('settings')
@@ -71,7 +72,14 @@ function labels() {
   document.querySelector('[data-action=dim]').classList.toggle('selected',s.dim)
 }
 
-let profiles = read('profiles',[])
+const rawProfiles = read('profiles',null)
+let profiles = sanitizeProfiles(rawProfiles)
+if (Array.isArray(rawProfiles) && JSON.stringify(rawProfiles) !== JSON.stringify(profiles)) {
+  try { localStorage.setItem(storage+'profiles',JSON.stringify(profiles)) } catch {}
+}
+function sessionStore() {
+  try { return window.sessionStorage } catch { return null }
+}
 function profilesList() {
   el('saved').replaceChildren(new Option(T('saved'),''),
     ...profiles.map(p=>new Option(p.base,p.base)))
@@ -81,8 +89,10 @@ el('saved').onchange = () => {
   const saved = profiles.find(p=>p.base===el('saved').value)
   if (saved) {
     el('host').value = saved.base
-    el('secret').value = saved.token
-    el('remember').checked = true
+    const store = sessionStore()
+    const token = store ? readSessionTokens(store)[saved.base] : ''
+    el('secret').value = token || ''
+    el('remember').checked = Boolean(token)
   }
   attempt++
   el('result').textContent = ''
@@ -98,9 +108,10 @@ function setup() {
   if (controls.session) return fail({code:'exit'})
   controls.keys.clear()
   profilesList()
+  const store = sessionStore()
   el('host').value = s.player.api?.base || ''
   el('secret').value = s.player.api?.token || ''
-  el('remember').checked = false
+  el('remember').checked = Boolean(s.player.api?.base && store && readSessionTokens(store)[s.player.api.base])
   el('result').textContent = ''
   settings.showModal()
 }
@@ -116,10 +127,17 @@ async function pair(test) {
       el('result').textContent = T('success')+' · '+api.rights.join(', ')
       return
     }
-    if (el('remember').checked) {
-      profiles = [{base:api.base,token:api.token},...profiles.filter(p=>p.base!==api.base)]
+    const remember = el('remember').checked
+    if (remember) {
+      profiles = [{base:api.base},...profiles.filter(p=>p.base!==api.base)]
       write('profiles',profiles)
     }
+    const store = sessionStore()
+    try {
+      if (store && remember && api.actor === 'guest' && !api.rights.includes('library')) {
+        saveSessionToken(store,api.base,api.token)
+      } else if (store) removeSessionToken(store,api.base)
+    } catch { fail({code:'storage'}) }
     s.reset(api,initial)
     settings.close()
     labels()
@@ -155,6 +173,8 @@ async function act(id,hit={}) {
       attempt++
       profiles = profiles.filter(p=>p.base!==el('saved').value)
       write('profiles',profiles)
+      const store = sessionStore()
+      try { if (store) removeSessionToken(store,el('saved').value) } catch { fail({code:'storage'}) }
       el('host').value = el('secret').value = ''
       profilesList()
       break

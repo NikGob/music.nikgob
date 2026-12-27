@@ -38,7 +38,6 @@ use hyper_util::client::legacy::ResponseFuture;
 use protobuf::{Enum, EnumOrUnknown, Message, MessageFull};
 use rand::RngCore;
 use serde::Serialize;
-use sysinfo::System;
 use thiserror::Error;
 
 component! {
@@ -199,7 +198,20 @@ impl SpClient {
             .mut_or_insert_default();
 
         let os_version = os_version();
-        let kernel_version = System::kernel_version().unwrap_or_else(|| String::from("0"));
+        let kernel_version = {
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            {
+                std::fs::read_to_string("/proc/sys/kernel/osrelease")
+                    .ok()
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| String::from("0"))
+            }
+            #[cfg(not(any(target_os = "linux", target_os = "android")))]
+            {
+                String::from("0")
+            }
+        };
 
         match os {
             "windows" => {

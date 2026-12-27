@@ -38,7 +38,14 @@ fn track(has_local: bool) -> TrackRow {
 /// A library row's menu as a list has it, with no torrent source and
 /// nothing in «Хочу скачать».
 fn of(marks: &nikgob_view::DislikesView, info: bool) -> LibraryRowsOf<'_> {
-    LibraryRowsOf { marks, info, also: None, torrents: false, wished: None }
+    LibraryRowsOf {
+        marks,
+        info,
+        also: None,
+        torrents: false,
+        wished: None,
+        karaoke: false,
+    }
 }
 
 fn speeds(enabled: bool, chosen: &[(TrackId, SpeedVariant)]) -> TrackSpeeds {
@@ -452,4 +459,48 @@ fn the_page_on_screen_is_kept_for_a_frame() {
     assert_eq!(frame(false).album, Some(album), "the frame after it");
     frame(false);
     assert_eq!(frame(false), Here::default(), "no page for two frames: none");
+}
+
+#[test]
+fn prepare_karaoke_appears_only_for_local_tracks_when_karaoke_available() {
+    let marks = nikgob_view::DislikesView::default();
+    let local = track(true);
+    let stream = track(false);
+    let temp = TrackRow {
+        temporary: true,
+        ..track(true)
+    };
+
+    // Unavailable: hidden even for local files.
+    let rows_off = library_track_rows(&local, of(&marks, true));
+    assert!(!row_acts(&rows_off).contains(&TrackAct::PrepareKaraoke));
+
+    // Available, stream or temporary: hidden.
+    let on = LibraryRowsOf {
+        karaoke: true,
+        ..of(&marks, true)
+    };
+    assert!(!row_acts(&library_track_rows(&stream, on)).contains(&TrackAct::PrepareKaraoke));
+    assert!(!row_acts(&library_track_rows(&temp, on)).contains(&TrackAct::PrepareKaraoke));
+
+    // Available + local file: shown right before «Файл» with mic glyph and localized label.
+    let rows = library_track_rows(&local, on);
+    let at = rows
+        .iter()
+        .position(|r| matches!(r, Row::Item(TrackAct::PrepareKaraoke, _)))
+        .expect("PrepareKaraoke item");
+    assert!(matches!(rows[at + 1], Row::Sub(SubId::File, _, _)));
+    let (_, item) = row_items(&rows)
+        .into_iter()
+        .find(|(a, _)| *a == TrackAct::PrepareKaraoke)
+        .unwrap();
+    assert_eq!(item.label, i18n::karaoke().prepare_karaoke);
+    assert!(item.glyph.is_some());
+
+    // LibraryRowsOf::of propagates state.karaoke.available.
+    let mut state = ViewState::default();
+    let wish = widgets::WishIndex::default();
+    assert!(!LibraryRowsOf::of(&state, &local, &wish).karaoke);
+    state.karaoke.available = true;
+    assert!(LibraryRowsOf::of(&state, &local, &wish).karaoke);
 }

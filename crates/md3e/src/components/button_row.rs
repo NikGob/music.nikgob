@@ -41,6 +41,14 @@ impl From<SplitButton> for Member {
 }
 
 impl Member {
+    pub(crate) fn is_enabled(&self) -> bool {
+        match self {
+            Self::Button(b) => b.is_enabled(),
+            Self::Icon(b) => b.is_enabled(),
+            Self::Split(b) => b.is_enabled(),
+        }
+    }
+
     fn natural_width(&self, ui: &Ui) -> f32 {
         match self {
             Self::Button(b) => b.natural_width(ui),
@@ -95,7 +103,7 @@ impl ButtonRow {
         }
 
         let mut deltas = vec![0.0; members.len()];
-        if let Some(p) = pressed.filter(|&p| p < members.len()) {
+        if let Some(p) = pressed.filter(|&p| p < members.len() && members[p].is_enabled()) {
             let line = lines.iter().find(|l| l.contains(&p)).expect("member on a line");
             if line.len() > 1 {
                 let left = line.first() != Some(&p);
@@ -124,7 +132,9 @@ impl ButtonRow {
                     let d = anim::f32(ui.ctx(), id.with(("w", i)), deltas[i], motion.fast_spatial);
                     // A resize can wrap a button while its old spring is still moving.
                     let d = if line.len() == 1 { 0.0 } else { d };
-                    let r = match slots[i].take().expect("member") {
+                    let member = slots[i].take().expect("member");
+                    let enabled = member.is_enabled();
+                    let r = match member {
                         Member::Button(b) => ui.add(b.width_delta(d).id_salt((self.id, i))),
                         Member::Icon(b) => ui.add(b.width_delta(d).id_salt((self.id, i))),
                         Member::Split(b) => {
@@ -132,13 +142,21 @@ impl ButtonRow {
                             if let Some(p) = o.picked {
                                 picked = Some((i, p));
                             }
-                            if super::button::press_shown(ui.ctx(), o.trigger.id, o.trigger.is_pointer_button_down_on()) {
+                            if enabled
+                                && super::button::press_shown(
+                                    ui.ctx(),
+                                    o.trigger.id,
+                                    o.trigger.is_pointer_button_down_on(),
+                                )
+                            {
                                 now_pressed = Some(i);
                             }
                             o.main
                         }
                     };
-                    if super::button::press_shown(ui.ctx(), r.id, r.is_pointer_button_down_on()) {
+                    if enabled
+                        && super::button::press_shown(ui.ctx(), r.id, r.is_pointer_button_down_on())
+                    {
                         now_pressed = Some(i);
                     }
                     responses[i] = Some(r);

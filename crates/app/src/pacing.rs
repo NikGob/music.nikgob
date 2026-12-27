@@ -62,7 +62,7 @@ impl Pace {
 /// Frames paced continuously this many times before the swap is judged.
 const JUDGED_AFTER: usize = 24;
 /// How long the monitor refresh rate stays cached before re-querying the OS.
-const REFRESH_CACHE: Duration = Duration::from_secs(10);
+const REFRESH_CACHE: Duration = Duration::from_secs(30);
 /// How far from the wall clock a frame's animation time may sit on the
 /// vsync grid, in refresh periods.
 const SNAP_REACH: f64 = 0.35;
@@ -88,21 +88,40 @@ pub fn snap(last: f64, wall: f64, period: f64) -> f64 {
 pub struct Pacer {
     hz: Option<f64>,
     read: Option<Instant>,
-    /// When this frame began (its logic).
+    /// When this frame began (after any pre-frame pacing sleep).
     began: Instant,
     /// The last frame slept to a vblank.
     slept: Option<Pace>,
+    /// Pending pace armed at the end of the previous frame and executed at the
+    /// start of the next frame (after `swap_buffers`, never mid-frame).
+    pending: Option<Pace>,
+    /// True once `began` is phase-aligned past a vblank boundary.
+    aligned: bool,
     /// Frame to frame times while sleeping to vblanks.
     gaps: Vec<Duration>,
     /// The swap was seen not to wait for the vblank on this display.
     unsynced: bool,
     /// The animation time the last frame was given ([`Self::anim_time`]).
     anim: Option<f64>,
+    /// True on the first frame waking from idle so Frame 1 locks onto the
+    /// real post-swap vblank phase instead of freezing at `dt == 0`.
+    just_woke: bool,
 }
 
 impl Default for Pacer {
     fn default() -> Self {
-        Self { hz: None, read: None, began: Instant::now(), slept: None, gaps: Vec::new(), unsynced: false, anim: None }
+        Self {
+            hz: None,
+            read: None,
+            began: Instant::now(),
+            slept: None,
+            pending: None,
+            aligned: false,
+            gaps: Vec::new(),
+            unsynced: false,
+            anim: None,
+            just_woke: false,
+        }
     }
 }
 
@@ -129,28 +148,92 @@ impl Pacer {
         self.began = now;
     }
 
-    /// How long to sleep at the end of the frame for a limit of `fps`,
-    /// `spent` after the last frame's own code ended.
-    pub fn wait(&mut self, frame: &eframe::Frame, fps: u32, spent: Duration) -> Duration {
+    /// Refreshes cached monitor Hz when stale and returns the active [`Pace`].
+    fn pace_for(&mut self, frame: &eframe::Frame, fps: u32) -> Pace {
         if self.read.is_none_or(|t| t.elapsed() >= REFRESH_CACHE) {
             self.read = Some(Instant::now());
             let hz = read(frame);
             if hz != self.hz {
                 self.hz = hz;
                 self.unsynced = false;
+                self.aligned = false;
                 self.gaps.clear();
                 self.anim = None;
             }
         }
-        let pace = Pace::of(fps, if self.unsynced { None } else { self.hz });
+        Pace::of(fps, if self.unsynced { None } else { self.hz })
+    }
+
+    /// How long to sleep at the end of the frame for a limit of `fps`,
+    /// `spent` after the last frame's own code ended.
+    #[allow(dead_code)]
+    pub fn wait(&mut self, frame: &eframe::Frame, fps: u32, spent: Duration) -> Duration {
+        let pace = self.pace_for(frame, fps);
         let wait = pace.wait(self.began.elapsed(), spent);
         self.slept = matches!(pace, Pace::Vblanks { .. }).then_some(pace);
         wait
     }
 
+    /// Arms pacing for the *next* frame at the end of `Window::ui()`, so this
+    /// frame proceeds straight into tessellation, GL draw, and `swap_buffers`
+    /// with zero mid-frame sleep.
+    pub fn arm(&mut self, frame: &eframe::Frame, fps: u32) {
+        self.pending = Some(self.pace_for(frame, fps));
+    }
+
+    /// Consumes the armed pace at the start of the next frame (immediately
+    /// after the previous frame's `swap_buffers`, before `anim_time` is
+    /// sampled) and returns how long to wait with a high-resolution timer.
+    pub fn take_wait(&mut self) -> Duration {
+        let Some(pace) = self.pending.take() else {
+            self.slept = None;
+            self.aligned = false;
+            return Duration::ZERO;
+        };
+        self.wait_for_pace(pace, self.began.elapsed())
+    }
+
+    fn wait_for_pace(&mut self, pace: Pace, elapsed: Duration) -> Duration {
+        match pace {
+            Pace::Free => {
+                self.slept = None;
+                self.aligned = false;
+                Duration::ZERO
+            }
+            Pace::Every(budget) => {
+                self.slept = None;
+                self.aligned = false;
+                budget.saturating_sub(elapsed)
+            }
+            Pace::Vblanks { n, period } => {
+                let target = period * n;
+                if elapsed >= target {
+                    self.slept = None;
+                    self.aligned = false;
+                    Duration::ZERO
+                } else {
+                    let wait = if self.aligned {
+                        target.saturating_sub(elapsed)
+                    } else {
+                        // First continuous frame after idle: we just returned
+                        // from `swap_buffers` at vblank V_k; sleep past the
+                        // next (n - 1) vblanks + a quarter period so we wake
+                        // cleanly on the grid with full headroom before V_{k+n}.
+                        period * (n - 1) + period / 4
+                    };
+                    self.slept = Some(pace);
+                    self.aligned = !wait.is_zero();
+                    wait
+                }
+            }
+        }
+    }
+
     /// The frame did not sleep after all (nothing asked for another).
     pub fn idle(&mut self) {
         self.slept = None;
+        self.pending = None;
+        self.aligned = false;
     }
 
     /// The time the animations of a frame starting at `wall` (seconds on
@@ -162,10 +245,30 @@ impl Pacer {
             Some(hz) if !self.unsynced && (20.0..=1000.0).contains(&hz) => 1.0 / hz,
             _ => {
                 self.anim = None;
+                self.just_woke = false;
                 return wall;
             }
         };
-        let t = self.anim.map_or(wall, |last| snap(last, wall, period));
+        let t = match self.anim {
+            None => {
+                self.just_woke = true;
+                wall
+            }
+            Some(last) => {
+                let gap = wall - last;
+                if !gap.is_finite() || gap > SNAP_GAP_S {
+                    self.just_woke = true;
+                    wall.max(last)
+                } else if std::mem::take(&mut self.just_woke) && gap > 0.0 && gap < 0.5 * period {
+                    // Frame 0 woke mid-vblank right before swap; Frame 1 now sits
+                    // on the real post-swap vblank phase. Anchor to `wall` so
+                    // Frame 1 never freezes at dt = 0 or stays phase-shifted.
+                    wall
+                } else {
+                    snap(last, wall, period)
+                }
+            }
+        };
         self.anim = Some(t);
         t
     }
@@ -173,6 +276,7 @@ impl Pacer {
     /// The next frame's animation time starts from the wall clock again.
     pub fn resync(&mut self) {
         self.anim = None;
+        self.just_woke = false;
     }
 
     /// Expected frame duration (seconds) for the display's known refresh rate,
@@ -182,6 +286,16 @@ impl Pacer {
         self.hz
             .filter(|hz| (20.0..=1000.0).contains(hz))
             .map(|hz| (1.0 / hz) as f32)
+    }
+
+    /// The monitor's refresh rate as last queried, if valid.
+    pub fn refresh_hz(&self) -> Option<f64> {
+        self.hz.filter(|hz| (20.0..=1000.0).contains(hz))
+    }
+
+    /// Whether the swap was detected not to wait for vblanks.
+    pub fn is_unsynced(&self) -> bool {
+        self.unsynced
     }
 }
 
@@ -274,5 +388,35 @@ mod tests {
         assert_eq!(p.wait(ms(12.0), ms(12.0)), Duration::ZERO);
         assert_eq!(Pace::Free.wait(ms(1.0), ms(1.0)), Duration::ZERO);
         assert_eq!(Pace::of(60, None).wait(ms(9.0), ms(10.0)), ms(1000.0 / 60.0) - ms(10.0));
+    }
+
+    #[test]
+    fn post_idle_wake_anchors_frame_one_to_vblank_without_freezing() {
+        let mut p = Pacer::default();
+        p.hz = Some(144.0);
+        let period = 1.0 / 144.0;
+        // Frame 0 wakes mid-vblank after an idle rest.
+        assert_eq!(p.anim_time(10.0), 10.0);
+        // Frame 1 arrives 0.2 periods later right after swap: advances to `wall`
+        // instead of snapping back to 10.0 (dt == 0 freeze).
+        let f1 = p.anim_time(10.0 + 0.2 * period);
+        assert!((f1 - (10.0 + 0.2 * period)).abs() < 1e-9, "got {f1}");
+        // Frame 2 arrives 1 full period after Frame 1 and snaps onto the grid.
+        let f2 = p.anim_time(f1 + period + 0.0005);
+        assert!((f2 - (f1 + period)).abs() < 1e-9, "got {f2}");
+    }
+
+    #[test]
+    fn pre_frame_vblank_wait_skips_sleep_after_idle_and_paces_steady_frames() {
+        let mut p = Pacer::default();
+        let pace = Pace::of(60, Some(144.0));
+        // Delayed repaint (e.g. 33 ms) already exceeds 2 * period (13.89 ms): zero sleep.
+        assert_eq!(p.wait_for_pace(pace, ms(33.0)), Duration::ZERO);
+        // First continuous frame after swap: sleeps 1.25 * period (~8.68 ms).
+        let w1 = p.wait_for_pace(pace, ms(5.0));
+        assert!((w1.as_secs_f64() * 1000.0 - 8.68).abs() < 0.05, "{w1:?}");
+        // Subsequent aligned frame: sleeps remaining time to exact 2 * period.
+        let w2 = p.wait_for_pace(pace, ms(5.2));
+        assert!((w2.as_secs_f64() * 1000.0 - (13.889 - 5.2)).abs() < 0.05, "{w2:?}");
     }
 }

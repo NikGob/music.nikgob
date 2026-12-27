@@ -371,7 +371,7 @@ fn valid_port(port: &str) -> bool {
 /// `true` only when it is syntactically valid (no userinfo, no path/query,
 /// valid IPv6 brackets, valid optional port `1..=65535`) and names a
 /// loopback host (`localhost`, `127.0.0.0/8`, or `[::1]` / loopback IPv6).
-fn loopback_host(host_port: &str) -> bool {
+pub(crate) fn loopback_host(host_port: &str) -> bool {
     let h = host_port.trim();
     if h.is_empty()
         || h.bytes().any(|b| {
@@ -420,7 +420,7 @@ fn loopback_host(host_port: &str) -> bool {
 }
 
 /// Whether a browser's `Origin` is a page of this computer (`http(s)://<loopback_host>`).
-fn loopback_origin(origin: &str) -> bool {
+pub(crate) fn loopback_origin(origin: &str) -> bool {
     let origin = origin.trim();
     let Some(rest) = origin.strip_prefix("http://").or_else(|| origin.strip_prefix("https://")) else {
         return false;
@@ -586,7 +586,8 @@ async fn open_request(sh: &Shared, req: Request) -> Result<Response, ApiError> {
     // Unsaid: the narrower one; the user may widen it in the dialog.
     let requested = match body.requested_scope.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         None => McpScope::Guest,
-        Some(s) => McpScope::parse(s).ok_or_else(|| ApiError::bad_request("requested_scope is owner or guest"))?,
+        Some(s) => McpScope::parse(s)
+            .ok_or_else(|| ApiError::bad_request("requested_scope is owner, control or guest"))?,
     };
     let opened = sh.pairs.open(Instant::now())?;
     let ttl_ms = i64::try_from(TTL.as_millis()).unwrap_or(i64::MAX);
@@ -1043,6 +1044,33 @@ mod tests {
             assert!(Instant::now() < deadline, "never denied");
             tokio::time::sleep(Duration::from_millis(150)).await;
         }
+
+        // Control scope (3-tier 08-MCP-1): grants (Control, Agent).
+        let (status, v) = read(app.clone().oneshot(ask([127, 0, 0, 1], "control")).await.unwrap()).await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        let (cid, csecret) = (v["request_id"].as_str().unwrap().to_owned(), v["pickup_secret"].as_str().unwrap().to_owned());
+        let cp = shown(&cid);
+        assert_eq!(cp.requested, McpScope::Control);
+        h.send(Command::ApproveMcpPair { id: cid.clone(), scope: McpScope::Control });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let cv = loop {
+            let (_, cv) = read(app.clone().oneshot(poll_req(&cid, &csecret)).await.unwrap()).await;
+            if cv["status"] != "pending" {
+                break cv;
+            }
+            assert!(Instant::now() < deadline, "never approved control scope");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        };
+        assert_eq!((cv["status"].as_str(), cv["scope"].as_str()), (Some("approved"), Some("control")));
+        let ctok = cv["token"].as_str().unwrap().to_owned();
+        let cwho = axum::http::Request::get("/v1/token")
+            .header("host", "127.0.0.1:47210")
+            .header("authorization", format!("Bearer {ctok}"))
+            .body(Body::empty())
+            .unwrap();
+        let (status, cme) = read(app.clone().oneshot(cwho).await.unwrap()).await;
+        assert_eq!(status, StatusCode::OK, "{cme}");
+        assert_eq!((cme["preset"].as_str(), cme["actor"].as_str()), (Some("control"), Some("agent")));
 
         // `/mcp` without a token says where to pair.
         let mcp = axum::http::Request::post("/mcp").body(Body::from("{}")).unwrap();

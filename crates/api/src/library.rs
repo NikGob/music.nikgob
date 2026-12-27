@@ -374,9 +374,8 @@ pub async fn albums(State(sh): State<Arc<Shared>>, Extension(caller): Extension<
     let lib = sh.lib.clone();
     let (albums, total) = blocking(move || {
         if local_only {
-            let all: Vec<ReleaseRow> = lib.releases(0, 10_000, sort).map_err(db)?.into_iter().filter(|r| r.local_tracks > 0).collect();
-            let total = u32::try_from(all.len()).unwrap_or(u32::MAX);
-            let page = all.into_iter().skip(offset as usize).take(limit as usize).map(|r| Album::of_row(&r).for_guest(guest)).collect();
+            let total = lib.count_releases_local().map_err(db)?;
+            let page = lib.releases_local(offset, limit, sort).map_err(db)?.iter().map(|r| Album::of_row(r).for_guest(guest)).collect();
             Ok((page, total))
         } else {
             let total = lib.count_releases().map_err(db)?;
@@ -414,9 +413,8 @@ pub async fn artists(State(sh): State<Arc<Shared>>, Extension(caller): Extension
     let lib = sh.lib.clone();
     let (artists, total) = blocking(move || {
         if local_only {
-            let all: Vec<ArtistRow> = lib.artists(0, 10_000, sort).map_err(db)?.into_iter().filter(|a| a.local_track_count > 0).collect();
-            let total = u32::try_from(all.len()).unwrap_or(u32::MAX);
-            let page = all.into_iter().skip(offset as usize).take(limit as usize).map(|a| Artist::of_row(&a).for_guest(guest)).collect();
+            let total = lib.count_artists_local().map_err(db)?;
+            let page = lib.artists_local(offset, limit, sort).map_err(db)?.iter().map(|a| Artist::of_row(a).for_guest(guest)).collect();
             Ok((page, total))
         } else {
             let total = lib.count_artists().map_err(db)?;

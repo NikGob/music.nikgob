@@ -34,6 +34,9 @@ class MediaActionReceiver : BroadcastReceiver() {
             code == NativeBridge.ACTION_TOGGLE_PLAY ||
             code == NativeBridge.ACTION_NEXT ||
             code == NativeBridge.ACTION_PREVIOUS
+        if (resumesPlayback) {
+            NativeBridge.clearExplicitStop()
+        }
         if (context != null && resumesPlayback && (!hasService || !inFg)) {
             val svcIntent = Intent(context, MediaPlaybackService::class.java)
                 .setAction(MediaPlaybackService.ACTION_MEDIA_CTRL)

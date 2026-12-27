@@ -393,7 +393,7 @@ pub enum RadioOrigin {
 }
 
 /// Typed origin of the active queue, replacing raw Russian context strings.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize)]
 pub enum QueueOrigin {
     #[default]
     None,
@@ -415,9 +415,66 @@ pub enum QueueOrigin {
     FindSong,
     /// «Плавно ко сну»: energy-descending sleep ramp queue.
     SleepRamp,
-    /// «Звуковой маршрут»: geodesic audio bridge between two tracks.
-    SonicRoute { from: String, to: String },
     Custom(String),
+}
+
+impl<'de> Deserialize<'de> for QueueOrigin {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        enum Known {
+            None,
+            Album(String),
+            Playlist(String),
+            Liked,
+            Artist(String),
+            Mix(MixTitle),
+            Wave,
+            Radio(RadioOrigin),
+            Search { service: Option<Service> },
+            Library,
+            Downloaded,
+            ListenAgain,
+            Discover,
+            World(String),
+            Wishlist,
+            FindSong,
+            SleepRamp,
+            Custom(String),
+        }
+
+        // Fall back to `QueueOrigin::None` on removed or future variants so
+        // older `session.json` files and Mesh peers never fail deserialization.
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Wire {
+            Known(Known),
+            Unknown(serde::de::IgnoredAny),
+        }
+
+        Ok(match Wire::deserialize(deserializer)? {
+            Wire::Known(k) => match k {
+                Known::None => Self::None,
+                Known::Album(s) => Self::Album(s),
+                Known::Playlist(s) => Self::Playlist(s),
+                Known::Liked => Self::Liked,
+                Known::Artist(s) => Self::Artist(s),
+                Known::Mix(m) => Self::Mix(m),
+                Known::Wave => Self::Wave,
+                Known::Radio(r) => Self::Radio(r),
+                Known::Search { service } => Self::Search { service },
+                Known::Library => Self::Library,
+                Known::Downloaded => Self::Downloaded,
+                Known::ListenAgain => Self::ListenAgain,
+                Known::Discover => Self::Discover,
+                Known::World(s) => Self::World(s),
+                Known::Wishlist => Self::Wishlist,
+                Known::FindSong => Self::FindSong,
+                Known::SleepRamp => Self::SleepRamp,
+                Known::Custom(s) => Self::Custom(s),
+            },
+            Wire::Unknown(_) => Self::None,
+        })
+    }
 }
 
 impl QueueOrigin {
@@ -596,13 +653,6 @@ impl QueueOrigin {
                     Locale::En => "Sleep Ramp",
                 },
             ),
-            Self::SonicRoute { from, to } => quoted(
-                match loc {
-                    Locale::Ru => "Маршрут ",
-                    Locale::En => "Route ",
-                },
-                &format!("{from} → {to}"),
-            ),
             Self::Custom(s) => quoted(
                 match loc {
                     Locale::Ru => "Играет из ",
@@ -656,7 +706,6 @@ impl QueueOrigin {
                 Locale::Ru => "Плавно ко сну".to_owned(),
                 Locale::En => "Sleep Ramp".to_owned(),
             }),
-            Self::SonicRoute { from, to } => Some(format!("{from} → {to}")),
         }
     }
 
@@ -690,7 +739,6 @@ impl QueueOrigin {
             Self::Wishlist => Some("«Хочу скачать»".to_owned()),
             Self::FindSong => Some("Найти песню".to_owned()),
             Self::SleepRamp => Some("Плавно ко сну".to_owned()),
-            Self::SonicRoute { from, to } => Some(format!("{from} → {to}")),
             Self::Custom(s) => Some(s.clone()),
         }
     }
@@ -807,5 +855,37 @@ mod tests {
         assert_eq!(o.legacy_text().as_deref(), Some("Найти песню"));
         assert_eq!(QueueOrigin::from_legacy(Some("Найти песню")), o);
         assert_eq!(QueueOrigin::from_legacy(Some("Find song")), o);
+    }
+
+    #[test]
+    fn queue_origin_round_trips_and_ignores_unknown_variants() {
+        for origin in [
+            QueueOrigin::None,
+            QueueOrigin::SleepRamp,
+            QueueOrigin::Album("Группа крови".into()),
+            QueueOrigin::Search { service: Some(Service::Spotify) },
+            QueueOrigin::Radio(RadioOrigin::Liked),
+            QueueOrigin::Mix(MixTitle::Genre(7)),
+            QueueOrigin::Custom("custom".into()),
+        ] {
+            let json = serde_json::to_string(&origin).unwrap();
+            let back: QueueOrigin = serde_json::from_str(&json).unwrap();
+            assert_eq!(back, origin);
+        }
+
+        // Removed/future struct, unit, and tuple variants degrade cleanly to `None`.
+        let unknown_struct: QueueOrigin =
+            serde_json::from_str(r#"{"RemovedOrigin":{"from":"A","to":"B"}}"#).unwrap();
+        assert_eq!(unknown_struct, QueueOrigin::None);
+        let unknown_unit: QueueOrigin = serde_json::from_str(r#""FutureOrigin""#).unwrap();
+        assert_eq!(unknown_unit, QueueOrigin::None);
+        let unknown_tuple: QueueOrigin = serde_json::from_str(r#"{"FutureTuple":"x"}"#).unwrap();
+        assert_eq!(unknown_tuple, QueueOrigin::None);
+
+        let opt_null: Option<QueueOrigin> = serde_json::from_str("null").unwrap();
+        assert_eq!(opt_null, None);
+        let opt_unknown: Option<QueueOrigin> =
+            serde_json::from_str(r#"{"RemovedOrigin":{"from":"A","to":"B"}}"#).unwrap();
+        assert_eq!(opt_unknown, Some(QueueOrigin::None));
     }
 }

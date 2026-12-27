@@ -426,7 +426,7 @@ pub(super) fn current_item(lines: &[LyricLine], items: &[DisplayLine], pos: Dura
 /// fingerprint, avoiding per-frame O(L^2) interlude scans, sorting, and key hashing.
 #[derive(Clone)]
 pub(super) struct CachedDisplay {
-    fingerprint: u64,
+    pub(super) fingerprint: u64,
     len: usize,
     pub(super) items: Vec<DisplayLine>,
     pub(super) keys: Vec<u64>,
@@ -530,9 +530,21 @@ pub(super) struct Breaks {
 /// rows as paragraphs: newlines are row separators, never extra glyphs.
 ///
 /// Kept shared, so taking it every frame for every line copies no text.
+#[cfg(test)]
 pub(super) fn fixed_breaks(painter: &egui::Painter, id: egui::Id, text: &str, wrap: f32, big: f32) -> Arc<Breaks> {
-    let ctx = painter.ctx();
     let epoch = crate::typography::render_epoch(painter);
+    fixed_breaks_at(painter, id, text, wrap, big, epoch)
+}
+
+pub(super) fn fixed_breaks_at(
+    painter: &egui::Painter,
+    id: egui::Id,
+    text: &str,
+    wrap: f32,
+    big: f32,
+    epoch: (u32, u64),
+) -> Arc<Breaks> {
+    let ctx = painter.ctx();
     if let Some(b) = ctx.data(|d| d.get_temp::<Arc<Breaks>>(id))
         && b.epoch == epoch && b.text == text && b.wrap == wrap && b.big == big
     {
@@ -558,6 +570,55 @@ pub(super) fn fixed_breaks(painter: &egui::Painter, id: egui::Id, text: &str, wr
     let b = Arc::new(Breaks { text: text.to_owned(), wrap, big, epoch, forced, height: size.y, width: size.x });
     ctx.data_mut(|d| d.insert_temp(id, b.clone()));
     b
+}
+
+#[derive(Clone)]
+pub(super) struct BreaksBatch {
+    pub(super) fingerprint: u64,
+    pub(super) wrap_bits: u32,
+    pub(super) big_bits: u32,
+    pub(super) epoch: (u32, u64),
+    pub(super) breaks: Vec<Arc<Breaks>>,
+}
+
+/// Caches all lines' [`Breaks`] in one context lookup per frame instead of
+/// locking `ctx.fonts` and `ctx.data` once per lyric line.
+pub(super) fn cached_breaks_batch(
+    painter: &egui::Painter,
+    id: egui::Id,
+    fingerprint: u64,
+    lines: &[LyricLine],
+    wrap: f32,
+    big: f32,
+    scale: impl Fn(&LyricLine) -> f32,
+) -> Arc<BreaksBatch> {
+    let ctx = painter.ctx();
+    let epoch = crate::typography::render_epoch(painter);
+    let (wrap_bits, big_bits) = (wrap.to_bits(), big.to_bits());
+    let batch_id = id.with("breaks-batch");
+    if let Some(cached) = ctx.data(|d| d.get_temp::<Arc<BreaksBatch>>(batch_id))
+        && cached.fingerprint == fingerprint
+        && cached.wrap_bits == wrap_bits
+        && cached.big_bits == big_bits
+        && cached.epoch == epoch
+        && cached.breaks.len() == lines.len()
+    {
+        return cached;
+    }
+    let breaks: Vec<Arc<Breaks>> = lines
+        .iter()
+        .enumerate()
+        .map(|(i, l)| fixed_breaks_at(painter, id.with(("breaks", i)), &l.text, wrap, big * scale(l), epoch))
+        .collect();
+    let batch = Arc::new(BreaksBatch {
+        fingerprint,
+        wrap_bits,
+        big_bits,
+        epoch,
+        breaks,
+    });
+    ctx.data_mut(|d| d.insert_temp(batch_id, Arc::clone(&batch)));
+    batch
 }
 
 pub(super) fn fixed_layout(painter: &egui::Painter, text: &str, size: f32) -> Arc<Galley> {

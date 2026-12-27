@@ -125,14 +125,30 @@ pub(crate) fn write_own_ttml(path: &Path, keep: &Keep, loc: Locale) -> Result<Te
     write_xml(path, &nikgob_metadata::mark_ttml_own(&keep.ttml()), loc)
 }
 
-/// `xml` at `path` (nothing written for an empty text).
+static XML_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// `xml` at `path` (nothing written for an empty text), written atomically
+/// through a unique same-directory temp file + `sync_all()` + `rename`.
 fn write_xml(path: &Path, xml: &str, loc: Locale) -> Result<Text, String> {
+    use std::io::Write;
     let text = Text::from_ttml(xml).ok_or_else(|| activity_in(loc).empty_text.to_owned())?;
     let long = nikgob_import::sanitize::long_path(path);
     if let Some(dir) = long.parent() {
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     }
-    std::fs::write(&long, xml).map_err(|e| e.to_string())?;
+    let seq = XML_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = long.with_file_name(format!(".nikgob-ttml.{}.{seq}.tmp", std::process::id()));
+    let write_res = (|| -> std::io::Result<()> {
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(xml.as_bytes())?;
+        f.sync_all()?;
+        drop(f);
+        std::fs::rename(&tmp, &long)
+    })();
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.to_string());
+    }
     Ok(text)
 }
 
@@ -630,6 +646,7 @@ mod tests {
             std::fs::create_dir_all(d).unwrap();
         }
         let models = dir.join("models");
+        #[cfg(feature = "align")]
         for s in nikgob_align::catalog::ALL {
             std::fs::create_dir_all(models.join(s.dir)).unwrap();
             std::fs::write(models.join(s.dir).join(".ready"), b"").unwrap();
@@ -1005,6 +1022,7 @@ mod tests {
     /// Crafted timing for a local track saves `.ttml` and the audio tag
     /// automatically without needing an extra `Command::SaveLyrics` and
     /// without racing raw `embed_lyrics`.
+    #[cfg(feature = "align")]
     #[test]
     fn crafted_local_lyrics_auto_save_without_command() {
         let dir = tempfile::tempdir().unwrap();
@@ -1054,6 +1072,7 @@ mod tests {
     /// Crafted timing for a stream track saves `.ttml` automatically into the
     /// artist's folder (with default `lyrics_stream_keep == 0`), transitions
     /// to `LyricsHome::Computer`, and does not trigger a song download.
+    #[cfg(feature = "align")]
     #[test]
     fn crafted_stream_lyrics_auto_save_to_artist_folder() {
         let dir = tempfile::tempdir().unwrap();
@@ -1092,6 +1111,7 @@ mod tests {
 
     /// Crafting an online source never overwrites an existing hand-edited `Own`
     /// `.ttml`, while crafting `Own` itself auto-saves the updated own `.ttml`.
+    #[cfg(feature = "align")]
     #[test]
     fn crafted_lyrics_preserve_own_text_and_auto_save_own_timing() {
         let dir = tempfile::tempdir().unwrap();

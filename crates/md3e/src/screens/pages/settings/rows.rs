@@ -365,7 +365,7 @@ pub(crate) fn set_column_right(ctx: &egui::Context, right: f32) {
     ctx.data_mut(|d| d.insert_temp(egui::Id::new("settings-column-right"), right));
 }
 
-fn column_room(ui: &Ui) -> f32 {
+pub(crate) fn column_room(ui: &Ui) -> f32 {
     let right = ui.ctx().data(|d| d.get_temp::<f32>(egui::Id::new("settings-column-right"))).unwrap_or(f32::INFINITY);
     ui.available_width().min(right - ui.cursor().left()).max(0.0)
 }
@@ -591,17 +591,43 @@ pub(crate) struct Num {
     pct: bool,
     /// A countable unit, pluralized by the locale's rule (days).
     unit: Option<PluralForms>,
+    /// A MiB value that switches to GiB at 1024 MiB.
+    auto_gb: bool,
 }
 
 impl Num {
     /// `lo..=hi` in steps of `step`, shown with `dec` decimals and `suffix`.
     pub(crate) const fn new(lo: f32, hi: f32, step: f32, dec: usize, suffix: &'static str) -> Self {
-        Self { lo, hi, step, mul: 1.0, dec, suffix, plus: false, zero: None, pct: false, unit: None }
+        Self {
+            lo,
+            hi,
+            step,
+            mul: 1.0,
+            dec,
+            suffix,
+            plus: false,
+            zero: None,
+            pct: false,
+            unit: None,
+            auto_gb: false,
+        }
     }
 
     /// A share `lo..=hi` (1 = 100 %), in percent.
     pub(crate) const fn pct(lo: f32, hi: f32, step: f32) -> Self {
-        Self { lo, hi, step, mul: 100.0, dec: 0, suffix: "", plus: false, zero: None, pct: true, unit: None }
+        Self {
+            lo,
+            hi,
+            step,
+            mul: 100.0,
+            dec: 0,
+            suffix: "",
+            plus: false,
+            zero: None,
+            pct: true,
+            unit: None,
+            auto_gb: false,
+        }
     }
 
     pub(crate) const fn signed(mut self) -> Self {
@@ -627,6 +653,12 @@ impl Num {
         self
     }
 
+    /// Shows a MiB value as MB below 1 GiB and GB at or above 1 GiB.
+    pub(crate) const fn mb_auto_gb(mut self) -> Self {
+        self.auto_gb = true;
+        self
+    }
+
     /// On a step, inside the range.
     pub(crate) fn snap(&self, v: f32) -> f32 {
         ((v / self.step).round() * self.step).clamp(self.lo, self.hi)
@@ -641,10 +673,6 @@ impl Num {
         ((v - self.lo) / (self.hi - self.lo)).clamp(0.0, 1.0)
     }
 
-    pub(crate) fn fmt(&self, v: f32) -> String {
-        self.fmt_in(i18n::locale(), v)
-    }
-
     /// The value in `loc`: the decimal separator, the percent suffix and the
     /// plural unit all come from the locale's table.
     pub(crate) fn fmt_in(&self, loc: i18n::Locale, v: f32) -> String {
@@ -653,6 +681,9 @@ impl Num {
             && v.abs() < self.step * 0.5
         {
             return z.to_owned();
+        }
+        if self.auto_gb {
+            return mb_auto_gb_in(loc, (v * self.mul).round().max(0.0) as u32);
         }
         let mut t = format!("{:.*}", self.dec, v * self.mul);
         // No «-0».
@@ -713,16 +744,17 @@ fn slider_row(ui: &mut Ui, id: Id, note: Option<Note<'_>>, value: f32, num: Num,
         note,
         |ui| {
             let s = Theme::get(ui.ctx()).scheme;
+            let loc = current_locale(ui.ctx());
             ui.spacing_mut().item_spacing.x = 8.0;
             let w = slider_width(ui, extra_w + VALUE_W + 8.0);
             let o = Slider::new(("set-slider", id), num.frac(value))
                 .width(w)
                 .track(8.0)
                 .smooth(true)
-                .value_label(move |v| num.fmt(num.at(v)))
+                .value_label(move |v| num.fmt_in(loc, num.at(v)))
                 .show(ui);
             dragged = o.committed.or(o.dragging.filter(|_| live)).map(|v| num.at(v));
-            let shown = num.fmt(dragged.unwrap_or(value));
+            let shown = num.fmt_in(loc, dragged.unwrap_or(value));
             ui.add_sized(
                 vec2(VALUE_W, 20.0),
                 egui::Label::new(TypeRole::BodyMedium.style().rich(shown, s.on_surface_variant)).selectable(false),
@@ -778,6 +810,11 @@ fn speed_step(raw: f32) -> f32 {
 /// «без лимита», «500 КиБ/с», «1,5 МиБ/с».
 pub(crate) fn fmt_speed(kbps: u32) -> String {
     i18n::settings_tabs::fmt_speed(kbps)
+}
+
+/// Formats a MiB count as a locale-aware MB/GB value in `loc`.
+pub(crate) fn mb_auto_gb_in(loc: i18n::Locale, mb: u32) -> String {
+    i18n::settings_tabs::fmt_size_in(loc, u64::from(mb) * 1_048_576)
 }
 
 /// A speed-limit row: the value under the pointer while dragging, and the

@@ -1194,6 +1194,7 @@ mod tests {
             .is_test(true)
             .filter_level(log::LevelFilter::Info)
             .try_init();
+        let _ = rustls::crypto::ring::default_provider().install_default();
         let dir = tempfile::tempdir().unwrap();
         let rp = RustyPipe::builder()
             .storage_dir(dir.path())

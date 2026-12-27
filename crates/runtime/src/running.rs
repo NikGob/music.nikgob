@@ -306,6 +306,14 @@ impl Worker {
     /// torrents) and «Хочу скачать» (the items' lines), from the same
     /// numbers.
     pub(crate) fn publish_running(&mut self) {
+        if self.streaming.wish.runs.runs.is_empty()
+            && self.streaming.wish.torrent_transfers.is_empty()
+            && self.streaming.wish.transfers.is_empty()
+            && self.streaming.wish.runs.shown.as_ref().is_none_or(Vec::is_empty)
+            && self.importing_wishes().is_empty()
+        {
+            return;
+        }
         let now = Instant::now();
         let offline = self.effective_offline();
         let bytes = self.streaming.wish.direct_bytes();

@@ -19,11 +19,12 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, Sender};
-use nikgob_align::catalog::{self, ModelId, ModelState};
+use nikgob_align::catalog::{self, DOWNLOAD_DISK_RESERVE_BYTES, ModelId, ModelState};
 use nikgob_align::deep::Deep;
-use nikgob_align::fit::{Fit, Timing};
+use nikgob_align::fit::Fit;
+pub(crate) use nikgob_align::fit::{Timing, plain_lines};
 use nikgob_align::pipeline::{Route, fallback};
-use nikgob_align::{Aligner, Catalog, Device, Error, Prepared, Stage};
+use nikgob_align::{Aligner, Catalog, Device, Error, GpuOwner, Prepared, Stage, gpu_arbiter};
 use nikgob_core::i18n::{Locale, activity_in};
 use nikgob_core::lyrics::{LyricLine, LyricsSource, LyricsSync};
 use nikgob_core::model::{SourceKind, TrackId, score};
@@ -68,8 +69,9 @@ const KEEP_LOADED: Duration = Duration::from_secs(25);
 /// The library pass looks for the heavy jobs' turn again this often while
 /// another heavy job holds it.
 const HEAVY_RETRY: Duration = Duration::from_secs(5);
-/// CPU threads of the models.
-const THREADS: usize = 3;
+/// CPU threads of the models (capped at 2 so normal-priority ONNX intra-op
+/// workers never starve UI rendering during playback).
+const THREADS: usize = 2;
 /// How often, and how many times a round, the check of a clip looks for
 /// its whole audio in the stream cache (it is there once the download
 /// ends); rounds go on while the clip is the current track.
@@ -154,6 +156,9 @@ pub(crate) enum Req {
     Remove(ModelId),
     Settings(Settings),
     Playing(bool),
+    /// Sent by the process-wide [`GpuArbiter`] evictor when another subsystem
+    /// needs the GPU and the aligner holds a resident DirectML session.
+    UnloadGpu,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -268,8 +273,18 @@ impl AlignService {
         let catalog = Catalog::new(models);
         self.catalog = Some(catalog.clone());
         self.last_deep_gpu = Some((settings.deep, settings.gpu));
+        let evict_tx = req_tx.clone();
+        gpu_arbiter().register_evictor(
+            GpuOwner::Align,
+            Arc::new(move || {
+                if evict_tx.send(Req::UnloadGpu).is_err() {
+                    gpu_arbiter().mark_unloaded(GpuOwner::Align);
+                }
+            }),
+        );
         let spawned = std::thread::Builder::new().name("nikgob-align".into()).spawn(move || {
             crate::quiet::lower_priority();
+            let _ = catalog.cleanup_stale();
             let mut t = Thread::new(lib, root, catalog, settings, tx, req_rx, stop, start);
             t.cancel = cancel;
             t.checks = checks;
@@ -282,7 +297,10 @@ impl AlignService {
                 self.tx = Some(req_tx);
                 self.thread = Some(h);
             }
-            Err(e) => log::warn!("align: cannot start: {e}"),
+            Err(e) => {
+                gpu_arbiter().unregister(GpuOwner::Align);
+                log::warn!("align: cannot start: {e}");
+            }
         }
     }
 
@@ -343,7 +361,10 @@ impl AlignService {
 
     pub(crate) fn shutdown(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
-        self.tx = None;
+        gpu_arbiter().unregister(GpuOwner::Align);
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(Req::UnloadGpu);
+        }
         if let Some(h) = self.thread.take() {
             let deadline = Instant::now() + Duration::from_secs(5);
             while !h.is_finished() && Instant::now() < deadline {
@@ -575,6 +596,15 @@ impl Thread {
         self.checking.is_some_and(|n| self.checks.load(Ordering::Relaxed) > n)
     }
 
+    fn unload_aligner(&mut self) {
+        if self.aligner.loaded() {
+            self.aligner.unload();
+            self.auto_held = false;
+            crate::release_thread_memory();
+        }
+        gpu_arbiter().mark_unloaded(GpuOwner::Align);
+    }
+
     /// Takes what came in; settings apply at once, jobs queue.
     fn take(&mut self, req: Req) {
         match req {
@@ -588,9 +618,8 @@ impl Thread {
                     self.offline = false;
                 }
                 self.aligner.set_deep(s.deep());
-                if (device_changed || deep_disabled) && self.aligner.loaded() {
-                    self.aligner.unload();
-                    self.auto_held = false;
+                if device_changed || deep_disabled {
+                    self.unload_aligner();
                 }
                 let relocalize = s.locale != self.settings.locale;
                 self.settings = s;
@@ -601,10 +630,11 @@ impl Thread {
                 }
             }
             Req::Playing(p) => self.playing = p,
+            Req::UnloadGpu => {
+                self.unload_aligner();
+            }
             Req::Remove(id) => {
-                if self.aligner.loaded() {
-                    self.aligner.unload();
-                }
+                self.unload_aligner();
                 if let Err(e) = self.aligner.catalog().remove(id) {
                     self.send(Msg::Error(e.to_string()));
                 }
@@ -638,12 +668,22 @@ impl Thread {
     }
 
     fn run(&mut self) {
+        struct UnregisterAlignGpu;
+        impl Drop for UnregisterAlignGpu {
+            fn drop(&mut self) {
+                gpu_arbiter().unregister(GpuOwner::Align);
+                crate::release_thread_memory();
+            }
+        }
+        let _gpu_guard = UnregisterAlignGpu;
+
         self.models();
         if let Ok(c) = self.lib.alignment_counts(MADE_BY) {
             self.send(Msg::Counts(c));
         }
         loop {
             if self.stopped() {
+                self.unload_aligner();
                 return;
             }
             while let Ok(r) = self.rx.try_recv() {
@@ -670,6 +710,7 @@ impl Thread {
                     // settings' mode to the jobs after it.
                     self.aligner.set_deep(self.settings.deep());
                     self.aligner.set_spare_card(true);
+                    self.unload_aligner();
                     match asked {
                         Some((track, None)) => self.send(Msg::Checked { track, rows: Vec::new(), heard: None }),
                         Some((track, Some(source))) => {
@@ -681,6 +722,7 @@ impl Thread {
                 }
                 self.last_work = Instant::now();
                 self.after_job(done);
+                crate::release_thread_memory();
                 continue;
             }
             // While a game is in front the pass waits (the models it kept go
@@ -705,19 +747,22 @@ impl Thread {
                         self.last_work = Instant::now();
                         self.pass_at = Instant::now() + rest;
                         self.after_job(Done::Automatic);
+                        crate::release_thread_memory();
                         continue;
                     }
-                    Ok(false) => {}
+                    Ok(false) => {
+                        crate::release_thread_memory();
+                    }
                     Err(_) => {
                         log::error!("align: the library pass broke off");
+                        self.unload_aligner();
                         self.send(Msg::Job(None));
                         self.pass_at = Instant::now() + Duration::from_secs(30 * 60);
                     }
                 }
             }
             if self.aligner.loaded() && self.last_work.elapsed() > KEEP_LOADED {
-                self.aligner.unload();
-                self.auto_held = false;
+                self.unload_aligner();
             }
             let mut wait = if Instant::now() < self.pass_at { (self.pass_at - Instant::now()).min(Duration::from_secs(30)) } else { Duration::from_secs(30) };
             if self.aligner.loaded() {
@@ -727,7 +772,10 @@ impl Thread {
             match self.rx.recv_timeout(wait) {
                 Ok(r) => self.take(r),
                 Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
-                Err(crossbeam_channel::RecvTimeoutError::Disconnected) => return,
+                Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
+                    self.unload_aligner();
+                    return;
+                }
             }
         }
     }
@@ -741,8 +789,7 @@ impl Thread {
         }
         self.note(done);
         if self.wants_free() && self.aligner.loaded() {
-            self.aligner.unload();
-            self.auto_held = false;
+            self.unload_aligner();
         }
     }
 
@@ -864,6 +911,20 @@ impl Thread {
             .filter(|id| asked || self.settings.models_auto || !fallback(*id).is_some_and(|f| self.aligner.catalog().ready(f)))
             .collect();
         let total: u64 = lacking.iter().map(|id| id.spec().size()).sum();
+        if total > 0 && (asked || self.settings.models_auto) {
+            if let Some(free) = crate::free_bytes(self.aligner.catalog().dir()) {
+                let required = total.saturating_add(DOWNLOAD_DISK_RESERVE_BYTES);
+                if free < required {
+                    let e = Error::Download(format!(
+                        "insufficient disk space: need {} MiB free, have {} MiB",
+                        required.div_ceil(1 << 20),
+                        free / (1 << 20)
+                    ));
+                    self.send(Msg::Error(e.to_string()));
+                    return Err(e);
+                }
+            }
+        }
         let mut before = 0u64;
         for &id in ids {
             if self.aligner.catalog().ready(id) {
@@ -1049,47 +1110,79 @@ impl Thread {
             self.ensure(&[ModelId::Whisper], false, asked.then_some(track))?;
         }
         self.ensure_for(texts, false, asked.then_some(track))?;
-        let main = texts.iter().find_map(|t| Route::of(&t.lines)).map(|r| self.aligner.usable(r.main));
-        let mut prep = self.prepare(track, path, main, asked)?;
-        let mut rows = Vec::new();
-        for t in texts {
-            if Aligner::needs(&t.lines).is_none() {
-                continue;
-            }
-            let fit = self.fit(track, &mut prep, t, asked)?;
-            let row = row_of(t, fit.as_ref(), self.settings.keep_misfits);
-            if let Err(e) = self.lib.put_lyrics_aligned(track, &row) {
-                log::warn!("align: storing {track}: {e}");
-            }
-            rows.push(row);
-        }
-        let mut heard = None;
-        // Heard from scratch only where there is no text at all.
-        if wants_heard && texts.is_empty() {
-            self.ensure(&[ModelId::Whisper, ModelId::AlignerRu, ModelId::AlignerJa, ModelId::AlignerMms], false, asked.then_some(track))?;
-            let mut aligner = std::mem::replace(&mut self.aligner, Aligner::new(Catalog::new(""), Device::Cpu, 1));
-            let r = {
-                let mut progress = self.progress(track, asked);
-                aligner.recognise(&mut prep, &[], &mut progress)
+        let mut gpu_lease = if self.settings.gpu {
+            let stop_check = || {
+                self.stopped()
+                    || self.superseded()
+                    || (!asked && (!self.rx.is_empty() || crate::quiet::busy()))
             };
-            self.aligner = aligner;
-            let lines = r?;
-            let body = Text::from_lines(lines.clone()).and_then(|t| t.body());
-            if let Err(e) = self.lib.put_lyrics_text(track, LyricsSource::Recognized.key(), body.as_deref()) {
-                log::warn!("align: storing the heard text of {track}: {e}");
+            Some(gpu_arbiter().acquire(GpuOwner::Align, &stop_check).ok_or(Error::Stopped)?)
+        } else {
+            None
+        };
+        let main = texts.iter().find_map(|t| Route::of(&t.lines)).map(|r| self.aligner.usable(r.main));
+        let run_res = (|| -> Result<(), Error> {
+            let mut prep = self.prepare(track, path, main, asked)?;
+            let mut rows = Vec::new();
+            for t in texts {
+                if Aligner::needs(&t.lines).is_none() {
+                    continue;
+                }
+                let fit = self.fit(track, &mut prep, t, asked)?;
+                let row = row_of(t, fit.as_ref(), self.settings.keep_misfits);
+                if let Err(e) = self.lib.put_lyrics_aligned(track, &row) {
+                    log::warn!("align: storing {track}: {e}");
+                }
+                rows.push(row);
             }
-            heard = Some(lines);
+            let mut heard = None;
+            // Heard from scratch only where there is no text at all.
+            if wants_heard && texts.is_empty() {
+                self.ensure(&[ModelId::Whisper, ModelId::AlignerRu, ModelId::AlignerJa, ModelId::AlignerMms], false, asked.then_some(track))?;
+                let mut aligner = std::mem::replace(&mut self.aligner, Aligner::new(Catalog::new(""), Device::Cpu, 1));
+                let r = {
+                    let mut progress = self.progress(track, asked);
+                    aligner.recognise(&mut prep, &[], &mut progress)
+                };
+                self.aligner = aligner;
+                let lines = r?;
+                let body = Text::from_lines(lines.clone()).and_then(|t| t.body());
+                if let Err(e) = self.lib.put_lyrics_text(track, LyricsSource::Recognized.key(), body.as_deref()) {
+                    log::warn!("align: storing the heard text of {track}: {e}");
+                }
+                heard = Some(lines);
+            }
+            self.send(Msg::Checked { track, rows, heard });
+            Ok(())
+        })();
+        if (!self.aligner.loaded() || self.aligner.device() != Device::Gpu)
+            && let Some(lease) = gpu_lease.take()
+        {
+            lease.release_unloaded();
         }
-        self.send(Msg::Checked { track, rows, heard });
-        Ok(())
+        run_res
     }
 
     fn craft(&mut self, track: TrackId, path: &Path, text: &AlignText, target: LyricsSync) -> Result<Vec<LyricLine>, Error> {
         self.ensure_for(std::slice::from_ref(text), true, Some(track))?;
+        let mut gpu_lease = if self.settings.gpu {
+            let stop_craft = || self.stopped() || self.cancelled();
+            Some(gpu_arbiter().acquire(GpuOwner::Align, &stop_craft).ok_or(Error::Stopped)?)
+        } else {
+            None
+        };
         let main = Route::of(&text.lines).map(|r| self.aligner.usable(r.main));
-        let mut prep = self.prepare(track, path, main, true)?;
-        let fit = self.fit(track, &mut prep, text, true)?.ok_or_else(|| Error::Model(activity_in(self.locale()).text_not_alignable.into()))?;
-        Ok(if target == LyricsSync::Line { to_lines(&fit.lines) } else { fit.lines })
+        let run_res = (|| -> Result<Vec<LyricLine>, Error> {
+            let mut prep = self.prepare(track, path, main, true)?;
+            let fit = self.fit(track, &mut prep, text, true)?.ok_or_else(|| Error::Model(activity_in(self.locale()).text_not_alignable.into()))?;
+            Ok(if target == LyricsSync::Line { to_lines(&fit.lines) } else { fit.lines })
+        })();
+        if (!self.aligner.loaded() || self.aligner.device() != Device::Gpu)
+            && let Some(lease) = gpu_lease.take()
+        {
+            lease.release_unloaded();
+        }
+        run_res
     }
 
     /// One track of the background pass; false when there is none to do.

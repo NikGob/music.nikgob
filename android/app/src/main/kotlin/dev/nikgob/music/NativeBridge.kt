@@ -75,6 +75,10 @@ object NativeBridge {
     private var sslCertDirPrepared = false
     @Volatile
     private var connectivityReported = false
+    @Volatile
+    private var activityForeground = false
+    @Volatile
+    private var explicitStopActive = false
 
     init {
         System.loadLibrary("nikgob_android")
@@ -83,6 +87,12 @@ object NativeBridge {
     fun initContext(context: Context) {
         appContext = context.applicationContext
     }
+
+    fun setActivityForeground(fg: Boolean) {
+        activityForeground = fg
+    }
+
+    fun isActivityForeground(): Boolean = activityForeground
 
     fun ensureSslCertDir() {
         if (sslCertDirPrepared) return
@@ -197,6 +207,7 @@ object NativeBridge {
 
     private fun prepareProcessEnvironment(appCtx: Context) {
         ensureSslCertDir()
+        pushSystemLocaleAndCacheDir(appCtx)
         if (!connectivityReported) {
             val cm = appCtx.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
             if (cm != null) {
@@ -232,7 +243,7 @@ object NativeBridge {
         }
         Thread({
             try {
-                val ok = startHostHeadless(appCtx, dataDir)
+                val ok = startHostHeadless(appCtx, dataDir, appCtx.cacheDir?.absolutePath ?: "")
                 Log.i("nikgob", "media-bridge: headless host boot finished ok=$ok")
                 if (ok) {
                     requestMediaNotice()
@@ -251,11 +262,22 @@ object NativeBridge {
     }
 
     fun onExplicitStop() {
+        markExplicitStop()
         if (Looper.myLooper() == Looper.getMainLooper()) {
             serviceRef.get()?.handleExplicitStop()
         } else {
             mainHandler.post { serviceRef.get()?.handleExplicitStop() }
         }
+    }
+
+    fun markExplicitStop() {
+        explicitStopActive = true
+        lastNoticeJson = null
+        noticeSeq.incrementAndGet()
+    }
+
+    fun clearExplicitStop() {
+        explicitStopActive = false
     }
 
     fun attachActivity(activity: MainActivity?) {
@@ -393,7 +415,10 @@ object NativeBridge {
 
     // --- Kotlin -> Rust ---
     @JvmStatic external fun isHostReady(): Boolean
-    @JvmStatic external fun startHostHeadless(context: Context, dataDir: String): Boolean
+    @JvmStatic external fun startHostHeadless(context: Context, dataDir: String, cacheDir: String): Boolean
+    @JvmStatic external fun onSystemLocaleChanged(tag: String)
+    @JvmStatic external fun onCacheDir(cacheDir: String)
+    @JvmStatic external fun appLocaleCode(): String
     @JvmStatic external fun shutdownHost()
     @JvmStatic external fun onWifiNetwork(networkHandle: Long, tailscaleActive: Boolean)
     @JvmStatic external fun onSoundCloudLoginResult(attemptId: Long, status: Int, cookie: String)
@@ -419,6 +444,22 @@ object NativeBridge {
     // --- Rust -> Kotlin ---
     @JvmStatic
     fun deviceModel(): String = Build.MODEL ?: "Android"
+
+    @JvmStatic
+    fun systemLocaleTag(): String = java.util.Locale.getDefault().toLanguageTag()
+
+    @JvmStatic
+    fun cacheDir(): String = (activityRef.get() ?: appContext)?.cacheDir?.absolutePath ?: ""
+
+    fun safeAppLocaleCode(): String? =
+        runCatching { if (isHostReady()) appLocaleCode().takeIf { it.isNotBlank() } else null }.getOrNull()
+
+    fun pushSystemLocaleAndCacheDir(context: Context) {
+        runCatching { onSystemLocaleChanged(java.util.Locale.getDefault().toLanguageTag()) }
+        context.cacheDir?.absolutePath?.takeIf { it.isNotEmpty() }?.let {
+            runCatching { onCacheDir(it) }
+        }
+    }
 
     /**
      * Reports whether this device has at least one accessible camera suitable
@@ -494,6 +535,17 @@ object NativeBridge {
 
     @JvmStatic
     fun onMediaNotice(json: String) {
+        if (explicitStopActive) {
+            if (shouldUseMediaForegroundStart(json)) {
+                explicitStopActive = false
+            } else {
+                val ctx = activityRef.get() ?: appContext
+                if (ctx != null) {
+                    applySyncFromNotice(ctx, json, mediaHoldingForeground = isServiceInForeground())
+                }
+                return
+            }
+        }
         lastNoticeJson = json
         val seq = noticeSeq.incrementAndGet()
         mainHandler.post {
@@ -646,6 +698,9 @@ object NativeBridge {
 
     fun shouldClearSoundCloudCookies(attemptId: Long): Boolean =
         soundCloudActiveAttempt == 0L || soundCloudActiveAttempt == attemptId
+
+    fun shouldClearYoutubeCookies(attemptId: Long): Boolean =
+        youtubeActiveAttempt == 0L || youtubeActiveAttempt == attemptId
 
     @JvmStatic
     fun openSoundCloudLogin(attemptId: Long) {

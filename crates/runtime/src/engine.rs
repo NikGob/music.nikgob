@@ -107,6 +107,37 @@ impl Engine {
         self.next.as_ref().is_some_and(|n| n.id == id)
     }
 
+    /// Queue entry id currently held as the preloaded next item, if any.
+    pub(crate) fn next_id(&self) -> Option<u64> {
+        self.next.as_ref().map(|n| n.id)
+    }
+
+    /// Updates pre-attached stems on the preloaded next item when its entry id
+    /// matches `id`, hot-attaching or detaching in place via `inner.attach_stems`
+    /// / `inner.detach_stems` so a gapless transition already in flight is never
+    /// torn down or reopened by a duplicate `set_next` call.
+    pub(crate) fn set_next_stems(&mut self, id: u64, stems: Option<crate::PlayStems>) {
+        let Some(cur) = self.next.as_mut().filter(|n| n.id == id) else {
+            return;
+        };
+        if cur.stems == stems {
+            return;
+        }
+        cur.stems = stems.clone();
+        match stems {
+            Some(s) => self.inner.attach_stems(id, s.inst, s.vocals),
+            None => self.inner.detach_stems(id),
+        }
+    }
+
+    /// Clears pre-attached stems from whichever item is currently preloaded as
+    /// `next`, if it had stems attached.
+    pub(crate) fn clear_next_stems(&mut self) {
+        if let Some(id) = self.next.as_ref().filter(|n| n.stems.is_some()).map(|n| n.id) {
+            self.set_next_stems(id, None);
+        }
+    }
+
     /// What the engine holds as the next item, as far as it was told.
     #[cfg(test)]
     pub(crate) fn next(&self) -> Option<&PlayRequest> {
@@ -167,6 +198,12 @@ mod tests {
         fn position(&self) -> Duration {
             Duration::ZERO
         }
+        fn attach_stems(&mut self, id: u64, _: PathBuf, _: PathBuf) {
+            self.0.lock().unwrap().push(format!("attach {id}"));
+        }
+        fn detach_stems(&mut self, id: u64) {
+            self.0.lock().unwrap().push(format!("detach {id}"));
+        }
     }
 
     fn req(id: u64, file: &str) -> PlayRequest {
@@ -177,6 +214,7 @@ mod tests {
             duration: None,
             speed: nikgob_view::SpeedVariant::default(),
             keep_timbre: false,
+            stems: None,
         }
     }
 
@@ -244,5 +282,26 @@ mod tests {
         e.set_next(next());
         assert_eq!(calls.take(), ["next 2", "play 1", "next 2", "next 2", "next 2", "next 2"]);
         assert!(e.next().is_some());
+    }
+
+    #[test]
+    fn set_next_stems_routes_through_attach_and_detach_without_reopening_next() {
+        let calls = Calls::default();
+        let mut e = Engine::new(Box::new(calls.clone()));
+        e.set_next(Some(req(4, "d.flac")));
+        assert_eq!(calls.take(), ["next 4"]);
+
+        let stems = crate::PlayStems::new(PathBuf::from("inst.opus"), PathBuf::from("voc.opus"));
+        e.set_next_stems(4, Some(stems.clone()));
+        // Duplicate attach with identical stems is a no-op.
+        e.set_next_stems(4, Some(stems));
+        // Wrong id is ignored.
+        e.set_next_stems(99, None);
+        // Detaching routes through detach_stems without calling set_next.
+        e.clear_next_stems();
+        e.clear_next_stems();
+
+        assert_eq!(calls.take(), ["attach 4", "detach 4"]);
+        assert!(e.next().is_some_and(|n| n.stems.is_none()));
     }
 }

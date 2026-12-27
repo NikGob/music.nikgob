@@ -91,18 +91,17 @@ fn backup(conn: &Connection, version: u32) -> Result<Option<PathBuf>> {
         .query_row("SELECT file FROM pragma_database_list WHERE name = 'main'", [], |r| r.get(0))
         .optional()?;
     let Some(db) = file.filter(|f| !f.is_empty()).map(PathBuf::from) else { return Ok(None) };
-    let dir = db
-        .parent()
-        .map(PathBuf::from)
-        .unwrap_or_default()
-        .join(format!("backup-before-schema-v{version}-{}", crate::repairs::ymd(crate::util::now_ms())));
+    let parent = db.parent().map(PathBuf::from).unwrap_or_default();
+    let dir = parent.join(format!("backup-before-schema-v{version}-{}", crate::repairs::ymd(crate::util::now_ms())));
     let to = dir.join("library.sqlite");
     if to.exists() {
+        crate::repairs::prune_old_backups(&parent, Some(&dir));
         return Ok(Some(to));
     }
     std::fs::create_dir_all(&dir)?;
     conn.execute("VACUUM INTO ?1", [to.to_string_lossy()])?;
     log::info!("library: backed up to {} before the schema v{version}", to.display());
+    crate::repairs::prune_old_backups(&parent, Some(&dir));
     Ok(Some(to))
 }
 

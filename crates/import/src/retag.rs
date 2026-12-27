@@ -152,7 +152,7 @@ impl Importer {
             .active_source(track)?
             .filter(|s| s.kind.is_local())
             .ok_or_else(|| ImportError::Other("the track has no local file".into()))?;
-        let path = PathBuf::from(&src.locator);
+        let path = crate::trash::resolve_locator(&self.config().library_dir, &src.locator);
         self.check_in_library(&path)?;
         let (set, _) = tags::read_tags(&path)?;
         Ok((path, set))
@@ -190,7 +190,7 @@ impl Importer {
             .filter(|s| s.kind.is_local())
             .ok_or_else(|| ImportError::Other("the track has no local file".into()))?;
         let old_src = src.clone();
-        let path = PathBuf::from(&src.locator);
+        let path = crate::trash::resolve_locator(&self.config().library_dir, &src.locator);
         self.check_in_library(&path)?;
         let (mut set, _) = tags::read_tags(&path)?;
         let (old_artist, old_aa) = (set.artist.clone(), set.album_artist.clone());
@@ -279,7 +279,7 @@ impl Importer {
         let layout = layout_input(&identity);
         let lib_dir = &self.config().library_dir;
         let desired = layout.target_path(lib_dir, &ext);
-        let moving = path.starts_with(lib_dir) && desired != path;
+        let moving = fsutil::inside_roots(&path, &[lib_dir]) && desired != path;
         let target = if moving {
             // A change of letter case only names the same file on a
             // case-insensitive volume: rename it, do not dodge to "(2)".
@@ -295,7 +295,7 @@ impl Importer {
         let old_dir = path.parent().map(PathBuf::from).unwrap_or_default();
         let new_dir = target.parent().map(PathBuf::from).unwrap_or_default();
         let dir_changed = moving && new_dir != old_dir;
-        if moving && let Err(e) = fsutil::create_dir_all(&new_dir) {
+        if moving && let Err(e) = fsutil::create_dir_inside(&new_dir, lib_dir).map_err(|e| ImportError::io(&new_dir, e)) {
             rollback_db(&mut store, false, &touched_artists);
             return Err(e);
         }
@@ -354,7 +354,7 @@ impl Importer {
             let old_lrc = path.with_extension("lrc");
             let new_lrc = target.with_extension("lrc");
             if old_lrc != new_lrc
-                && long_path(&old_lrc).exists()
+                && fsutil::plain_file_inside(&old_lrc, lib_dir)
                 && (!long_path(&new_lrc).exists() || same_file(&old_lrc, &new_lrc))
                 && fsutil::move_file(&old_lrc, &new_lrc).is_ok()
             {

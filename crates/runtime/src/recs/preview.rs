@@ -49,6 +49,7 @@ pub fn preview_home_with(lib: &Library, library_dir: &std::path::Path, prefs: &v
     let input = BuildInput {
         lib: lib.clone(),
         index: index.clone(),
+        prev_index: None,
         day,
         locale: prefs.resolved_locale(),
         epoch: epoch.clone(),
@@ -85,7 +86,7 @@ pub fn preview_home_with(lib: &Library, library_dir: &std::path::Path, prefs: &v
     Ok(HomePreview {
         catalog: built.snap.catalog.len(),
         vectors,
-        events: lib.listening_events().map_or(0, |e| e.len()),
+        events: lib.listening_events_shared().map_or(0, |e| e.len()),
         likes: lib.liked_track_ids().map_or(0, |l| l.len()),
         history: h.history,
         daylist_tracks: h.daylist.as_ref().map_or(0, |d| d.picks.len()),
@@ -106,7 +107,7 @@ pub fn preview_home_with(lib: &Library, library_dir: &std::path::Path, prefs: &v
 pub fn preview_replay(lib: &Library) -> Result<nikgob_recs::model::ReplayReport, String> {
     let preview = ModelPreview::of(lib)?;
     let snap = &preview.snap;
-    Ok(nikgob_recs::model::replay(&snap.catalog, &preview.history, ModelInput { index: &snap.index, types: Some(&snap.types), weights: None, graph: None }))
+    Ok(nikgob_recs::model::replay(&snap.catalog, &preview.history, ModelInput { index: snap.index.as_ref(), types: Some(&snap.types), weights: None, graph: None }))
 }
 
 /// [`preview_replay`] with the recommendations' settings of `prefs`: the
@@ -115,7 +116,7 @@ pub fn preview_replay_with(lib: &Library, prefs: &v::Prefs) -> Result<nikgob_rec
     let preview = ModelPreview::of_with(lib, prefs)?;
     let snap = &preview.snap;
     let graph = (!preview.graph.is_empty()).then_some(&preview.graph);
-    Ok(nikgob_recs::model::replay(&snap.catalog, &preview.history, ModelInput { index: &snap.index, types: Some(&snap.types), weights: None, graph }))
+    Ok(nikgob_recs::model::replay(&snap.catalog, &preview.history, ModelInput { index: snap.index.as_ref(), types: Some(&snap.types), weights: None, graph }))
 }
 
 /// A snapshot of a library to try the radio on, as the runtime would
@@ -161,7 +162,7 @@ impl ModelPreview {
     /// finds, weighed as a build weighs them).
     pub fn dataset(&self, name: &str) -> nikgob_recs::eval::Dataset {
         let graph = (!self.graph.is_empty()).then_some(&self.graph);
-        let mut d = nikgob_recs::eval::Dataset::of(name, &self.snap.catalog, &self.snap.index, &self.snap.types, &self.history, graph);
+        let mut d = nikgob_recs::eval::Dataset::of(name, &self.snap.catalog, self.snap.index.as_ref(), &self.snap.types, &self.history, graph);
         let snap = &self.snap;
         d.new = lanes::candidates(snap, &self.new, &self.new_sources, &nikgob_recs::NewLog::default(), 1)
             .into_iter()
@@ -189,7 +190,7 @@ impl ModelPreview {
 
     /// The catalog and the sound index of the snapshot.
     pub fn catalog(&self) -> (&Catalog, &VectorIndex<TrackId>) {
-        (&self.snap.catalog, &self.snap.index)
+        (&self.snap.catalog, self.snap.index.as_ref())
     }
 
     /// The seeds of a pass of «Новое» now: the tracks, then the artists,
@@ -213,7 +214,7 @@ impl ModelPreview {
     pub fn background_playlists(&self, lib: &Library) -> Vec<String> {
         let names: HashMap<ArtistId, String> = lib.artist_names().unwrap_or_default().into_iter().collect();
         let rows = lib.rec_tracks().unwrap_or_default();
-        let events = lib.listening_events().unwrap_or_default();
+        let events = lib.listening_events_shared().unwrap_or_default();
         let tiles = tiles::input(lib, &rows, &events, names);
         let (kept, _) = played_in_background(&self.snap, &tiles, &events);
         kept.into_iter().filter_map(|k| tiles.playlists.get(k)).map(|p| p.name.clone()).collect()
@@ -291,7 +292,7 @@ impl ModelPreview {
     pub fn profiles(&self, lib: &Library) -> Vec<String> {
         let names: HashMap<ArtistId, String> = lib.artist_names().unwrap_or_default().into_iter().collect();
         let rows = lib.rec_tracks().unwrap_or_default();
-        let events = lib.listening_events().unwrap_or_default();
+        let events = lib.listening_events_shared().unwrap_or_default();
         let tiles = tiles::input(lib, &rows, &events, names.clone());
         profile_lines(&self.snap.model, &tiles, &names, v::ProfileNames::Kind, nikgob_core::i18n::locale())
     }
@@ -338,7 +339,7 @@ impl ModelPreview {
             dislikes.push(played.swap_remove(k));
         }
         let unscored: HashSet<TrackId> = dislikes.iter().copied().collect();
-        let input = || ModelInput { index: &self.snap.index, types: Some(&self.snap.types), weights: None, graph: None };
+        let input = || ModelInput { index: self.snap.index.as_ref(), types: Some(&self.snap.types), weights: None, graph: None };
         let before = nikgob_recs::model::replay_with(&self.snap.catalog, &self.history, input(), &[], &unscored);
         let after = nikgob_recs::model::replay_with(&self.snap.catalog, &self.history, input(), &dislikes, &unscored);
         (before, after, dislikes)

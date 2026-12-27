@@ -97,8 +97,6 @@ pub enum PrefPatch {
     /// «Масштаб интерфейса» from the keys (Ctrl+=, Ctrl+-, Ctrl+0); kept
     /// on a step inside the range ([`ui_scale`]).
     UiScale(f32),
-    /// The chip «✦ С дополнением» of a playlist on or off.
-    Plus { playlist: PlaylistId, on: bool },
     /// Phone Opus-only storage mode (no lossless masters, convert pulled FLAC to Opus).
     PhoneOpusOnly(bool),
     /// Double-tap gestures on the mobile player's cover art (-10s / like / +10s).
@@ -138,6 +136,9 @@ pub enum PrefPatch {
     ScrollSpeed(f32),
     /// Rapid consecutive wheel notch flick acceleration.
     ScrollFlick(bool),
+    KaraokeModel(StemModelPref),
+    KaraokeCacheMb(u32),
+    KaraokeShowButton(bool),
     /// What the settings page changed on its copy of the prefs: every
     /// field `after` has unlike `before`, laid over the prefs as they are
     /// when it comes ([`Prefs::merge_edit`]), so a copy older than a change
@@ -233,12 +234,6 @@ impl PrefPatch {
                 p.home_sections = HomeSectionSwitch::complete(list);
             }
             Self::UiScale(scale) => p.ui_scale = ui_scale(*scale),
-            Self::Plus { playlist, on } => {
-                p.plus_playlists.retain(|x| x != playlist);
-                if *on {
-                    p.plus_playlists.push(*playlist);
-                }
-            }
             Self::PhoneOpusOnly(on) => p.phone_opus_only = *on,
             Self::MobileCoverGestures(on) => p.mobile_cover_gestures = *on,
             Self::MobileSearchInBar(on) => p.mobile_search_in_bar = *on,
@@ -273,6 +268,9 @@ impl PrefPatch {
                 }
             }
             Self::ScrollFlick(on) => p.scroll_flick = *on,
+            Self::KaraokeModel(model) => p.karaoke_model = *model,
+            Self::KaraokeCacheMb(mb) => p.karaoke_cache_mb = clamp_karaoke_cache_mb(*mb),
+            Self::KaraokeShowButton(on) => p.karaoke_show_button = *on,
             Self::Edit { before, after } => p.merge_edit(before, after),
         }
     }

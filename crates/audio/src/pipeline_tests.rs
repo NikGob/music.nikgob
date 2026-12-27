@@ -37,16 +37,17 @@ fn item(id: u64, frames: u64) -> Item {
     Item {
         id,
         gain_db: 0.0,
-        src: Box::new(Silence { left: frames }),
+        src: ActiveSource::Single(Box::new(Silence { left: frames })),
         src_rate: 44_100,
         src_channels: 2,
         total_src: Some(frames),
+        backup: None,
+        stems: None,
         fx: ItemFx::default(),
         speed: Speed::ONE,
         slot: None,
         reuse_key: None,
     }
-
 }
 
 /// Reads `item` (chaining into `next`) until its own end; returns the
@@ -54,9 +55,9 @@ fn item(id: u64, frames: u64) -> Item {
 fn read_item(stream: &mut Stream, item: &mut Item, next: &mut Item) -> u64 {
     let mut out = Vec::new();
     loop {
-        match stream.read(item, Some(next), 1024, &mut out).unwrap() {
+        match stream.read(item, Some(next), 1024, &mut out, None).unwrap() {
             StreamRead::Frames(_) => {}
-            StreamRead::Pending => panic!("pending"),
+            StreamRead::Pending | StreamRead::Cancelled => panic!("pending/cancelled"),
             StreamRead::Eof => return (out.len() / 2) as u64,
         }
     }
@@ -194,7 +195,7 @@ fn keeping_the_timbre_keeps_the_exact_length_through_a_chain() {
     let frames = [44_101u64, 50_003];
     let (mut a, mut b, mut c) = (keep(item(1, frames[0])), keep(item(2, frames[1])), keep(item(3, 10)));
     let mut stream = Stream::new(&a, CFG).unwrap();
-    assert!(stream.post.is_some());
+    assert!(stream.inst.post.is_some());
     let ceil = |n: u64| (n * 400).div_ceil(441);
     assert_eq!(read_item(&mut stream, &mut a, &mut b), ceil(frames[0]));
     assert!(stream.chained);
@@ -284,15 +285,17 @@ fn vowel_item(id: u64, rate: u32, frames: u64, speed: f32, keep_formants: bool) 
     let mut item = Item {
         id,
         gain_db: 0.0,
-        src: Box::new(Vowel {
+        src: ActiveSource::Single(Box::new(Vowel {
             rate,
             frames,
             pos: 0,
             speed: f64::from(speed),
-        }),
+        })),
         src_rate: rate,
         src_channels: 2,
         total_src: Some(frames),
+        backup: None,
+        stems: None,
         fx: ItemFx::default(),
         speed: Speed::ONE,
         slot: None,
@@ -315,19 +318,19 @@ fn formant_preservation_runs_when_src_rate_times_speed_equals_device_rate() {
     let mut without_formant = vowel_item(2, 96_000, frames, 0.5, false);
 
     let mut s_on = Stream::new(&with_formant, CFG).unwrap();
-    assert!(s_on.resampler.is_none(), "ratio is 1:1, no resampler needed");
-    assert!(s_on.post.is_some(), "formant stage must run at 96 kHz @ 0.5x");
+    assert!(s_on.inst.resampler.is_none(), "ratio is 1:1, no resampler needed");
+    assert!(s_on.inst.post.is_some(), "formant stage must run at 96 kHz @ 0.5x");
 
     let mut s_off = Stream::new(&without_formant, CFG).unwrap();
-    assert!(s_off.resampler.is_none());
-    assert!(s_off.post.is_none());
+    assert!(s_off.inst.resampler.is_none());
+    assert!(s_off.inst.post.is_none());
 
     let drain_stream = |s: &mut Stream, item: &mut Item| -> Vec<f32> {
         let mut out = Vec::new();
         for _ in 0..10_000 {
-            match s.read(item, None, 1024, &mut out).unwrap() {
+            match s.read(item, None, 1024, &mut out, None).unwrap() {
                 StreamRead::Frames(_) => {}
-                StreamRead::Pending => panic!("unexpected pending"),
+                StreamRead::Pending | StreamRead::Cancelled => panic!("unexpected pending"),
                 StreamRead::Eof => return out,
             }
         }
@@ -349,7 +352,7 @@ fn formant_preservation_runs_when_src_rate_times_speed_equals_device_rate() {
     // Toggling keep_formants at 1:1 ratio must rebuild the stream on reposition.
     let mut active = Active::new(vowel_item(3, 96_000, frames, 0.5, false));
     active.prepare(CFG).unwrap();
-    assert!(active.stream.as_ref().unwrap().post.is_none());
+    assert!(active.stream.as_ref().unwrap().inst.post.is_none());
     active.item.set_fx(ItemFx {
         speed: 0.5,
         keep_formants: true,
@@ -358,7 +361,7 @@ fn formant_preservation_runs_when_src_rate_times_speed_equals_device_rate() {
     active.reposition(0).unwrap();
     assert!(active.stream.is_none(), "stream must be rebuilt to enable formant stage");
     active.prepare(CFG).unwrap();
-    assert!(active.stream.as_ref().unwrap().post.is_some());
+    assert!(active.stream.as_ref().unwrap().inst.post.is_some());
 
     // Two consecutive 96 kHz @ 0.5x items with keep_formants chain through Formant.
     let (mut a, mut b, mut c) = (
@@ -367,9 +370,542 @@ fn formant_preservation_runs_when_src_rate_times_speed_equals_device_rate() {
         vowel_item(6, 96_000, 10, 0.5, true),
     );
     let mut chained = Stream::new(&a, CFG).unwrap();
-    assert!(chained.resampler.is_none() && chained.post.is_some());
+    assert!(chained.inst.resampler.is_none() && chained.inst.post.is_some());
     assert_eq!(read_item(&mut chained, &mut a, &mut b), 10_003);
     assert!(chained.chained);
     chained.rebase();
     assert_eq!(read_item(&mut chained, &mut b, &mut c), 12_007);
+}
+
+struct ConstSource {
+    rate: u32,
+    frames: u64,
+    pos: u64,
+    val: f32,
+    chunk: u64,
+}
+
+impl FrameSource for ConstSource {
+    fn sample_rate(&self) -> u32 {
+        self.rate
+    }
+
+    fn channels(&self) -> usize {
+        2
+    }
+
+    fn total_frames(&self) -> Option<u64> {
+        Some(self.frames)
+    }
+
+    fn read(&mut self, out: &mut Vec<f32>) -> Result<ReadStatus, DecodeError> {
+        if self.pos >= self.frames {
+            return Ok(ReadStatus::Eof);
+        }
+        let n = (self.frames - self.pos).min(self.chunk);
+        self.pos += n;
+        out.extend(std::iter::repeat_n(self.val, n as usize * 2));
+        Ok(ReadStatus::Data)
+    }
+
+    fn seek(&mut self, frame: u64) -> Result<(), DecodeError> {
+        self.pos = frame.min(self.frames);
+        Ok(())
+    }
+}
+
+#[test]
+fn dual_stem_active_preserves_linearity_across_speed_and_reverb() {
+    use crate::types::Reverb;
+
+    let frames = 24_000u64;
+    let fx = ItemFx {
+        speed: 1.25,
+        low_shelf_db: 3.0,
+        high_shelf_db: -2.0,
+        preamp_db: -2.0,
+        reverb: Some(Reverb {
+            wet: 0.35,
+            decay_s: 1.2,
+            damping: 0.5,
+            pre_delay_ms: 15.0,
+        }),
+        keep_formants: false,
+    };
+
+    let pair = StemPair::from_sources(
+        Box::new(ConstSource {
+            rate: 48_000,
+            frames,
+            pos: 0,
+            val: 0.25,
+            chunk: 311,
+        }),
+        Box::new(ConstSource {
+            rate: 48_000,
+            frames: frames - 2, // 2 frames shorter to test lockstep padding through resampler+fx
+            pos: 0,
+            val: 0.40,
+            chunk: 509,
+        }),
+    )
+    .unwrap();
+
+    let mut stem_item = Item {
+        id: 10,
+        gain_db: 0.0,
+        src: ActiveSource::Stems(pair),
+        src_rate: 48_000,
+        src_channels: 2,
+        total_src: Some(frames),
+        backup: None,
+        stems: None,
+        fx: ItemFx::default(),
+        speed: Speed::ONE,
+        slot: None,
+        reuse_key: None,
+    };
+    stem_item.set_fx(fx);
+    let mut active = Active::new(stem_item);
+
+    let mut inst_out = Vec::new();
+    let mut voc_out = Vec::new();
+    for _ in 0..10_000 {
+        match active
+            .read(CFG, 512, &mut inst_out, Some(&mut voc_out), None)
+            .unwrap()
+        {
+            StreamRead::Frames(_) => {
+                assert_eq!(inst_out.len(), voc_out.len(), "inst and vocal out drifted");
+            }
+            StreamRead::Pending | StreamRead::Cancelled => panic!("unexpected pending"),
+            StreamRead::Eof => break,
+        }
+    }
+    let expected_frames = (frames * 4).div_ceil(5) as usize; // 1.25x speed
+    assert_eq!(inst_out.len(), expected_frames * 2);
+    assert_eq!(voc_out.len(), expected_frames * 2);
+
+    // Compare against a single pre-mixed source (0.25 + 0.5 * 0.40 = 0.45) through
+    // the exact same resampler + FX chain (away from the final 2-frame pad).
+    let mut mixed_item = Item {
+        id: 11,
+        gain_db: 0.0,
+        src: ActiveSource::Single(Box::new(ConstSource {
+            rate: 48_000,
+            frames,
+            pos: 0,
+            val: 0.25 + 0.5 * 0.40,
+            chunk: 512,
+        })),
+        src_rate: 48_000,
+        src_channels: 2,
+        total_src: Some(frames),
+        backup: None,
+        stems: None,
+        fx: ItemFx::default(),
+        speed: Speed::ONE,
+        slot: None,
+        reuse_key: None,
+    };
+    mixed_item.set_fx(fx);
+    let mut ref_active = Active::new(mixed_item);
+    let mut ref_out = Vec::new();
+    for _ in 0..10_000 {
+        match ref_active.read(CFG, 512, &mut ref_out, None, None).unwrap() {
+            StreamRead::Frames(_) => {}
+            StreamRead::Pending | StreamRead::Cancelled => panic!("unexpected pending"),
+            StreamRead::Eof => break,
+        }
+    }
+    assert_eq!(ref_out.len(), inst_out.len());
+    let check_len = (expected_frames - 256) * 2;
+    let max_err = inst_out[..check_len]
+        .iter()
+        .zip(&voc_out[..check_len])
+        .zip(&ref_out[..check_len])
+        .map(|((&i, &v), &r)| ((i + 0.5 * v) - r).abs())
+        .fold(0.0f32, f32::max);
+    assert!(max_err < 1e-4, "linearity mismatch across speed+fx: {max_err}");
+}
+
+fn write_test_wav(path: &std::path::Path, rate: u32, frames: usize, value: f32) {
+    let spec = hound::WavSpec {
+        channels: 2,
+        sample_rate: rate,
+        bits_per_sample: 32,
+        sample_format: hound::SampleFormat::Float,
+    };
+    let mut w = hound::WavWriter::create(path, spec).unwrap();
+    for _ in 0..frames * 2 {
+        w.write_sample(value).unwrap();
+    }
+    w.finalize().unwrap();
+}
+
+#[test]
+fn item_attach_and_detach_stems_state_transitions() {
+    let dir = tempfile::tempdir().unwrap();
+    let orig_path = dir.path().join("orig_44k.wav");
+    let inst_path = dir.path().join("inst_48k.wav");
+    let voc_path = dir.path().join("voc_48k.wav");
+    let inst2_path = dir.path().join("inst2_48k.wav");
+    let voc2_path = dir.path().join("voc2_48k.wav");
+    write_test_wav(&orig_path, 44_100, 44_100, 0.70);
+    write_test_wav(&inst_path, 48_000, 48_000, 0.20);
+    write_test_wav(&voc_path, 48_000, 48_000, 0.50);
+    write_test_wav(&inst2_path, 48_000, 48_000, 0.15);
+    write_test_wav(&voc2_path, 48_000, 48_000, 0.45);
+
+    // 1. Start from single 44.1 kHz file.
+    let mut item = Item::open(PlayItem::file(1, &orig_path).with_gain_db(-3.0), None).unwrap();
+    assert!(!item.has_stems());
+    assert_eq!(item.src_rate, 44_100);
+    // Detaching when no stems are attached is a clean no-op.
+    assert_eq!(item.detach_stems_at(0).unwrap(), None);
+
+    // 2. Failing attach (missing file) leaves item untouched.
+    let bad = StemPaths::new(dir.path().join("missing.wav"), &voc_path);
+    assert!(item.attach_stems_at(bad, 500_000_000).is_err());
+    assert!(!item.has_stems());
+    assert_eq!(item.src_rate, 44_100);
+
+    // 3. Hot-attach 48 kHz stems at 0.5 s -> seeks to 24,000 frames, keeps gain & backup.
+    let landed = item
+        .attach_stems_at(StemPaths::new(&inst_path, &voc_path), 500_000_000)
+        .unwrap();
+    assert_eq!(landed, 24_000);
+    assert!(item.has_stems());
+    assert_eq!(item.src_rate, 48_000);
+    assert_eq!(item.gain_db, -3.0);
+    assert!(item.backup.is_some());
+
+    // 4. Re-attaching a second stem pair (model upgrade) preserves original backup!
+    let landed2 = item
+        .attach_stems_at(StemPaths::new(&inst2_path, &voc2_path), 250_000_000)
+        .unwrap();
+    assert_eq!(landed2, 12_000);
+    assert!(item.has_stems());
+    assert!(item.backup.is_some());
+
+    // 5. Detach reverts to the original 44.1 kHz file at 0.5 s (22,050 frames).
+    let detached = item.detach_stems_at(500_000_000).unwrap();
+    assert_eq!(detached, Some(22_050));
+    assert!(!item.has_stems());
+    assert_eq!(item.src_rate, 44_100);
+    assert_eq!(item.gain_db, -3.0);
+
+    // 6. Opening directly with `PlayItem::with_stems` defers original file until detach.
+    let mut pre = Item::open(
+        PlayItem::file(2, &orig_path).with_stems(StemPaths::new(&inst_path, &voc_path)),
+        None,
+    )
+    .unwrap();
+    assert!(pre.has_stems());
+    assert_eq!(pre.src_rate, 48_000);
+    let landed_orig = pre.detach_stems_at(500_000_000).unwrap();
+    assert_eq!(landed_orig, Some(22_050));
+    assert!(!pre.has_stems());
+    assert_eq!(pre.src_rate, 44_100);
+}
+
+#[test]
+fn item_progressive_stems_upgrade_to_file_stems_preserves_original_backup() {
+    let dir = tempfile::tempdir().unwrap();
+    let orig_path = dir.path().join("orig_44k.wav");
+    let inst_path = dir.path().join("inst_48k.wav");
+    let voc_path = dir.path().join("voc_48k.wav");
+    write_test_wav(&orig_path, 44_100, 44_100, 0.70);
+    write_test_wav(&inst_path, 48_000, 48_000, 0.18);
+    write_test_wav(&voc_path, 48_000, 48_000, 0.42);
+
+    let mut item = Item::open(PlayItem::file(1, &orig_path).with_gain_db(-2.5), None).unwrap();
+
+    // Invalid progressive stems (0 Hz) fail cleanly without mutating the item.
+    let bad = ProgressiveStems::new(0, 44_100, 4_410);
+    assert!(item.attach_progressive_stems_at(bad, 500_000_000).is_err());
+    assert!(!item.has_stems());
+    assert!(!item.is_progressive_stems());
+
+    // Attach 44.1 kHz progressive stems at 0.5 s (chunk #5 uncomputed -> requests priority 5).
+    let prog = ProgressiveStems::new(44_100, 44_100, 4_410);
+    let landed = item
+        .attach_progressive_stems_at(Arc::clone(&prog), 500_000_000)
+        .unwrap();
+    assert_eq!(landed, 22_050);
+    assert!(item.has_stems());
+    assert!(item.is_progressive_stems());
+    assert_eq!(item.src_rate, 44_100);
+    assert_eq!(item.gain_db, -2.5);
+    assert!(item.backup.is_some());
+    assert_eq!(prog.take_priority_chunk(), Some(5));
+
+    // Upgrade from Progressive -> file-backed Stems preserves original backup!
+    let landed_cached = item
+        .attach_stems_at(StemPaths::new(&inst_path, &voc_path), 500_000_000)
+        .unwrap();
+    assert_eq!(landed_cached, 24_000);
+    assert!(item.has_stems());
+    assert!(!item.is_progressive_stems());
+    assert_eq!(item.src_rate, 48_000);
+    assert!(item.backup.is_some());
+
+    // Detach still reverts cleanly to the original 44.1 kHz track.
+    let detached = item.detach_stems_at(500_000_000).unwrap();
+    assert_eq!(detached, Some(22_050));
+    assert!(!item.has_stems());
+    assert_eq!(item.src_rate, 44_100);
+    assert_eq!(item.gain_db, -2.5);
+}
+
+#[test]
+fn deferred_stream_backup_preserved_on_cancel_before_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let inst_path = dir.path().join("inst.wav");
+    let voc_path = dir.path().join("voc.wav");
+    write_test_wav(&inst_path, 48_000, 48_000, 0.2);
+    write_test_wav(&voc_path, 48_000, 48_000, 0.4);
+
+    let opened_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let opened_clone = Arc::clone(&opened_count);
+    let slot = Slot::new(true);
+    let play = PlayItem::stream(
+        7,
+        Box::new(move || {
+            opened_clone.fetch_add(1, Ordering::SeqCst);
+            Err("should not run while cancelled".into())
+        }),
+    )
+    .with_stems(StemPaths::new(&inst_path, &voc_path));
+
+    let mut item = Item::open(play, Some(Arc::clone(&slot))).unwrap();
+    assert!(item.has_deferred_stream_backup());
+    slot.cancel();
+
+    // Cancelled detach must fail without invoking the stream opener and
+    // must keep `OriginalSource::Deferred(ItemSource::Stream(_))` intact.
+    assert!(item.detach_stems_at(0).is_err());
+    assert_eq!(opened_count.load(Ordering::SeqCst), 0);
+    assert!(
+        item.has_deferred_stream_backup(),
+        "deferred stream backup must be restored on cancelled detach"
+    );
+}
+
+fn make_test_decoder() -> (
+    Decoder,
+    rtrb::Consumer<f32>,
+    rtrb::Consumer<f32>,
+    rtrb::Consumer<Mark>,
+) {
+    let (cmd_tx, cmd_rx) = crossbeam_channel::unbounded();
+    let (ev_tx, _ev_rx) = crossbeam_channel::unbounded();
+    let (ring_p, ring_c) = rtrb::RingBuffer::new(1 << 16);
+    let (voc_p, voc_c) = rtrb::RingBuffer::new(1 << 16);
+    let (mark_p, mark_c) = rtrb::RingBuffer::new(64);
+    let sh = Arc::new(Shared::new());
+    let mut dec = Decoder::new(cmd_rx, cmd_tx, ev_tx, sh, ring_p, voc_p, mark_p);
+    dec.cfg = Cfg {
+        rate: 44_100,
+        channels: 2,
+        gen_id: 1,
+    };
+    dec.fill_target = fill_target(44_100, 2, dec.ring_capacity);
+    (dec, ring_c, voc_c, mark_c)
+}
+
+fn const_pcm_item(id: u64, frames: usize, value: f32) -> Item {
+    Item {
+        id,
+        gain_db: 0.0,
+        src: ActiveSource::Single(Box::new(ConstSource {
+            rate: 44_100,
+            frames: frames as u64,
+            pos: 0,
+            val: value,
+            chunk: 1024,
+        })),
+        src_rate: 44_100,
+        src_channels: 2,
+        total_src: Some(frames as u64),
+        backup: None,
+        stems: None,
+        fx: ItemFx::default(),
+        speed: Speed::ONE,
+        slot: None,
+        reuse_key: None,
+    }
+}
+
+fn progressive_item(id: u64, stems: Arc<ProgressiveStems>) -> Item {
+    let mut it = const_pcm_item(id, stems.total_frames(), 0.0);
+    it.attach_progressive_stems_at(stems, 0).unwrap();
+    it
+}
+
+#[test]
+fn produce_crossfade_pending_incoming_does_not_advance_timeline_or_push_silence() {
+    let (mut dec, mut ring_c, mut voc_c, _mark_c) = make_test_decoder();
+
+    let cur_frames = 4_096usize;
+    let prog = ProgressiveStems::new(44_100, 4_096, 2_048);
+    // Chunk 0 of `prog` is intentionally NOT pushed yet -> StreamRead::Pending.
+    let mut cur = Active::new(const_pcm_item(1, cur_frames, 0.5));
+    let mut to = Active::new(progressive_item(2, Arc::clone(&prog)));
+    cur.prepare(dec.cfg).unwrap();
+    to.prepare(dec.cfg).unwrap();
+    dec.cur = Some(cur);
+    dec.xfade = Some(Crossfade {
+        to,
+        len: 2_048,
+        done: 0,
+    });
+
+    // While incoming chunk is pending, crossfade must stay idle without
+    // advancing `x.done`, consuming `cur`, or pushing silence to rings.
+    assert!(matches!(dec.produce_crossfade(), Step::Idle));
+    assert!(dec.short_wait);
+    assert_eq!(dec.xfade.as_ref().unwrap().done, 0);
+    assert_eq!(dec.cur.as_ref().unwrap().produced, 0);
+    assert_eq!(ring_c.slots(), 0);
+    assert_eq!(voc_c.slots(), 0);
+
+    // Once chunk 0 arrives, crossfade produces real mixed audio from frame 0.
+    prog.push_chunk(
+        0,
+        0,
+        vec![0.2; 2_048],
+        vec![0.2; 2_048],
+        vec![0.6; 2_048],
+        vec![0.6; 2_048],
+    );
+    assert!(matches!(dec.produce_crossfade(), Step::Worked));
+    assert!(dec.xfade.as_ref().unwrap().done > 0);
+    assert!(ring_c.slots() > 0);
+    assert_eq!(ring_c.slots(), voc_c.slots());
+    let first_main = ring_c.pop().unwrap();
+    let first_voc = voc_c.pop().unwrap();
+    // At frame 0 (angle=0, cos=1, sin=0): outgoing non-stem 0.5 goes to main ring.
+    assert!((first_main - 0.5).abs() < 1e-4, "first_main={first_main}");
+    assert!(first_voc.abs() < 1e-4, "first_voc={first_voc}");
+}
+
+#[test]
+fn crossfade_and_mix_tail_honor_vocal_solo_across_stem_combinations() {
+    // 1. Stem -> Non-Stem crossfade with vocal_solo = true must mute outgoing
+    // instrumental and pass ONLY outgoing vocals into the non-stem mix.
+    {
+        let (mut dec, mut ring_c, _voc_c, _mark_c) = make_test_decoder();
+        dec.sh.set_vocal_level(0.0);
+        dec.sh.set_vocal_solo(true);
+
+        let prog = ProgressiveStems::new(44_100, 4_096, 4_096);
+        prog.push_chunk(
+            0,
+            0,
+            vec![0.9; 4_096],  // inst (must be muted by vocal_solo)
+            vec![0.9; 4_096],
+            vec![0.25; 4_096], // vocals (must pass at 1.0)
+            vec![0.25; 4_096],
+        );
+        let mut cur = Active::new(progressive_item(10, prog));
+        let mut to = Active::new(const_pcm_item(11, 4_096, 0.0));
+        cur.prepare(dec.cfg).unwrap();
+        to.prepare(dec.cfg).unwrap();
+        dec.cur = Some(cur);
+        dec.xfade = Some(Crossfade {
+            to,
+            len: 1_024,
+            done: 0,
+        });
+
+        assert!(matches!(dec.produce_crossfade(), Step::Worked));
+        let first = ring_c.pop().unwrap();
+        assert!(
+            (first - 0.25).abs() < 1e-3,
+            "stem->non-stem with vocal_solo leaked instrumental: got {first}, expected ~0.25"
+        );
+    }
+
+    // 2. Non-Stem -> Stem crossfade with vocal_solo = true must route outgoing
+    // non-stem audio into `vocal_ring` so it does not cut to silence when the
+    // renderer multiplies `ring` by `inst_g = 0`.
+    {
+        let (mut dec, mut ring_c, mut voc_c, _mark_c) = make_test_decoder();
+        dec.sh.set_vocal_solo(true);
+
+        let prog = ProgressiveStems::new(44_100, 4_096, 4_096);
+        prog.push_chunk(
+            0,
+            0,
+            vec![0.8; 4_096],
+            vec![0.8; 4_096],
+            vec![0.3; 4_096],
+            vec![0.3; 4_096],
+        );
+        let mut cur = Active::new(const_pcm_item(20, 4_096, 0.6));
+        let mut to = Active::new(progressive_item(21, prog));
+        cur.prepare(dec.cfg).unwrap();
+        to.prepare(dec.cfg).unwrap();
+        dec.cur = Some(cur);
+        dec.xfade = Some(Crossfade {
+            to,
+            len: 1_024,
+            done: 0,
+        });
+
+        assert!(matches!(dec.produce_crossfade(), Step::Worked));
+        let first_main = ring_c.pop().unwrap();
+        let first_voc = voc_c.pop().unwrap();
+        assert!(
+            first_main.abs() < 1e-3,
+            "non-stem->stem solo should not dump outgoing into muted inst ring: {first_main}"
+        );
+        assert!(
+            (first_voc - 0.6).abs() < 1e-3,
+            "non-stem->stem solo must fade outgoing via vocal_ring: got {first_voc}, expected ~0.6"
+        );
+    }
+
+    // 3. `mix_tail` (stem -> non-stem) under vocal_solo = true must exclude
+    // instrumental tail and include vocal tail even when vocal_level == 0.
+    {
+        let (mut dec, _ring_c, _voc_c, _mark_c) = make_test_decoder();
+        dec.sh.set_vocal_level(0.0);
+        dec.sh.set_vocal_solo(true);
+
+        let fx_cfg = ItemFx {
+            reverb: Some(crate::types::Reverb {
+                wet: 0.8,
+                decay_s: 1.0,
+                damping: 0.2,
+                pre_delay_ms: 0.0,
+            }),
+            ..ItemFx::default()
+        };
+        let mut inst_fx = Chain::new(&fx_cfg, 44_100, 2).unwrap();
+        let mut voc_fx = Chain::new(&fx_cfg, 44_100, 2).unwrap();
+        // Feed a strong impulse ONLY into `inst_fx` (zero into `voc_fx`).
+        let mut impulse = vec![0.0f32; 512 * 2];
+        impulse[0] = 1.0;
+        impulse[1] = 1.0;
+        inst_fx.process(&mut impulse);
+        let mut zeros = vec![0.0f32; 512 * 2];
+        voc_fx.process(&mut zeros);
+
+        dec.tail = Some(Tail {
+            fx: inst_fx,
+            voc_fx: Some(voc_fx),
+            gain_db: 0.0,
+            left: 512,
+            total: 512,
+        });
+        dec.buf = vec![0.0f32; 256 * 2];
+        dec.mix_tail(false, false);
+        let peak = dec.buf.iter().copied().map(f32::abs).fold(0.0f32, f32::max);
+        assert!(
+            peak < 1e-6,
+            "mix_tail under vocal_solo leaked instrumental reverb tail: peak={peak}"
+        );
+    }
 }

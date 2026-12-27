@@ -49,6 +49,8 @@ pub(crate) struct Updater {
     /// "Open release" action on an install-error toast can open GitHub even
     /// after `status` transitions to `UpdateStatus::Error`.
     last_install_fallback: Option<(String, String)>,
+    /// Verified manifest SHA-256 of the downloaded update file `(version, sha256)`.
+    ready_sha256: Option<(String, String)>,
     api_url: String,
     updates_dir: PathBuf,
 }
@@ -66,6 +68,7 @@ impl Updater {
             notified_versions: HashSet::new(),
             install_req_id: 0,
             last_install_fallback: None,
+            ready_sha256: None,
             api_url: DEFAULT_API_URL.to_owned(),
             updates_dir,
         }
@@ -274,12 +277,83 @@ enum CheckOutcome {
     Available { offer: ReleaseOffer, etag: Option<String> },
 }
 
+const ALLOWED_ASSET_HOSTS: &[&str] = &[
+    "github.com",
+    "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com",
+    "github-releases.githubusercontent.com",
+];
+
+fn extract_scheme_and_host(url: &str) -> Option<(&str, &str)> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return None;
+    }
+    let (scheme, rest) = trimmed.split_once("://")?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    if authority.is_empty() || authority.contains('@') {
+        return None;
+    }
+    let host = if let Some(after_open) = authority.strip_prefix('[') {
+        after_open.split(']').next()?
+    } else {
+        authority.split(':').next()?
+    };
+    (!host.is_empty()).then_some((scheme, host))
+}
+
+fn is_loopback_http(url: &str) -> bool {
+    let Some((scheme, host)) = extract_scheme_and_host(url) else {
+        return false;
+    };
+    scheme.eq_ignore_ascii_case("http")
+        && (host == "127.0.0.1" || host == "::1" || host.eq_ignore_ascii_case("localhost"))
+}
+
+/// Validates a GitHub release page URL (`https://github.com/...`).
+pub(crate) fn is_allowed_release_html_url(url: &str) -> bool {
+    let Some((scheme, host)) = extract_scheme_and_host(url) else {
+        return false;
+    };
+    scheme.eq_ignore_ascii_case("https") && host.eq_ignore_ascii_case("github.com")
+}
+
+/// Validates a GitHub release asset or checksum manifest download URL
+/// (`https://` on GitHub release hosts; loopback HTTP allowed only under tests).
+pub(crate) fn is_allowed_asset_url(url: &str) -> bool {
+    if cfg!(test) && is_loopback_http(url) {
+        return true;
+    }
+    let Some((scheme, host)) = extract_scheme_and_host(url) else {
+        return false;
+    };
+    scheme.eq_ignore_ascii_case("https")
+        && ALLOWED_ASSET_HOSTS.iter().any(|allowed| host.eq_ignore_ascii_case(allowed))
+}
+
+fn redirect_policy_for_updates() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= 10 {
+            return attempt.error("too many redirects");
+        }
+        let next = attempt.url().as_str();
+        let is_github_api = extract_scheme_and_host(next)
+            .is_some_and(|(s, h)| s.eq_ignore_ascii_case("https") && h.eq_ignore_ascii_case("api.github.com"));
+        if is_github_api || is_allowed_asset_url(next) {
+            attempt.follow()
+        } else {
+            attempt.error("refused redirect to untrusted update host")
+        }
+    })
+}
+
 fn build_client(current_version: &str) -> Result<reqwest::Client, String> {
     let _ = rustls::crypto::ring::default_provider().install_default();
     reqwest::Client::builder()
         .user_agent(format!("music.nikgob/{current_version}"))
         .connect_timeout(Duration::from_secs(12))
         .timeout(Duration::from_secs(30))
+        .redirect(redirect_policy_for_updates())
         .build()
         .map_err(|e| format!("http client: {e}"))
 }
@@ -290,6 +364,7 @@ fn build_download_client(current_version: &str) -> Result<reqwest::Client, Strin
         .user_agent(format!("music.nikgob/{current_version}"))
         .connect_timeout(Duration::from_secs(15))
         .timeout(Duration::from_secs(10 * 60))
+        .redirect(redirect_policy_for_updates())
         .build()
         .map_err(|e| format!("http client: {e}"))
 }
@@ -326,10 +401,21 @@ async fn fetch_latest_release(
         return Ok(CheckOutcome::UpToDate { etag: new_etag });
     }
 
-    let matched = rel.assets.iter().find(|a| platform.matches_asset(&a.name));
+    if !is_allowed_release_html_url(&rel.html_url) {
+        return Err("untrusted release html_url".to_owned());
+    }
+
+    let matched = rel
+        .assets
+        .iter()
+        .find(|a| platform.matches_asset(&a.name) && is_allowed_asset_url(&a.browser_download_url));
     let mut sha256 = None;
     if let Some(asset) = matched {
-        if let Some(sums) = rel.assets.iter().find(|a| a.name.eq_ignore_ascii_case("SHA256SUMS.txt")) {
+        if let Some(sums) = rel
+            .assets
+            .iter()
+            .find(|a| a.name.eq_ignore_ascii_case("SHA256SUMS.txt") && is_allowed_asset_url(&a.browser_download_url))
+        {
             if let Ok(r) = client.get(&sums.browser_download_url).send().await
                 && r.status().is_success()
                 && let Ok(text) = r.text().await
@@ -418,6 +504,7 @@ fn cleanup_stale_updates(dir: &Path, current_version: &str) {
             continue;
         };
         let stale = name.ends_with(".part")
+            || (name.starts_with("nikgob-update-") && name.ends_with(".ps1"))
             || extract_asset_version(name).is_some_and(|v| !is_newer_version(current_version, v));
         if stale {
             let _ = std::fs::remove_file(&path);
@@ -661,7 +748,7 @@ impl Worker {
             return;
         }
         if !offer.can_auto_install {
-            self.request_platform_install(offer.version, None, offer.html_url);
+            self.request_platform_install(offer.version, None, offer.html_url, None);
             return;
         }
         let (Some(url), Some(name), Some(expected_sha)) = (
@@ -669,9 +756,14 @@ impl Worker {
             offer.asset_name.clone(),
             offer.sha256.clone(),
         ) else {
-            self.request_platform_install(offer.version, None, offer.html_url);
+            self.request_platform_install(offer.version, None, offer.html_url, None);
             return;
         };
+        if !is_allowed_asset_url(&url) {
+            log::warn!("updater: refused untrusted asset url");
+            self.request_platform_install(offer.version, None, offer.html_url, None);
+            return;
+        }
 
         self.updater.downloading = true;
         let current = self.state.read().update.current_version.clone();
@@ -710,6 +802,7 @@ impl Worker {
                     Ok(path) => {
                         log::info!("updater: downloaded {} to {}", version, path.display());
                         let auto_install = PlatformKind::current().auto_install_after_download();
+                        w.updater.ready_sha256 = Some((version.clone(), expected_sha.clone()));
                         w.publish(|s| {
                             s.update.status = UpdateStatus::ReadyToInstall {
                                 version: version.clone(),
@@ -718,7 +811,7 @@ impl Worker {
                             };
                         });
                         if auto_install {
-                            w.request_platform_install(version, Some(path), html_url);
+                            w.request_platform_install(version, Some(path), html_url, Some(expected_sha));
                         }
                     }
                     Err(err) => {
@@ -737,18 +830,24 @@ impl Worker {
     pub(crate) fn install_ready_update(&mut self) {
         let ready = match self.state.read().update.status.clone() {
             UpdateStatus::ReadyToInstall { version, file_path, html_url } => {
-                Some((version, Some(file_path), html_url))
+                let sha256 = self
+                    .updater
+                    .ready_sha256
+                    .as_ref()
+                    .filter(|(v, _)| v == &version)
+                    .map(|(_, h)| h.clone());
+                Some((version, Some(file_path), html_url, sha256))
             }
-            UpdateStatus::Available(offer) => Some((offer.version, None, offer.html_url)),
+            UpdateStatus::Available(offer) => Some((offer.version, None, offer.html_url, None)),
             UpdateStatus::Error(_) => self
                 .updater
                 .last_install_fallback
                 .clone()
-                .map(|(version, html_url)| (version, None, html_url)),
+                .map(|(version, html_url)| (version, None, html_url, None)),
             _ => None,
         };
-        let Some((version, file_path, fallback_url)) = ready else { return };
-        self.request_platform_install(version, file_path, fallback_url);
+        let Some((version, file_path, fallback_url, sha256)) = ready else { return };
+        self.request_platform_install(version, file_path, fallback_url, sha256);
     }
 
     pub(crate) fn update_install_failed(&mut self, reason: String) {
@@ -765,7 +864,7 @@ impl Worker {
         let applying = u.applying_toast;
         let err_msg = format!("{}: {reason}", u.failed_prefix);
         let action = fallback
-            .filter(|(_, url)| url.starts_with("https://") || url.starts_with("http://"))
+            .filter(|(_, url)| is_allowed_release_html_url(url))
             .map(|_| (u.open_release_btn.to_owned(), Command::InstallReadyUpdate));
         self.publish(|s| {
             clear_applying_toasts(s, applying);
@@ -774,7 +873,13 @@ impl Worker {
         self.push_toast(ToastKind::Error, err_msg, action, None, true);
     }
 
-    fn request_platform_install(&mut self, version: String, file_path: Option<PathBuf>, fallback_url: String) {
+    fn request_platform_install(
+        &mut self,
+        version: String,
+        file_path: Option<PathBuf>,
+        fallback_url: String,
+        sha256: Option<String>,
+    ) {
         self.updater.install_req_id = self.updater.install_req_id.wrapping_add(1).max(1);
         self.updater.last_install_fallback = Some((version.clone(), fallback_url.clone()));
         let show_applying = should_show_applying_toast(PlatformKind::current(), file_path.is_some());
@@ -783,6 +888,7 @@ impl Worker {
             version,
             file_path,
             fallback_url,
+            sha256,
         };
         let applying = update_in(self.locale()).applying_toast;
         self.publish(|s| {
@@ -808,6 +914,9 @@ async fn download_and_verify(
 ) -> Result<PathBuf, String> {
     use std::io::Write;
 
+    if !is_allowed_asset_url(url) {
+        return Err("refused untrusted update download URL".to_owned());
+    }
     std::fs::create_dir_all(dest_dir).map_err(|e| format!("create updates dir: {e}"))?;
     let part_path = dest_dir.join(format!("{file_name}.part"));
     let final_path = dest_dir.join(file_name);

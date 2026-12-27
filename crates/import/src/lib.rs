@@ -31,6 +31,7 @@ pub mod spotify;
 mod store;
 pub mod tags;
 pub mod trash;
+#[cfg(feature = "watch")]
 pub mod watch;
 pub mod wrong_file;
 pub mod youtube_takeout;
@@ -58,8 +59,9 @@ pub use spotify::{
 };
 pub use trash::{
     PurgeReport, RestoreReport, TRASH_DAYS, delete_track_to_trash, purge_deleted_tracks, purge_track,
-    restore_track, trash_file, trash_purge, trash_touches,
+    restore_track, restore_track_in, trash_file, trash_purge, trash_touches,
 };
+#[cfg(feature = "watch")]
 pub use watch::InboxWatcher;
 pub use wrong_file::{WrongFile, mark_wrong_file, undo_wrong_file};
 pub use youtube_takeout::{

@@ -76,9 +76,34 @@ impl Sessions {
         lock(&self.audio_cache).0 = Some(dir);
     }
 
-    /// The cache's size limit for sessions made later; 0 turns it off.
+    /// Updates the encrypted audio cache size limit (`0` disables caching).
+    /// Takes effect immediately: when set to `0`, purges existing cached files
+    /// and shuts down any live session holding a `Cache` so the next operation
+    /// reconnects without disk caching; when lowered to a smaller positive
+    /// budget, trims oldest files on disk down to `bytes`.
     pub fn set_cache_limit(&self, bytes: u64) {
-        lock(&self.audio_cache).1 = bytes;
+        let (dir, prev) = {
+            let mut cfg = lock(&self.audio_cache);
+            let prev = cfg.1;
+            cfg.1 = bytes;
+            (cfg.0.clone(), prev)
+        };
+        if bytes == 0 {
+            if let Some(dir) = &dir {
+                purge_cache_dir(dir);
+            }
+            if prev > 0 {
+                let mut current = lock(&self.current);
+                if let Some(old) = current.take() {
+                    old.shutdown();
+                    log::info!("spotify: audio cache disabled; live session reset");
+                }
+            }
+        } else if bytes < prev
+            && let Some(dir) = &dir
+        {
+            trim_cache_dir(dir, bytes);
+        }
     }
 
     pub fn cache_dir(&self) -> Option<PathBuf> {
@@ -205,6 +230,51 @@ impl Sessions {
         self.generation.fetch_add(1, Ordering::SeqCst);
         if let Some(s) = current.take() {
             s.shutdown();
+        }
+    }
+}
+
+fn purge_cache_dir(dir: &std::path::Path) {
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let p = entry.path();
+        let _ = if p.is_dir() {
+            std::fs::remove_dir_all(&p)
+        } else {
+            std::fs::remove_file(&p)
+        };
+    }
+}
+
+fn collect_cache_files(dir: &std::path::Path, out: &mut Vec<(std::time::SystemTime, u64, PathBuf)>) {
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let p = entry.path();
+        let Ok(meta) = entry.metadata() else { continue };
+        if meta.is_dir() {
+            collect_cache_files(&p, out);
+        } else if meta.is_file() {
+            let ts = meta
+                .accessed()
+                .or_else(|_| meta.modified())
+                .unwrap_or(std::time::UNIX_EPOCH);
+            out.push((ts, meta.len(), p));
+        }
+    }
+}
+
+fn trim_cache_dir(dir: &std::path::Path, limit_bytes: u64) {
+    let mut files = Vec::new();
+    collect_cache_files(dir, &mut files);
+    let mut total: u64 = files.iter().map(|(_, len, _)| *len).sum();
+    if total <= limit_bytes {
+        return;
+    }
+    files.sort_by_key(|(ts, _, _)| *ts);
+    for (_, len, path) in files {
+        if total <= limit_bytes {
+            break;
+        }
+        if std::fs::remove_file(&path).is_ok() {
+            total = total.saturating_sub(len);
         }
     }
 }
@@ -753,5 +823,36 @@ mod tests {
             Some("https://mosaic.scdn.co/640/x")
         );
         assert_eq!(picture_url("nonsense"), None);
+    }
+
+    #[tokio::test]
+    async fn set_cache_limit_zero_resets_live_session_and_purges_files() {
+        let (s, dir) = sessions();
+        let cache = dir.0.join("audio-cache");
+        std::fs::create_dir_all(&cache).unwrap();
+        let f1 = cache.join("a.bin");
+        let f2 = cache.join("b.bin");
+        std::fs::write(&f1, vec![1u8; 4096]).unwrap();
+        std::fs::write(&f2, vec![2u8; 4096]).unwrap();
+        s.set_cache_dir(cache.clone());
+        s.set_cache_limit(10_000);
+        let live = s.install(session(), s.generation()).unwrap();
+        assert!(s.current().is_some());
+
+        // Lowering limit trims files down to budget without disrupting the session.
+        s.set_cache_limit(4096);
+        let remaining: u64 = std::fs::read_dir(&cache)
+            .unwrap()
+            .flatten()
+            .filter_map(|e| e.metadata().ok().map(|m| m.len()))
+            .sum();
+        assert!(remaining <= 4096, "expected trimmed cache <= 4096, got {remaining}");
+        assert!(s.current().is_some());
+
+        // Disabling cache (0) clears remaining files and shuts down the live session.
+        s.set_cache_limit(0);
+        assert!(live.is_invalid());
+        assert!(s.current().is_none());
+        assert_eq!(std::fs::read_dir(&cache).unwrap().count(), 0);
     }
 }

@@ -4,6 +4,7 @@
 //! Plain rows; the runtime turns them into the engine's inputs.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use nikgob_core::model::{ArtistId, Event, ReleaseId, TrackId, UnixMs};
 use nikgob_core::streaming::{RemoteId, Service};
@@ -87,6 +88,26 @@ impl Library {
         })
     }
 
+    /// Shared read-only view of [`Self::listening_events`], reusing the cached
+    /// `Arc<Vec<Event>>` on cache hits without cloning the event vector.
+    pub fn listening_events_shared(&self) -> Result<Arc<Vec<Event>>> {
+        self.read(|c| {
+            let stamp = crate::events::stamp(c)?;
+            if let Some((at, kept)) = self.listening_kept()
+                && at == stamp
+            {
+                return Ok(kept);
+            }
+            let mut stmt = c.prepare_cached(&format!(
+                "SELECT {EVENT_COLS} FROM event WHERE type IN ('start', 'complete', 'skip') AND {NOT_GUEST} ORDER BY ts, id"
+            ))?;
+            let rows = stmt.query_map([], event_from_row)?;
+            let events = Arc::new(rows.collect::<rusqlite::Result<Vec<_>>>()?);
+            self.keep_listening(stamp, Arc::clone(&events));
+            Ok(events)
+        })
+    }
+
     /// Every start, complete and skip, oldest first (the taste model's
     /// history; likes and the rest are read as state). A guest's plays never
     /// count; what the voice assistant and the agents put on comes with its
@@ -96,23 +117,7 @@ impl Library {
     /// recommendations, every home), so the last answer is kept while the
     /// events are what they were ([`crate::events::stamp`]).
     pub fn listening_events(&self) -> Result<Vec<Event>> {
-        self.read(|c| {
-            let stamp = crate::events::stamp(c)?;
-            if let Some((at, kept)) = self.listening_kept()
-                && at == stamp
-            {
-                return Ok(kept.as_ref().clone());
-            }
-            let mut stmt = c.prepare_cached(
-                &format!(
-                    "SELECT {EVENT_COLS} FROM event WHERE type IN ('start', 'complete', 'skip') AND {NOT_GUEST} ORDER BY ts, id"
-                ),
-            )?;
-            let rows = stmt.query_map([], event_from_row)?;
-            let events = rows.collect::<rusqlite::Result<Vec<_>>>()?;
-            self.keep_listening(stamp, &events);
-            Ok(events)
-        })
+        Ok(self.listening_events_shared()?.as_ref().clone())
     }
 
     /// Every seek, oldest first (a touch of the play it fell in: how the

@@ -12,7 +12,7 @@ use egui::{
     Area, Color32, Context, Id, Key, LayerId, Modifiers, Order, Pos2, Rect, Sense, Stroke, Ui,
     UiBuilder, pos2, vec2,
 };
-use nikgob_core::i18n::{Locale, lyrics_in, mobile_in, plural_forms, screens as i18n_screens, screens_in};
+use nikgob_core::i18n::{Locale, karaoke_in, lyrics_in, mobile_in, plural_forms, screens as i18n_screens, screens_in};
 use nikgob_md3e::components::paint::{self, Radii};
 use nikgob_md3e::components::{BottomSheet, Size, Switch, anim};
 use nikgob_md3e::screens::phone;
@@ -413,6 +413,13 @@ pub struct LyricsSheet {
     scroll_y: f32,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LyricsSheetAction {
+    None,
+    OpenSettings,
+    OpenKaraoke,
+}
+
 impl Default for LyricsSheet {
     fn default() -> Self {
         Self { open: false, reveal: Sprung::at(0.0), drag: None, scroll_y: 0.0 }
@@ -447,8 +454,7 @@ impl LyricsSheet {
         }
     }
 
-    /// Draws the sheet. Returns `true` when the user tapped «Настройки текста».
-    pub fn show(&mut self, ctx: &Context, state: &ViewState, min_top: f32, out: &mut Vec<Command>) -> bool {
+    pub fn show(&mut self, ctx: &Context, state: &ViewState, min_top: f32, out: &mut Vec<Command>) -> LyricsSheetAction {
         let now = anim::now(ctx);
         let theme = Theme::get(ctx);
         let s = theme.scheme;
@@ -464,7 +470,7 @@ impl LyricsSheet {
             ctx.request_repaint();
         }
         if !self.open && k <= 0.004 && self.reveal.settled(now) {
-            return false;
+            return LyricsSheetAction::None;
         }
 
         let l = &state.lyrics;
@@ -484,6 +490,7 @@ impl LyricsSheet {
 
         let mut close_now = false;
         let mut open_settings = false;
+        let mut open_karaoke = false;
         let scrim_id = Id::new("phone-lyrics-sheet-scrim");
         let sheet_id = Id::new("phone-lyrics-sheet");
         if self.open {
@@ -621,6 +628,27 @@ impl LyricsSheet {
                 bui.set_clip_rect(body.intersect(screen));
                 let so = crate::scroll_drag(&bui, "phone-lyrics-sheet-scroll", false, !dragging_sheet).show(&mut bui, |ui| {
                     ui.spacing_mut().item_spacing.y = 0.0;
+
+                    if state.karaoke.available && state.player.current.is_some() {
+                        let k = karaoke_in(loc);
+                        let status = karaoke_short_status(state);
+                        if sheet_row(
+                            ui,
+                            Id::new("phone-lyrics-karaoke"),
+                            0,
+                            1,
+                            k.title,
+                            Some(status.as_str()),
+                            Some(Icon::ChevronRight),
+                            false,
+                            true,
+                            false,
+                        ) && !suppress_clicks {
+                            open_karaoke = true;
+                            close_now = true;
+                        }
+                        ui.add_space(10.0);
+                    }
 
                     // Quick inline controls: highlight style, unit, alignment,
                     // syllable-only fallback, and timing lead offset.
@@ -854,7 +882,31 @@ impl LyricsSheet {
             self.drag = None;
             self.reveal.go(0.0, spring, now);
         }
-        open_settings
+        if open_karaoke {
+            LyricsSheetAction::OpenKaraoke
+        } else if open_settings {
+            LyricsSheetAction::OpenSettings
+        } else {
+            LyricsSheetAction::None
+        }
+    }
+}
+
+fn karaoke_short_status(state: &ViewState) -> String {
+    let k = karaoke_in(state.prefs.resolved_locale());
+    if !state.karaoke.active {
+        return k.off.to_owned();
+    }
+    match &state.karaoke.phase {
+        nikgob_view::KaraokePhase::NeedsPeer => k.peer_disconnected.to_owned(),
+        nikgob_view::KaraokePhase::Error(message) => message.clone(),
+        nikgob_view::KaraokePhase::Unavailable => k.status_unavailable.to_owned(),
+        nikgob_view::KaraokePhase::Separating { progress, .. }
+        | nikgob_view::KaraokePhase::DownloadingModel { progress } => {
+            format!("{}%", (progress.clamp(0.0, 1.0) * 100.0).round() as u8)
+        }
+        _ if state.karaoke.solo_vocal => k.solo_vocal.to_owned(),
+        _ => format!("{}%", (state.karaoke.vocal_level.clamp(0.0, 1.0) * 100.0).round() as u8),
     }
 }
 

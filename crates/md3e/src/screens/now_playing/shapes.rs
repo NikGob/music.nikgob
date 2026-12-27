@@ -355,25 +355,29 @@ impl Outline {
         }
     }
 
-    /// Distance from the centre to the outline for [`BINS`] directions,
-    /// clockwise from the top. The shapes are star-shaped around their
-    /// centre, so each direction meets the outline once; each segment of
-    /// the flattened path fills the bins its two ends span.
-    pub(crate) fn radii(&self) -> Vec<f32> {
+    /// Stack-allocated [`Self::radii`] without heap allocation in hot render paths.
+    pub(crate) fn radii_array(&self) -> [f32; BINS] {
         if let Some(unit) = self.unit_radii() {
             let scale = self.rect.width();
             let shift = (-self.rotation * (UNIT_BINS as f32 / TAU)).rem_euclid(UNIT_BINS as f32);
             let base = (shift.floor() as usize) % UNIT_BINS;
             let frac = shift - shift.floor();
-            let mut out = Vec::with_capacity(BINS);
-            for i in 0..BINS {
+            return std::array::from_fn(|i| {
                 let i0 = (i * UNIT_OVERSAMPLE + base) % UNIT_BINS;
                 let i1 = (i0 + 1) % UNIT_BINS;
-                out.push((unit[i0] + (unit[i1] - unit[i0]) * frac) * scale);
-            }
-            return out;
+                (unit[i0] + (unit[i1] - unit[i0]) * frac) * scale
+            });
         }
-        compute_radii::<BINS>(self.cubics(), self.rect, self.rotation, 0.5).to_vec()
+        compute_radii::<BINS>(self.cubics(), self.rect, self.rotation, 0.5)
+    }
+
+    /// Distance from the centre to the outline for [`BINS`] directions,
+    /// clockwise from the top. The shapes are star-shaped around their
+    /// centre, so each direction meets the outline once; each segment of
+    /// the flattened path fills the bins its two ends span.
+    #[allow(dead_code)]
+    pub(crate) fn radii(&self) -> Vec<f32> {
+        self.radii_array().to_vec()
     }
 
     /// Whether `p` falls inside the outline itself (not just its square).
@@ -447,7 +451,14 @@ impl Outline {
             }
             None => (None, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0))),
         };
-        let opts = shape_paint::FillOptions::for_ppp(crate::screens::stage::ppp(ui.ctx()));
+        let ppp = crate::screens::stage::ppp(ui.ctx()).max(0.01);
+        let opts = shape_paint::FillOptions::for_ppp(ppp);
+        // In-flight cover morphs tolerate 0.5 px curve flattening while moving,
+        // keeping crisp 0.2 px cached outlines once settled.
+        let dyn_opts = shape_paint::FillOptions {
+            tolerance: (0.5 / ppp).max(opts.tolerance),
+            feather: opts.feather,
+        };
         let tint = Color32::WHITE.gamma_multiply(alpha);
         let fill = s.secondary_container.gamma_multiply(alpha);
         let mesh: Mesh = match (&self.kind, texture) {
@@ -488,10 +499,10 @@ impl Outline {
                 tex,
                 uv,
                 tint,
-                &opts,
+                &dyn_opts,
             ),
             (OutlineKind::Dynamic(cubics), None) => {
-                shape_paint::fill_mesh(cubics, rect, self.rotation, fill, &opts)
+                shape_paint::fill_mesh(cubics, rect, self.rotation, fill, &dyn_opts)
             }
         };
         if !mesh.is_empty() {

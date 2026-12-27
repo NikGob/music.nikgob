@@ -1998,10 +1998,6 @@ checksum = "75b325c5dbd37f80359721ad39aca5a29fb04c89279657cffdda8736d0c0b9d2"
 
 [[package]]
 name = "dpi"
-version = "0.1.1"
-
-[[package]]
-name = "dpi"
 version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d8b14ccef22fc6f5a8f4d7d768562a182c04ce9a3b3157b91390b52ddfdf1a76"
@@ -3677,11 +3673,9 @@ dependencies = [
  "percent-encoding",
  "pin-project-lite",
  "socket2",
- "system-configuration 0.7.0",
  "tokio",
  "tower-service",
  "tracing",
- "windows-registry",
 ]
 
 [[package]]
@@ -3990,7 +3984,7 @@ dependencies = [
  "pin-project",
  "portable-atomic",
  "rand 0.10.3",
- "reqwest 0.13.5",
+ "reqwest",
  "rustc-hash 2.1.3",
  "rustls",
  "rustls-pki-types",
@@ -4104,7 +4098,7 @@ dependencies = [
  "pin-project",
  "postcard",
  "rand 0.10.3",
- "reqwest 0.13.5",
+ "reqwest",
  "rustls",
  "rustls-pki-types",
  "serde",
@@ -4118,25 +4112,6 @@ dependencies = [
  "url",
  "webpki-roots 1.0.9",
  "ws_stream_wasm",
-]
-
-[[package]]
-name = "is-docker"
-version = "0.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "928bae27f42bc99b60d9ac7334e3a21d10ad8f1835a4e12ec3ec0464765ed1b3"
-dependencies = [
- "once_cell",
-]
-
-[[package]]
-name = "is-wsl"
-version = "0.4.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "173609498df190136aa7dea1a91db051746d339e18476eed5ca40521f02d7aa5"
-dependencies = [
- "is-docker",
- "once_cell",
 ]
 
 [[package]]
@@ -4559,7 +4534,6 @@ dependencies = [
  "hyper-proxy2",
  "hyper-rustls",
  "hyper-util",
- "librespot-oauth",
  "librespot-protocol",
  "log",
  "nonzero_ext",
@@ -4579,7 +4553,6 @@ dependencies = [
  "serde_json",
  "sha1",
  "shannon",
- "sysinfo",
  "thiserror 2.0.21",
  "time",
  "tokio",
@@ -4606,20 +4579,6 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.21",
  "uuid",
-]
-
-[[package]]
-name = "librespot-oauth"
-version = "0.8.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d686417d49c9d2c363392ffe28d6e469daca20a82dc414740930e078f5829661"
-dependencies = [
- "log",
- "oauth2",
- "open",
- "reqwest 0.12.28",
- "thiserror 2.0.21",
- "url",
 ]
 
 [[package]]
@@ -4672,7 +4631,7 @@ dependencies = [
  "parking_lot",
  "rand 0.10.3",
  "regex",
- "reqwest 0.13.5",
+ "reqwest",
  "rlimit",
  "serde",
  "serde_derive",
@@ -4871,7 +4830,7 @@ dependencies = [
  "librqbit-dualstack-sockets",
  "parking_lot",
  "rand 0.10.3",
- "reqwest 0.13.5",
+ "reqwest",
  "serde",
  "serde_derive",
  "serde_with",
@@ -4895,7 +4854,7 @@ dependencies = [
  "librqbit-dualstack-sockets",
  "network-interface",
  "quick-xml 0.41.0",
- "reqwest 0.13.5",
+ "reqwest",
  "serde",
  "serde_derive",
  "socket2",
@@ -4967,16 +4926,6 @@ name = "litrs"
 version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "11d3d7f243d5c5a8b9bb5d6dd2b1602c0cb0b9db1621bafc7ed66e35ff9fe092"
-
-[[package]]
-name = "localzone"
-version = "0.3.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "718530aa7b3842752f82224791ea1db5e6b7260513b8ab45706937dbf54f7b4d"
-dependencies = [
- "js-sys",
- "windows 0.54.0",
-]
 
 [[package]]
 name = "lock_api"
@@ -5288,7 +5237,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cca139e57da4383727f189e43e66e84fa372347027fc996f9f1a007ec0a37996"
 dependencies = [
  "crossbeam-channel",
- "dpi 0.1.2",
+ "dpi",
  "keyboard-types",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
@@ -5320,11 +5269,11 @@ dependencies = [
  "n0-future",
  "ndk-context",
  "rand 0.10.3",
- "reqwest 0.13.5",
+ "reqwest",
  "rustc-hash 2.1.3",
  "rustls",
  "simple-dns",
- "system-configuration 0.8.0",
+ "system-configuration",
  "tokio",
  "tokio-rustls",
  "tracing",
@@ -5670,7 +5619,7 @@ checksum = "650eef8c711430f1a879fdd01d4745a7deea475becfb90269c06775983bbf086"
 
 [[package]]
 name = "nikgob"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "blake3",
  "directories",
@@ -5696,23 +5645,28 @@ dependencies = [
  "nikgob-audio",
  "nikgob-core",
  "nikgob-deezer",
+ "nikgob-import",
  "nikgob-library",
  "nikgob-mcp",
  "nikgob-md3e",
  "nikgob-mesh",
  "nikgob-mobile",
+ "nikgob-motion",
  "nikgob-playback",
  "nikgob-recs",
  "nikgob-runtime",
  "nikgob-sc-widget",
+ "nikgob-shapes",
  "nikgob-soloist",
  "nikgob-soundcloud",
  "nikgob-sources",
  "nikgob-spotify",
  "nikgob-view",
  "nikgob-youtube",
- "reqwest 0.13.5",
+ "parking_lot",
+ "reqwest",
  "rustls",
+ "serde",
  "serde_json",
  "skrifa",
  "tempfile",
@@ -5725,15 +5679,17 @@ dependencies = [
 
 [[package]]
 name = "nikgob-align"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "hound",
  "log",
  "nikgob-core",
  "nikgob-import",
+ "ogg",
  "ort",
  "realfft",
- "reqwest 0.13.5",
+ "reqwest",
+ "ropus",
  "rubato 5.0.1",
  "rustls",
  "serde",
@@ -5747,7 +5703,7 @@ dependencies = [
 
 [[package]]
 name = "nikgob-android"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "android-activity",
  "eframe",
@@ -5763,7 +5719,7 @@ dependencies = [
 
 [[package]]
 name = "nikgob-api"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "axum",
  "blake3",
@@ -5792,7 +5748,7 @@ dependencies = [
 
 [[package]]
 name = "nikgob-audio"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "cpal",
  "crossbeam-channel",
@@ -5812,7 +5768,7 @@ dependencies = [
 
 [[package]]
 name = "nikgob-cloud-backup"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -5820,7 +5776,7 @@ dependencies = [
  "bytes",
  "futures-util",
  "rand 0.9.5",
- "reqwest 0.13.5",
+ "reqwest",
  "rustls",
  "serde",
  "serde_json",
@@ -5835,7 +5791,7 @@ dependencies = [
 
 [[package]]
 name = "nikgob-core"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "blake3",
  "directories",
@@ -5852,11 +5808,11 @@ dependencies = [
 
 [[package]]
 name = "nikgob-deezer"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "log",
  "nikgob-core",
- "reqwest 0.13.5",
+ "reqwest",
  "rustls",
  "serde",
  "serde_json",
@@ -5866,7 +5822,7 @@ dependencies = [
 
 [[package]]
 name = "nikgob-import"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "base64 0.22.1",
  "blake3",
@@ -5901,11 +5857,11 @@ dependencies = [
 
 [[package]]
 name = "nikgob-indexer-prowlarr"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "log",
  "nikgob-core",
- "reqwest 0.13.5",
+ "reqwest",
  "rustls",
  "serde",
  "serde_json",
@@ -5916,8 +5872,9 @@ dependencies = [
 
 [[package]]
 name = "nikgob-library"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
+ "flate2",
  "log",
  "nikgob-core",
  "rusqlite",
@@ -5929,12 +5886,12 @@ dependencies = [
 
 [[package]]
 name = "nikgob-mcp"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "env_logger",
  "log",
  "nikgob-core",
- "reqwest 0.13.5",
+ "reqwest",
  "rustls",
  "serde",
  "serde_json",
@@ -5943,7 +5900,7 @@ dependencies = [
 
 [[package]]
 name = "nikgob-md3e"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "egui",
  "egui_extras",
@@ -5965,7 +5922,7 @@ dependencies = [
 
 [[package]]
 name = "nikgob-mesh"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "axum",
  "blake3",
@@ -5997,11 +5954,11 @@ dependencies = [
 
 [[package]]
 name = "nikgob-metadata"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "log",
  "nikgob-core",
- "reqwest 0.13.5",
+ "reqwest",
  "roxmltree",
  "rustls",
  "serde",
@@ -6015,7 +5972,7 @@ dependencies = [
 
 [[package]]
 name = "nikgob-mobile"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "directories",
  "eframe",
@@ -6041,7 +5998,7 @@ dependencies = [
  "nikgob-spotify",
  "nikgob-view",
  "nikgob-youtube",
- "reqwest 0.13.5",
+ "reqwest",
  "rustls",
  "serde",
  "serde_json",
@@ -6051,11 +6008,11 @@ dependencies = [
 
 [[package]]
 name = "nikgob-motion"
-version = "0.2.6"
+version = "0.2.7"
 
 [[package]]
 name = "nikgob-playback"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "crossbeam-channel",
  "log",
@@ -6069,7 +6026,7 @@ dependencies = [
 
 [[package]]
 name = "nikgob-recs"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "bliss-audio",
  "nikgob-core",
@@ -6084,7 +6041,7 @@ dependencies = [
 
 [[package]]
 name = "nikgob-runtime"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "crossbeam-channel",
  "fastrand",
@@ -6098,6 +6055,7 @@ dependencies = [
  "librqbit",
  "log",
  "nikgob-align",
+ "nikgob-audio",
  "nikgob-cloud-backup",
  "nikgob-core",
  "nikgob-import",
@@ -6110,7 +6068,7 @@ dependencies = [
  "nikgob-torrent",
  "nikgob-view",
  "parking_lot",
- "reqwest 0.13.5",
+ "reqwest",
  "rustix 1.1.5",
  "rustls",
  "serde",
@@ -6126,7 +6084,7 @@ dependencies = [
 
 [[package]]
 name = "nikgob-sc-widget"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "log",
  "nikgob-audio",
@@ -6135,14 +6093,14 @@ dependencies = [
 
 [[package]]
 name = "nikgob-shapes"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "egui",
 ]
 
 [[package]]
 name = "nikgob-soloist"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "cpal",
  "flate2",
@@ -6150,7 +6108,7 @@ dependencies = [
  "log",
  "nikgob-audio",
  "nikgob-core",
- "reqwest 0.13.5",
+ "reqwest",
  "rustls",
  "serde",
  "serde_json",
@@ -6168,7 +6126,7 @@ dependencies = [
 
 [[package]]
 name = "nikgob-soulseek"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "axum",
  "env_logger",
@@ -6178,7 +6136,7 @@ dependencies = [
  "log",
  "md-5",
  "parking_lot",
- "reqwest 0.13.5",
+ "reqwest",
  "rustls",
  "serde",
  "serde_json",
@@ -6196,13 +6154,13 @@ dependencies = [
 
 [[package]]
 name = "nikgob-soundcloud"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "fastrand",
  "keyring-core",
  "log",
  "nikgob-core",
- "reqwest 0.13.5",
+ "reqwest",
  "rustls",
  "serde",
  "serde_json",
@@ -6215,7 +6173,7 @@ dependencies = [
 
 [[package]]
 name = "nikgob-sources"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "base64 0.22.1",
  "futures-util",
@@ -6224,7 +6182,7 @@ dependencies = [
  "nikgob-core",
  "nikgob-metadata",
  "nikgob-soundcloud",
- "reqwest 0.13.5",
+ "reqwest",
  "rustls",
  "serde",
  "serde_json",
@@ -6238,7 +6196,7 @@ dependencies = [
 
 [[package]]
 name = "nikgob-spotify"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "base64 0.22.1",
  "keyring-core",
@@ -6252,7 +6210,7 @@ dependencies = [
  "nikgob-soloist",
  "protobuf",
  "rand 0.9.5",
- "reqwest 0.13.5",
+ "reqwest",
  "rustls",
  "serde",
  "serde_json",
@@ -6268,7 +6226,7 @@ dependencies = [
 
 [[package]]
 name = "nikgob-torrent"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "librqbit",
  "librqbit-utp",
@@ -6284,7 +6242,7 @@ dependencies = [
 
 [[package]]
 name = "nikgob-view"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "nikgob-core",
  "serde",
@@ -6293,7 +6251,7 @@ dependencies = [
 
 [[package]]
 name = "nikgob-youtube"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "env_logger",
  "fastrand",
@@ -6301,8 +6259,9 @@ dependencies = [
  "nikgob-audio",
  "nikgob-core",
  "ogg",
- "reqwest 0.12.28",
+ "reqwest",
  "rquickjs-sys",
+ "rustls",
  "rustypipe",
  "serde",
  "serde_json",
@@ -6313,11 +6272,12 @@ dependencies = [
 
 [[package]]
 name = "nikgobd"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "directories",
  "env_logger",
  "log",
+ "mimalloc",
  "nikgob-api",
  "nikgob-audio",
  "nikgob-core",
@@ -6665,26 +6625,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5c7398b9c8b70908f6371f47ed36737907c87c52af34c268fed0bf0ceb92ead9"
 dependencies = [
  "libc",
-]
-
-[[package]]
-name = "oauth2"
-version = "5.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "51e219e79014df21a225b1860a479e2dcd7cbd9130f4defd4bd0e191ea31d67d"
-dependencies = [
- "base64 0.22.1",
- "chrono",
- "getrandom 0.2.17",
- "http",
- "rand 0.8.8",
- "reqwest 0.12.28",
- "serde",
- "serde_json",
- "serde_path_to_error",
- "sha2 0.10.9",
- "thiserror 1.0.69",
- "url",
 ]
 
 [[package]]
@@ -7151,16 +7091,6 @@ name = "opaque-debug"
 version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c08d65885ee38876c4f86fa503fb49d7b507c2b62552df7c70b2fce627e06381"
-
-[[package]]
-name = "open"
-version = "5.4.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "aa576c76302b7b808eecc68061e67336c47833ef9d22caa74dda10fa9675eebc"
-dependencies = [
- "is-wsl",
- "libc",
-]
 
 [[package]]
 name = "openssl-probe"
@@ -7923,62 +7853,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "quinn"
-version = "0.11.12"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4051e23e9185c255a7e33ef59cdbca87a22d359052eecd22fc6b901fb37d9d11"
-dependencies = [
- "bytes",
- "cfg_aliases",
- "pin-project-lite",
- "quinn-proto",
- "quinn-udp",
- "rustc-hash 2.1.3",
- "rustls",
- "socket2",
- "thiserror 2.0.21",
- "tokio",
- "tracing",
- "web-time",
-]
-
-[[package]]
-name = "quinn-proto"
-version = "0.11.19"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0e750cca55fe4f0439a15d0bb529da9651e79993e8e72c61a899a36d462befbe"
-dependencies = [
- "bytes",
- "getrandom 0.4.3",
- "lru-slab",
- "rand 0.10.3",
- "rand_pcg",
- "ring",
- "rustc-hash 2.1.3",
- "rustls",
- "rustls-pki-types",
- "slab",
- "thiserror 2.0.21",
- "tinyvec",
- "tracing",
- "web-time",
-]
-
-[[package]]
-name = "quinn-udp"
-version = "0.5.16"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "af66907df18639dcf4db56ca65490cabc4b27a97dbadd96f2926cca73298f016"
-dependencies = [
- "cfg_aliases",
- "libc",
- "once_cell",
- "socket2",
- "tracing",
- "windows-sys 0.61.2",
-]
-
-[[package]]
 name = "quote"
 version = "1.0.47"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8253,47 +8127,6 @@ name = "renderdoc-sys"
 version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "19b30a45b0cd0bcca8037f3d0dc3421eaf95327a17cad11964fb8179b4fc4832"
-
-[[package]]
-name = "reqwest"
-version = "0.12.28"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "eddd3ca559203180a307f12d114c268abf583f59b03cb906fd0b3ff8646c1147"
-dependencies = [
- "base64 0.22.1",
- "bytes",
- "futures-channel",
- "futures-core",
- "futures-util",
- "h2",
- "http",
- "http-body",
- "http-body-util",
- "hyper",
- "hyper-rustls",
- "hyper-util",
- "js-sys",
- "log",
- "percent-encoding",
- "pin-project-lite",
- "quinn",
- "rustls",
- "rustls-pki-types",
- "serde",
- "serde_json",
- "serde_urlencoded",
- "sync_wrapper",
- "tokio",
- "tokio-rustls",
- "tower",
- "tower-http",
- "tower-service",
- "url",
- "wasm-bindgen",
- "wasm-bindgen-futures",
- "web-sys",
- "webpki-roots 1.0.9",
-]
 
 [[package]]
 name = "reqwest"
@@ -8744,12 +8577,12 @@ version = "0.11.4"
 dependencies = [
  "data-encoding",
  "fancy-regex",
- "localzone",
+ "iana-time-zone",
  "once_cell",
  "phf 0.11.3",
  "rand 0.9.5",
  "regex",
- "reqwest 0.12.28",
+ "reqwest",
  "ress",
  "rquickjs",
  "serde",
@@ -9854,17 +9687,6 @@ dependencies = [
  "objc2-core-foundation",
  "objc2-io-kit",
  "windows 0.61.3",
-]
-
-[[package]]
-name = "system-configuration"
-version = "0.7.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a13f3d0daba03132c0aa9767f98351b3488edc2c100cda2d2ec2b04f3d8d3c8b"
-dependencies = [
- "bitflags 2.13.2",
- "core-foundation 0.9.4",
- "system-configuration-sys",
 ]
 
 [[package]]
@@ -11383,16 +11205,6 @@ dependencies = [
 
 [[package]]
 name = "windows"
-version = "0.54.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9252e5725dbed82865af151df558e754e4a3c2c30818359eb17465f1346a1b49"
-dependencies = [
- "windows-core 0.54.0",
- "windows-targets 0.52.6",
-]
-
-[[package]]
-name = "windows"
 version = "0.61.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9babd3a767a4c1aef6900409f85f5d53ce2544ccdfaa86dad48c91782c6d6893"
@@ -11432,16 +11244,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "23b2d95af1a8a14a3c7367e1ed4fc9c20e0a26e79551b1454d72583c97cc6610"
 dependencies = [
  "windows-core 0.62.2",
-]
-
-[[package]]
-name = "windows-core"
-version = "0.54.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "12661b9c89351d684a50a8a643ce5f608e20243b9fb84687800163429f161d65"
-dependencies = [
- "windows-result 0.1.2",
- "windows-targets 0.52.6",
 ]
 
 [[package]]
@@ -11608,15 +11410,6 @@ dependencies = [
  "windows-link 0.2.1",
  "windows-result 0.4.1",
  "windows-strings 0.5.1",
-]
-
-[[package]]
-name = "windows-result"
-version = "0.1.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5e383302e8ec8515204254685643de10811af0ed97ea37210dc26fb0032647f8"
-dependencies = [
- "windows-targets 0.52.6",
 ]
 
 [[package]]
@@ -11947,7 +11740,7 @@ dependencies = [
  "core-foundation 0.9.4",
  "core-graphics 0.23.2",
  "cursor-icon",
- "dpi 0.1.1",
+ "dpi",
  "js-sys",
  "libc",
  "memmap2",
@@ -12071,7 +11864,7 @@ dependencies = [
  "crossbeam-channel",
  "dirs",
  "dom_query",
- "dpi 0.1.2",
+ "dpi",
  "dunce",
  "gtk",
  "http",

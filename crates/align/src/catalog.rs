@@ -8,11 +8,83 @@
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use sha2::{Digest, Sha256};
 
 use crate::Error;
+
+/// Safety margin kept free on disk in addition to a model download's size.
+pub const DOWNLOAD_DISK_RESERVE_BYTES: u64 = 256 * 1024 * 1024;
+/// Minimum age before an abandoned `.part` or `.tmp` file inside an incomplete
+/// model directory is removed by [`Catalog::cleanup_stale`].
+const STALE_PART_AGE: Duration = Duration::from_secs(60 * 60);
+
+/// Returns free disk bytes available to the current user on the volume holding
+/// `path`, walking up to the nearest existing ancestor when `path` does not
+/// yet exist. Returns `None` on platforms where the caller performs the check.
+#[cfg(windows)]
+#[allow(unsafe_code)]
+pub fn available_space(path: &Path) -> Option<u64> {
+    use std::os::windows::ffi::OsStrExt;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetDiskFreeSpaceExW(
+            lpDirectoryName: *const u16,
+            lpFreeBytesAvailableToCaller: *mut u64,
+            lpTotalNumberOfBytes: *mut u64,
+            lpTotalNumberOfFreeBytes: *mut u64,
+        ) -> i32;
+    }
+
+    let mut probe = path;
+    while !probe.exists() {
+        probe = probe.parent()?;
+    }
+    let wide: Vec<u16> = probe
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut free_avail = 0u64;
+    // SAFETY: `wide` is a valid NUL-terminated UTF-16 path and `free_avail` is
+    // a valid writable `u64` out-parameter.
+    let ok = unsafe {
+        GetDiskFreeSpaceExW(
+            wide.as_ptr(),
+            &mut free_avail,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    (ok != 0).then_some(free_avail)
+}
+
+#[cfg(not(windows))]
+pub fn available_space(_path: &Path) -> Option<u64> {
+    None
+}
+
+/// Validates that `avail` free bytes cover `needed + reserve`, returning an
+/// explicit [`Error::Download`] if disk headroom is insufficient.
+pub fn check_disk_headroom_for(
+    avail: Option<u64>,
+    needed: u64,
+    reserve: u64,
+) -> Result<(), Error> {
+    if let Some(free) = avail {
+        let required = needed.saturating_add(reserve);
+        if free < required {
+            return Err(Error::Download(format!(
+                "insufficient disk space: need {} MiB free, have {} MiB",
+                required.div_ceil(1 << 20),
+                free / (1 << 20)
+            )));
+        }
+    }
+    Ok(())
+}
 
 /// A downloadable part.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
@@ -420,6 +492,80 @@ impl Catalog {
         Ok(())
     }
 
+    /// Checks whether the volume hosting `models/` has enough free space for
+    /// `needed` bytes plus [`DOWNLOAD_DISK_RESERVE_BYTES`].
+    pub fn check_disk_headroom(&self, needed: u64) -> Result<(), Error> {
+        check_disk_headroom_for(available_space(&self.dir), needed, DOWNLOAD_DISK_RESERVE_BYTES)
+    }
+
+    /// Removes obsolete `runtime-*` directories (not matching [`RUNTIME`]) and
+    /// abandoned `.part`/`.tmp` leftovers from `models/`. Returns the number of
+    /// entries removed.
+    pub fn cleanup_stale(&self) -> usize {
+        self.cleanup_stale_with_age(STALE_PART_AGE)
+    }
+
+    /// Like [`Self::cleanup_stale`], with a caller-specified minimum age for
+    /// `.part`/`.tmp` files in incomplete (non-`.ready`) directories.
+    pub fn cleanup_stale_with_age(&self, min_part_age: Duration) -> usize {
+        let Ok(entries) = fs::read_dir(&self.dir) else {
+            return 0;
+        };
+        let now = SystemTime::now();
+        let mut removed = 0usize;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_dir() {
+                if name.starts_with("runtime-") && name.as_ref() != RUNTIME.dir {
+                    if fs::remove_dir_all(&path).is_ok() {
+                        log::info!("align: removed obsolete runtime directory {name}");
+                        removed += 1;
+                    }
+                    continue;
+                }
+                let is_ready = path.join(READY).exists();
+                let Ok(sub_entries) = fs::read_dir(&path) else {
+                    continue;
+                };
+                for sub in sub_entries.flatten() {
+                    let sub_path = sub.path();
+                    let sub_name = sub.file_name();
+                    let sub_name = sub_name.to_string_lossy();
+                    if !(sub_name.ends_with(".part") || sub_name.ends_with(".tmp")) {
+                        continue;
+                    }
+                    let stale = if is_ready {
+                        true
+                    } else {
+                        is_older_than(&sub_path, now, min_part_age)
+                    };
+                    if stale && fs::remove_file(&sub_path).is_ok() {
+                        removed += 1;
+                    }
+                }
+                if !is_ready
+                    && fs::read_dir(&path)
+                        .map(|mut rd| rd.next().is_none())
+                        .unwrap_or(false)
+                {
+                    let _ = fs::remove_dir(&path);
+                }
+            } else if ft.is_file()
+                && (name.ends_with(".part") || name.ends_with(".tmp"))
+                && is_older_than(&path, now, min_part_age)
+                && fs::remove_file(&path).is_ok()
+            {
+                removed += 1;
+            }
+        }
+        removed
+    }
+
     /// Downloads what a part lacks. `progress(done, total)` is called as
     /// bytes come; returning false stops (what came stays for a resume).
     pub fn download(&self, id: ModelId, progress: &mut dyn FnMut(u64, u64) -> bool) -> Result<(), Error> {
@@ -430,6 +576,31 @@ impl Catalog {
         let dir = self.path(id);
         if dir.join(READY).exists() {
             return Ok(());
+        }
+        let needed: u64 = spec
+            .files
+            .iter()
+            .map(|f| {
+                let done = if f.extract.is_empty() {
+                    dir.join(f.name).exists()
+                } else {
+                    f.extract.iter().all(|m| dir.join(member_name(m)).exists())
+                };
+                if done {
+                    0
+                } else {
+                    let have = fs::metadata(part_path(&dir, f.name)).map_or(0, |m| m.len());
+                    let rem = f.size.saturating_sub(have);
+                    if f.extract.is_empty() {
+                        rem
+                    } else {
+                        rem.saturating_add(f.size.saturating_mul(2))
+                    }
+                }
+            })
+            .sum();
+        if needed > 0 {
+            self.check_disk_headroom(needed)?;
         }
         fs::create_dir_all(&dir)?;
         let total = spec.size();
@@ -464,6 +635,17 @@ impl Catalog {
         fs::write(dir.join(READY), b"")?;
         Ok(())
     }
+}
+
+fn is_older_than(path: &Path, now: SystemTime, min_age: Duration) -> bool {
+    if min_age.is_zero() {
+        return true;
+    }
+    fs::metadata(path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|mtime| now.duration_since(mtime).ok())
+        .is_some_and(|age| age >= min_age)
 }
 
 fn part_path(dir: &Path, name: &str) -> PathBuf {
@@ -651,5 +833,47 @@ mod tests {
         let good = FileSpec { sha256: "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824", ..f };
         fs::write(&p, b"hello").unwrap();
         check(&p, &good).unwrap();
+    }
+
+    #[test]
+    fn cleanup_stale_removes_old_runtimes_and_abandoned_temp_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = Catalog::new(dir.path());
+
+        // Obsolete runtime folder is removed, current RUNTIME.dir is preserved.
+        let old_rt = dir.path().join("runtime-1.20.0");
+        let cur_rt = dir.path().join(RUNTIME.dir);
+        fs::create_dir_all(&old_rt).unwrap();
+        fs::write(old_rt.join("onnxruntime.dll"), b"old").unwrap();
+        fs::create_dir_all(&cur_rt).unwrap();
+        fs::write(cur_rt.join(READY), b"").unwrap();
+        fs::write(cur_rt.join("leftover.tmp"), b"junk").unwrap();
+
+        // Incomplete model with a fresh `.part` stays intact when min_age > 0,
+        // and is reclaimed once stale (min_age == 0).
+        let inc = c.path(ModelId::Separator);
+        fs::create_dir_all(&inc).unwrap();
+        let part = part_path(&inc, "Kim_Vocal_2.onnx");
+        fs::write(&part, b"partial").unwrap();
+
+        let removed_first = c.cleanup_stale_with_age(Duration::from_secs(3600));
+        assert_eq!(removed_first, 2); // old_rt + leftover.tmp inside .ready cur_rt
+        assert!(!old_rt.exists());
+        assert!(cur_rt.exists());
+        assert!(!cur_rt.join("leftover.tmp").exists());
+        assert!(part.exists(), "fresh .part in non-ready dir must be preserved");
+
+        let removed_second = c.cleanup_stale_with_age(Duration::ZERO);
+        assert_eq!(removed_second, 1);
+        assert!(!part.exists());
+        assert!(!inc.exists(), "empty incomplete dir should be pruned");
+    }
+
+    #[test]
+    fn check_disk_headroom_rejects_insufficient_space() {
+        assert!(check_disk_headroom_for(None, 500 << 20, DOWNLOAD_DISK_RESERVE_BYTES).is_ok());
+        assert!(check_disk_headroom_for(Some(1024 << 20), 500 << 20, 256 << 20).is_ok());
+        let err = check_disk_headroom_for(Some(300 << 20), 500 << 20, 256 << 20).unwrap_err();
+        assert!(matches!(err, Error::Download(ref m) if m.contains("insufficient disk space")), "{err}");
     }
 }

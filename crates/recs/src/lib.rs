@@ -64,7 +64,6 @@ pub mod novelty;
 pub mod open_world;
 pub mod pick;
 pub mod previews;
-pub mod plus;
 pub mod profiles;
 pub mod radio;
 pub mod regions;
@@ -93,7 +92,7 @@ pub use daily::DailyParams;
 pub use daylist::{Centre, DAYLIST_LEN, daylist_title_in};
 pub use discover::{
     Discovery, DiscoveryFilter, DiscoverySeeds, NewRelease, SeedFinds, SeedRef, album_key, artist_key, credit_keys,
-    main_artist_key, rank_discoveries, song_key, stream_song_key,
+    main_artist_key, rank_discoveries, song_key, song_key_hash, stream_song_key,
 };
 pub use graph::{Edge, GraphInput, GraphSource, SimGraph};
 pub use index::{Normalizer, VectorIndex};
@@ -104,7 +103,7 @@ pub use model::{FEATURE_VERSION, HomeProfiles, Live, Model, ModelInput, Moment, 
 pub use mood::{Axes, Mood};
 pub use pick::{Item, NewTrack, Pick, Reason, Recs};
 pub use radio::{NO_REPEAT_MS, Outcome, RadioParams, RadioSeed, RadioState, SeedFacts};
-pub use route::{DEFAULT_ROUTE_LEN, MAX_ROUTE_LEN, MIN_ROUTE_LEN, sleep_ramp, sonic_route};
+pub use route::sleep_ramp;
 pub use session::{Ended, Familiarity, Session, TrackLookup, Verdict};
 pub use songtype::{Lang, SONGTYPE_RULES, SongInput, SongLane, SongType, SongTypes, Voice, song_types, song_types_with, work_title};
 pub use style::{StyleMix, StyleWord, style_traits, style_words_in};

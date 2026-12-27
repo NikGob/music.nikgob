@@ -48,6 +48,7 @@ pub mod errors;
 pub mod export_import;
 pub mod first_run;
 pub mod home_recs;
+pub mod karaoke;
 pub mod library;
 pub mod library_toasts;
 pub mod lyrics;
@@ -98,6 +99,7 @@ pub use home_recs::{
     BackgroundVariant, HomeRecsStrings, MixTitle, MoodKind, SideMixFlavor, TileStatic, WorldMixKind,
     day_part_title_in, genre_family_title_in, home_recs, home_recs_in,
 };
+pub use karaoke::{KaraokeStrings, karaoke, karaoke_in};
 pub use lyrics::{LyricsStrings, lyrics, lyrics_in};
 pub use nav::{NavStrings, nav, nav_in};
 pub use player::{

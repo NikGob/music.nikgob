@@ -183,28 +183,28 @@ pub const TOOLS: &[ToolDef] = &[
         name: "mesh_pin_items",
         title: "Pin items to a mesh device",
         contour: Contour::Library,
-        description: "Pin Liked Songs and/or playlists onto a mesh device (defaults to `this`). When the pinned set exceeds the limit (more than 5 playlists or the device's storage cap), returns a plan and confirm_token first; repeat with confirm_token after user confirmation.",
+        description: "Pin Liked Songs and/or playlists onto a mesh device (defaults to `this`). When the pinned set exceeds the limit (more than 5 playlists or the device's storage cap), interactive players return awaiting_user_approval with an approval_id (repeat with approval_id after user approves in the player); headless servers return a confirm_token.",
         schema: schema_mesh_pins,
     },
     ToolDef {
         name: "playlist_remove",
         title: "Remove from, rename or delete a playlist",
         contour: Contour::Destructive,
-        description: "Destructive, two steps: called without confirm_token it changes nothing and answers the exact plan with a confirm_token (valid 5 minutes, for exactly these arguments); show the plan to the user and call again with the same arguments and the token to do it. If the playlist changed meanwhile, the answer is plan_changed with the new plan and a new token. At most 50 tracks per call. action=remove_tracks (track_ids), rename (name) or delete.",
+        description: "Destructive, two steps: called without approval_id/confirm_token it changes nothing and returns the exact plan. On interactive players it returns status=awaiting_user_approval + approval_id (repeat the exact call with approval_id once the user approves in the player); on headless servers it returns confirm_token. If the playlist changed meanwhile, the answer is plan_changed with the new plan. At most 50 tracks per call. action=remove_tracks (track_ids), rename (name) or delete.",
         schema: schema_playlist_remove,
     },
     ToolDef {
         name: "library_retag",
         title: "Change tags",
         contour: Contour::Destructive,
-        description: "Destructive, two steps: writes tags (title, artist, album, album_artist, year, track_no, disc_no, genre) into the files of track_ids and the library; fields not given stay. Without confirm_token it answers the plan (before → after per track) and a confirm_token; call again with the same arguments and the token to write. A file changed since the plan is not written (plan_changed or a failure). At most 50 tracks per call; files outside the library are listed apart and never touched.",
+        description: "Destructive, two steps: writes tags (title, artist, album, album_artist, year, track_no, disc_no, genre) into the files of track_ids and the library; fields not given stay. First call returns the plan (before → after per track) with approval_id (awaiting_user_approval in the player) or confirm_token (headless); repeat the exact call with it once approved. At most 50 tracks per call; files outside the library are listed apart and never touched.",
         schema: schema_retag,
     },
     ToolDef {
         name: "library_trash",
         title: "Move to the Trash",
         contour: Contour::Destructive,
-        description: "Destructive, two steps: moves track_ids and/or album_ids to the library's Trash (kept 30 days, the app can restore them; nothing is ever deleted for good). Without confirm_token it answers the plan and a confirm_token; call again with the same arguments and the token. At most 50 tracks per call (albums count by their tracks); if what would go changed meanwhile, the answer is plan_changed with the new plan and a new token. Files outside the library are never touched.",
+        description: "Destructive, two steps: moves track_ids and/or album_ids to the library's Trash (kept 30 days, the app can restore them; nothing is ever deleted for good). First call returns the plan with approval_id (awaiting_user_approval in the player) or confirm_token (headless); repeat the exact call with it once approved. At most 50 tracks per call (albums count by their tracks); files outside the library are never touched.",
         schema: schema_trash,
     },
 ];
@@ -444,7 +444,8 @@ fn schema_mesh_pins() -> Value {
             "playlist_ids": ids("Replace pinned playlists with these playlist ids."),
             "add_playlist_ids": ids("Add these playlist ids to the device's pinned list."),
             "remove_playlist_ids": ids("Remove these playlist ids from the device's pinned list."),
-            "confirm_token": token_prop()
+            "confirm_token": token_prop(),
+            "approval_id": approval_prop()
         }),
         &[],
     )
@@ -515,7 +516,11 @@ fn schema_enqueue() -> Value {
 }
 
 fn token_prop() -> Value {
-    json!({"type": "string", "description": "From the first call's answer, to do it."})
+    json!({"type": "string", "description": "From the first call's needs_confirmation answer (headless/CLI), to do it."})
+}
+
+fn approval_prop() -> Value {
+    json!({"type": "string", "description": "From the first call's awaiting_user_approval answer: repeat with the same arguments after the user clicks Approve in the player."})
 }
 
 fn schema_playlist_remove() -> Value {
@@ -525,7 +530,8 @@ fn schema_playlist_remove() -> Value {
             "action": {"type": "string", "enum": ["remove_tracks", "rename", "delete"]},
             "track_ids": ids("For remove_tracks."),
             "name": {"type": "string", "description": "For rename."},
-            "confirm_token": token_prop()
+            "confirm_token": token_prop(),
+            "approval_id": approval_prop()
         }),
         &["playlist_id", "action"],
     )
@@ -544,14 +550,23 @@ fn schema_retag() -> Value {
                 },
                 "additionalProperties": false
             },
-            "confirm_token": token_prop()
+            "confirm_token": token_prop(),
+            "approval_id": approval_prop()
         }),
         &["track_ids", "changes"],
     )
 }
 
 fn schema_trash() -> Value {
-    obj(json!({"track_ids": ids("Library tracks."), "album_ids": ids("Library albums."), "confirm_token": token_prop()}), &[])
+    obj(
+        json!({
+            "track_ids": ids("Library tracks."),
+            "album_ids": ids("Library albums."),
+            "confirm_token": token_prop(),
+            "approval_id": approval_prop()
+        }),
+        &[],
+    )
 }
 
 // ---------------------------------------------------------------- calls
@@ -778,12 +793,18 @@ pub async fn call<B: Backend>(b: &B, name: &str, args: &Value) -> Out {
             if let Some(t) = text(args, "confirm_token") {
                 body["confirm_token"] = Value::String(t);
             }
+            if let Some(ap) = text(args, "approval_id") {
+                body["approval_id"] = Value::String(ap);
+            }
             send(b, ApiRequest::post("/v1/library/retag", body)).await
         }
         "library_trash" => {
             let mut body = json!({"track_ids": list_of(args, "track_ids"), "album_ids": list_of(args, "album_ids")});
             if let Some(t) = text(args, "confirm_token") {
                 body["confirm_token"] = Value::String(t);
+            }
+            if let Some(ap) = text(args, "approval_id") {
+                body["approval_id"] = Value::String(ap);
             }
             send(b, ApiRequest::post("/v1/library/trash", body)).await
         }
@@ -1100,11 +1121,15 @@ async fn playlist_add<B: Backend>(b: &B, args: &Value) -> Out {
 pub fn playlist_remove_request(args: &Value) -> Result<ApiRequest, ToolError> {
     let id = encode(&need(args, "playlist_id")?);
     let token = text(args, "confirm_token");
+    let approval = text(args, "approval_id");
     Ok(match need(args, "action")?.as_str() {
         "remove_tracks" => {
             let mut body = json!({"track_ids": list_of(args, "track_ids")});
             if let Some(t) = token {
                 body["confirm_token"] = Value::String(t);
+            }
+            if let Some(ap) = approval {
+                body["approval_id"] = Value::String(ap);
             }
             ApiRequest::post(format!("/v1/playlists/{id}/remove"), body)
         }
@@ -1113,9 +1138,15 @@ pub fn playlist_remove_request(args: &Value) -> Result<ApiRequest, ToolError> {
             if let Some(t) = token {
                 body["confirm_token"] = Value::String(t);
             }
+            if let Some(ap) = approval {
+                body["approval_id"] = Value::String(ap);
+            }
             ApiRequest::put(format!("/v1/playlists/{id}"), body)
         }
-        "delete" => ApiRequest::delete(with_query(&format!("/v1/playlists/{id}"), &[("confirm_token", token)])),
+        "delete" => ApiRequest::delete(with_query(
+            &format!("/v1/playlists/{id}"),
+            &[("confirm_token", token), ("approval_id", approval)],
+        )),
         other => return Err(bad(format!("Unknown action `{other}`"))),
     })
 }
@@ -1166,6 +1197,9 @@ async fn mesh_pin_items<B: Backend>(b: &B, args: &Value) -> Out {
     }
     if let Some(t) = text(args, "confirm_token") {
         body.insert("confirm_token".to_owned(), Value::String(t));
+    }
+    if let Some(ap) = text(args, "approval_id") {
+        body.insert("approval_id".to_owned(), Value::String(ap));
     }
     send(b, ApiRequest::post("/v1/mesh/pins", Value::Object(body))).await
 }
@@ -1338,6 +1372,15 @@ mod tests {
         call(&fake, "library_trash", &json!({"track_ids": ["a", " "], "confirm_token": "tok"})).await.unwrap();
         let body = fake.seen.lock().unwrap()[0].body.clone().unwrap();
         assert_eq!(body, json!({"track_ids": ["a"], "album_ids": [], "confirm_token": "tok"}));
+
+        let fake = Fake::default();
+        call(&fake, "library_trash", &json!({"track_ids": ["a"], "approval_id": "ap_1"})).await.unwrap();
+        call(&fake, "playlist_remove", &json!({"playlist_id": "p", "action": "delete", "approval_id": "ap_2"})).await.unwrap();
+        call(&fake, "mesh_pin_items", &json!({"liked": true, "approval_id": "ap_3"})).await.unwrap();
+        let seen = fake.seen.lock().unwrap();
+        assert_eq!(seen[0].body.clone().unwrap(), json!({"track_ids": ["a"], "album_ids": [], "approval_id": "ap_1"}));
+        assert_eq!(seen[1].path, "/v1/playlists/p?approval_id=ap_2");
+        assert_eq!(seen[2].body.clone().unwrap(), json!({"liked": true, "approval_id": "ap_3"}));
     }
 
     #[test]

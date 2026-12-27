@@ -22,6 +22,10 @@ use crate::{Later, Worker};
 const EVERY: Duration = Duration::from_secs(60 * 60);
 /// The first look, a while after the start (the start has its own work).
 const FIRST_AFTER: Duration = Duration::from_secs(2 * 60);
+/// Max age (14 days) and per-prefix cap for ephemeral `cache.*` entries in
+/// `library.sqlite` (`meta`).
+const EPHEMERAL_CACHE_MAX_AGE_MS: i64 = 14 * 86_400_000;
+const EPHEMERAL_CACHE_MAX_PER_PREFIX: usize = 64;
 
 /// The worker's side of the copy.
 pub(crate) struct DbCopies {
@@ -34,13 +38,23 @@ pub(crate) struct DbCopies {
     root: Option<PathBuf>,
     /// The day that has its copy (or whose copy failed: not tried again).
     done: Option<String>,
+    /// The day on which ephemeral `cache.*` entries were last pruned.
+    pruned_day: Option<String>,
     /// The masters folder's temporary files were looked at this start.
     cleaned: bool,
 }
 
 impl Default for DbCopies {
     fn default() -> Self {
-        Self { started: Instant::now(), busy: false, last: None, root: None, done: None, cleaned: false }
+        Self {
+            started: Instant::now(),
+            busy: false,
+            last: None,
+            root: None,
+            done: None,
+            pruned_day: None,
+            cleaned: false,
+        }
     }
 }
 
@@ -62,19 +76,35 @@ impl DbCopies {
             return false;
         }
         let stale = self.last.is_none_or(|at| now.saturating_duration_since(at) >= EVERY);
-        stale && (self.done.as_deref() != Some(today) || !self.cleaned)
+        stale && (self.done.as_deref() != Some(today) || self.pruned_day.as_deref() != Some(today) || !self.cleaned)
     }
 }
 
 impl Worker {
-    /// Once a second: starts a look at the copy when one is due.
+    /// Once a second: starts a look at the copy (and daily ephemeral cache GC)
+    /// when one is due.
     pub(crate) fn db_copy_poll(&mut self) {
-        if self.autostart_deferred {
+        if self.autostart_deferred || self.db_copies.busy {
             return;
         }
-        let Some(root) = self.import.as_ref().map(|s| s.config().masters_dir()) else { return };
-        self.db_copies.folder(&root);
         let now = Instant::now();
+        if now.saturating_duration_since(self.db_copies.started) < FIRST_AFTER {
+            return;
+        }
+        let root = self
+            .import
+            .as_ref()
+            .map(|s| s.config().masters_dir())
+            .or_else(|| {
+                let p = &self.state.read().prefs.masters_dir;
+                (!p.as_os_str().is_empty()).then(|| p.clone())
+            })
+            .unwrap_or_else(|| self.res.root().join(".musiclib").join("masters"));
+        self.db_copies.folder(&root);
+        let stale = self.db_copies.last.is_none_or(|at| now.saturating_duration_since(at) >= EVERY);
+        if !stale {
+            return;
+        }
         let today = master_files::today();
         if !self.db_copies.due(now, &today) {
             return;
@@ -83,10 +113,18 @@ impl Worker {
         let later = self.later_tx.clone();
         let clean = !self.db_copies.cleaned;
         let copy = self.db_copies.done.as_deref() != Some(today.as_str());
+        let prune = self.db_copies.pruned_day.as_deref() != Some(today.as_str());
         self.db_copies.busy = true;
         self.db_copies.last = Some(now);
         let spawned = std::thread::Builder::new().name("nikgob-db-copy".into()).spawn(move || {
             let _low = thread_priority::set_current_thread_priority(thread_priority::ThreadPriority::Min);
+            if prune {
+                match lib.prune_ephemeral_cache(EPHEMERAL_CACHE_MAX_AGE_MS, EPHEMERAL_CACHE_MAX_PER_PREFIX) {
+                    Ok(0) => {}
+                    Ok(n) => log::info!("library: pruned {n} stale ephemeral cache entries"),
+                    Err(e) => log::debug!("library: ephemeral cache prune failed: {e}"),
+                }
+            }
             let there = root.is_dir();
             // Only a gone player's temporaries go; ones still in use (another
             // player running) are looked at again an hour later.
@@ -114,7 +152,9 @@ impl Worker {
                     }
                 };
             let cleaned = clean && there && left_live == 0;
-            let _ = later.send(Later::new("the database copy", move |w| w.db_copied(&root, done.then_some(today), cleaned)));
+            let _ = later.send(Later::new("the database copy", move |w| {
+                w.db_copied(&root, done.then_some(today.clone()), prune.then_some(today), cleaned);
+            }));
         });
         if let Err(e) = spawned {
             log::warn!("database copy: the look did not start: {e}");
@@ -122,8 +162,11 @@ impl Worker {
         }
     }
 
-    fn db_copied(&mut self, root: &Path, day: Option<String>, cleaned: bool) {
+    fn db_copied(&mut self, root: &Path, day: Option<String>, pruned_day: Option<String>, cleaned: bool) {
         self.db_copies.busy = false;
+        if pruned_day.is_some() {
+            self.db_copies.pruned_day = pruned_day;
+        }
         // The masters folder changed meanwhile: this look was of the old one.
         if self.db_copies.root.as_deref() != Some(root) {
             return;
@@ -151,6 +194,7 @@ mod tests {
         assert!(!c.due(later + Duration::from_secs(60), "2026-11-14"), "not again within the hour");
         assert!(c.due(later + EVERY, "2026-11-14"), "the folder was not there: an hour later");
         c.done = Some("2026-11-14".into());
+        c.pruned_day = Some("2026-11-14".into());
         c.cleaned = true;
         assert!(!c.due(later + EVERY, "2026-11-14"), "the day has its copy");
         assert!(c.due(later + EVERY, "2026-11-15"), "the next day");

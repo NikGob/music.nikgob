@@ -17,10 +17,16 @@ use crate::{prompts, resources, tools};
 /// another one gets the newest.
 pub const PROTOCOL_VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 
+/// Maximum number of JSON-RPC requests accepted in a single batch (`SEC-11`).
+pub const MAX_BATCH: usize = 32;
+
 /// What the server tells the client about itself.
 const INSTRUCTIONS: &str = "Controls the music.nikgob player on the user's computer and reads its library. \
 Start with status_get or the music://now-playing resource. Use library_search for the user's own music and discover_search for anything else. \
-Destructive tools (playlist_remove, library_retag, library_trash) answer a plan and a confirm_token first: show the plan and repeat the call with the token only after the user agrees. If the answer is plan_changed, show the new plan it carries and ask again. \
+Destructive tools (playlist_remove, library_retag, library_trash, and oversized mesh_pin_items) require confirmation: \
+on interactive players they return status=\"awaiting_user_approval\" with an approval_id and show a prompt in the player UI (wait for the user to approve in the player, then repeat the exact call with approval_id); \
+on headless servers they return status=\"needs_confirmation\" with a confirm_token (show the plan and repeat with confirm_token only after the user agrees). \
+If the answer is plan_changed, show the new plan it carries and ask again. \
 Messages from the player are in Russian.";
 
 /// A JSON-RPC error.
@@ -184,11 +190,16 @@ impl<B: Backend> McpServer<B> {
                         body: json!({"error": "invalid_token_info", "message": "Player returned invalid token scope"}),
                     });
                 };
-                let a: ApiActor = r
+                let Some(a) = r
                     .body
                     .get("actor")
-                    .and_then(|v| serde_json::from_value(v.clone()).ok())
-                    .unwrap_or(ApiActor::Owner);
+                    .and_then(|v| serde_json::from_value::<ApiActor>(v.clone()).ok())
+                else {
+                    return ScopeOutcome::Error(tools::ToolError::Api {
+                        status: r.status,
+                        body: json!({"error": "invalid_token_info", "message": "Player returned invalid token actor"}),
+                    });
+                };
                 *cell.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some((new_gen, p, a));
                 ScopeOutcome::Known(p, a)
             }
@@ -207,6 +218,9 @@ impl<B: Backend> McpServer<B> {
         };
         match msg {
             Value::Array(batch) if batch.is_empty() => Some(invalid(Value::Null, "Empty batch").to_string()),
+            Value::Array(batch) if batch.len() > MAX_BATCH => {
+                Some(invalid(Value::Null, "Batch too large").to_string())
+            }
             Value::Array(batch) => {
                 let mut out = Vec::new();
                 for m in batch {
@@ -295,18 +309,55 @@ impl<B: Backend> McpServer<B> {
                     Err(e) => tool_result(&e.to_value(), true),
                 })
             }
-            "resources/list" => Ok(json!({"resources": resources::list()})),
-            "resources/templates/list" => Ok(json!({"resourceTemplates": resources::templates()})),
+            "resources/list" => {
+                let actor = match self.scope().await {
+                    ScopeOutcome::Known(_, a) => Some(a),
+                    ScopeOutcome::NotRunning => None,
+                    ScopeOutcome::Error(e) => return Err(RpcError::new(RpcError::INTERNAL, e.to_value().to_string())),
+                };
+                Ok(json!({"resources": resources::list_for(actor)}))
+            }
+            "resources/templates/list" => {
+                let actor = match self.scope().await {
+                    ScopeOutcome::Known(_, a) => Some(a),
+                    ScopeOutcome::NotRunning => None,
+                    ScopeOutcome::Error(e) => return Err(RpcError::new(RpcError::INTERNAL, e.to_value().to_string())),
+                };
+                Ok(json!({"resourceTemplates": resources::templates_for(actor)}))
+            }
             "resources/read" => {
                 let uri = params.get("uri").and_then(Value::as_str).ok_or_else(|| RpcError::new(RpcError::INVALID_PARAMS, "No uri"))?;
+                let actor = match self.scope().await {
+                    ScopeOutcome::Known(_, a) => Some(a),
+                    ScopeOutcome::NotRunning => None,
+                    ScopeOutcome::Error(e) => return Err(RpcError::new(RpcError::INTERNAL, e.to_value().to_string())),
+                };
+                if !resources::allowed_for(uri, actor) {
+                    return Err(RpcError::new(RpcError::RESOURCE_NOT_FOUND, format!("Resource not found: {uri}")));
+                }
                 resources::read(&self.backend, uri).await.map_err(|e| match e {
                     ReadError::Unknown(u) => RpcError::new(RpcError::RESOURCE_NOT_FOUND, format!("Resource not found: {u}")),
                     ReadError::Tool(t) => RpcError::new(RpcError::INTERNAL, t.to_value().to_string()),
                 })
             }
-            "prompts/list" => Ok(json!({"prompts": prompts::list()})),
+            "prompts/list" => {
+                let actor = match self.scope().await {
+                    ScopeOutcome::Known(_, a) => Some(a),
+                    ScopeOutcome::NotRunning => None,
+                    ScopeOutcome::Error(e) => return Err(RpcError::new(RpcError::INTERNAL, e.to_value().to_string())),
+                };
+                Ok(json!({"prompts": prompts::list_for(actor)}))
+            }
             "prompts/get" => {
                 let name = params.get("name").and_then(Value::as_str).ok_or_else(|| RpcError::new(RpcError::INVALID_PARAMS, "No prompt name"))?;
+                let actor = match self.scope().await {
+                    ScopeOutcome::Known(_, a) => Some(a),
+                    ScopeOutcome::NotRunning => None,
+                    ScopeOutcome::Error(e) => return Err(RpcError::new(RpcError::INTERNAL, e.to_value().to_string())),
+                };
+                if actor == Some(ApiActor::Guest) {
+                    return Err(RpcError::new(RpcError::INVALID_PARAMS, format!("Prompt `{name}` is not available in guest mode")));
+                }
                 let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
                 prompts::get(name, &args).map_err(|m| RpcError::new(RpcError::INVALID_PARAMS, m))
             }
@@ -326,7 +377,7 @@ mod tests {
     impl Backend for Api {
         async fn call(&self, r: ApiRequest) -> Result<ApiResponse, Unreachable> {
             if r.path == "/v1/token" {
-                return Ok(ApiResponse { status: 200, body: json!({"id": "x", "preset": self.0}) });
+                return Ok(ApiResponse { status: 200, body: json!({"id": "x", "preset": self.0, "actor": "owner"}) });
             }
             Ok(ApiResponse { status: 200, body: json!({"path": r.path}) })
         }
@@ -563,5 +614,64 @@ mod tests {
 
         assert!(is_initialize_message(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#));
         assert!(!is_initialize_message(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#));
+    }
+
+    #[tokio::test]
+    async fn scope_fails_closed_on_missing_or_unknown_actor_and_filters_guest_resources_and_batches() {
+        struct BadActor(Value);
+        impl Backend for BadActor {
+            async fn call(&self, r: ApiRequest) -> Result<ApiResponse, Unreachable> {
+                if r.path == "/v1/token" {
+                    return Ok(ApiResponse { status: 200, body: self.0.clone() });
+                }
+                Ok(ApiResponse { status: 200, body: json!({}) })
+            }
+        }
+
+        // Missing or unrecognized actor MUST fail closed (never fall back to Owner).
+        for body in [
+            json!({"id": "x", "preset": "full"}),
+            json!({"id": "x", "preset": "full", "actor": "superuser"}),
+        ] {
+            let s = McpServer::new(BadActor(body));
+            let r = ask(&s, "tools/list", json!({})).await;
+            assert!(r.get("result").is_none(), "must fail closed: {r}");
+            assert_eq!(r["error"]["code"], RpcError::INTERNAL);
+            assert!(r["error"]["message"].as_str().unwrap().contains("invalid_token_info"));
+        }
+
+        // Guest resources & prompts are filtered (no summary, no liked playlist, no owner prompts).
+        let guest = McpServer::with_caller(Api("control"), ApiPreset::Control, ApiActor::Guest);
+        let res_list = ask(&guest, "resources/list", json!({})).await;
+        let uris: Vec<&str> = res_list["result"]["resources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v["uri"].as_str())
+            .collect();
+        assert!(!uris.contains(&resources::SUMMARY));
+        assert!(uris.contains(&resources::NOW_PLAYING));
+        assert_eq!(
+            ask(&guest, "resources/read", json!({"uri": resources::SUMMARY})).await["error"]["code"],
+            RpcError::RESOURCE_NOT_FOUND
+        );
+        assert_eq!(
+            ask(&guest, "resources/read", json!({"uri": "music://playlist/liked"})).await["error"]["code"],
+            RpcError::RESOURCE_NOT_FOUND
+        );
+        assert!(ask(&guest, "prompts/list", json!({})).await["result"]["prompts"].as_array().unwrap().is_empty());
+        assert_eq!(
+            ask(&guest, "prompts/get", json!({"name": "library-audit"})).await["error"]["code"],
+            RpcError::INVALID_PARAMS
+        );
+
+        // Oversized JSON-RPC batch (> MAX_BATCH) is rejected with -32600.
+        let big_batch = Value::Array(
+            (0..=MAX_BATCH)
+                .map(|i| json!({"jsonrpc": "2.0", "id": i, "method": "ping"}))
+                .collect(),
+        );
+        let r = err(&big_batch.to_string()).await;
+        assert_eq!(r["error"]["code"], RpcError::INVALID_REQUEST);
     }
 }

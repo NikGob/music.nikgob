@@ -1,8 +1,13 @@
 use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
+use std::time::SystemTime;
 use futures_util::StreamExt as _;
 use tokio::io::AsyncWriteExt as _;
 use super::*;
 use super::plan::stamp;
+
+/// Age after which an abandoned replica `.part`/`.meta` is swept during startup
+/// or plan sweeps.
+pub(super) const PART_STALE: Duration = Duration::from_secs(24 * 60 * 60);
 
 // --------------------------------------------------------------- a pull
 
@@ -160,6 +165,79 @@ pub(crate) fn find_part(dir: &Path, key: &str, hash: &str) -> Option<(Part, Stri
         }
     }
     found
+}
+
+/// Parses `<key>.<32hex>.(part|meta|opus.part)` inside `.musiclib/replica/`.
+fn parse_part_entry(name: &str) -> Option<(&str, &str, &str)> {
+    let (stem, kind) = if let Some(s) = name.strip_suffix(".opus.part") {
+        (s, "opus.part")
+    } else if let Some(s) = name.strip_suffix(".part") {
+        (s, "part")
+    } else if let Some(s) = name.strip_suffix(".meta") {
+        (s, "meta")
+    } else {
+        return None;
+    };
+    let (key, token) = stem.rsplit_once('.')?;
+    if key.is_empty() || token.len() != 32 || !token.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    Some((key, token, kind))
+}
+
+/// Sweeps abandoned `.part`, `.meta`, and `.opus.part` files from
+/// `<library>/.musiclib/replica/` without following symlinks.
+///
+/// - `.opus.part` files are always removed unless their key is in `keep_keys`.
+/// - Orphan `.meta` files without a sibling `.part` are always removed.
+/// - When `keep_keys` is `Some`, any part whose job key is not in `keep_keys`
+///   is removed immediately (e.g. after a profile change or leaving the ring).
+/// - Otherwise `.part`/`.meta` files older than `max_age` are removed.
+pub(super) fn sweep_stale_parts(library: &Path, keep_keys: Option<&HashSet<String>>, max_age: Duration) {
+    if library.as_os_str().is_empty() {
+        return;
+    }
+    let dir = library.join(".musiclib").join("replica");
+    let Ok(real) = std::fs::canonicalize(&dir) else { return };
+    let Ok(root) = std::fs::canonicalize(library) else { return };
+    if !real.starts_with(&root) {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(&real) else { return };
+    let now = SystemTime::now();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else { continue };
+        if !plain_meta(&meta) {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let Some((key, token, kind)) = parse_part_entry(&name) else { continue };
+        let keep = keep_keys.is_some_and(|keys| keys.contains(key));
+        if kind == "opus.part" {
+            if !keep {
+                let _ = std::fs::remove_file(&path);
+            }
+            continue;
+        }
+        let part = Part::named(&real, key, token);
+        if kind == "meta" {
+            if std::fs::symlink_metadata(&part.file).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
+                let _ = std::fs::remove_file(&part.note);
+            } else if keep_keys.is_some() && !keep {
+                part.remove();
+            }
+            continue;
+        }
+        if keep_keys.is_some() && !keep {
+            part.remove();
+            continue;
+        }
+        let modified = meta.modified().unwrap_or(now);
+        if max_age.is_zero() || now.duration_since(modified).unwrap_or_default() >= max_age {
+            part.remove();
+        }
+    }
 }
 
 /// The part is the file `hash`; one that is not is deleted with its note.

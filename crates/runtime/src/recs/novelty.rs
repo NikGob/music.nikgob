@@ -121,7 +121,7 @@ impl Worker {
         }
         let row = self.lib.get_track_row(track).ok().flatten()?;
         let song = song_key(&row.title, &row.artist);
-        if snap.filter.known_songs.contains(&song) || !(origin.is_auto() || self.play_context == EventContext::HomeSection) {
+        if snap.filter.is_known_song(&song) || !(origin.is_auto() || self.play_context == EventContext::HomeSection) {
             return None;
         }
         let vector = self.analysis.index().read().get(track).map(|v| snap.model.embed(v));

@@ -88,33 +88,29 @@
         b.current != Some(k)
     }
 
-    /// Heard out grows α of its cluster; a skip grows β; two skips stay
-    /// in the vibe (its block goes on, playing fewer new songs), whether
-    /// the vibe was settled or not.
+    /// Heard out grows α of its cluster; a skip grows β; in a settled vibe
+    /// two skips stay in the vibe (its block goes on, playing fewer new songs),
+    /// while an unsettled vibe stays on one skip and leaves on the second.
     #[test]
     fn two_skips_stay_in_the_vibe() {
         for s in 0..40 {
-            for settled in [false, true] {
-                let mut b = bandit();
-                b.seed = s;
-                b.choose(&[], &[]);
-                let k = b.current.unwrap();
-                let (a0, b0) = (b.arms[k].alpha, b.arms[k].beta);
-                let items = serve(&mut b, k, 100, &["a", "b", "c"]);
-                if settled {
-                    b.feedback(&items[0], Verdict::Approved);
-                    assert_eq!(b.arms[k].alpha, a0 + 1.0);
-                }
-                let left_before = b.block_left();
-                b.feedback(&items[1], Verdict::Rejected);
-                b.feedback(&items[2], Verdict::Rejected);
-                assert!((b.arms[k].beta - (b0 + 2.0)).abs() < 1e-4);
-                assert_eq!(b.skips_running(), 2);
-                assert_eq!(b.block_left(), left_before, "the block goes on");
-                assert!(b.settled());
-                assert_eq!(b.novelty_of(0.6), 0.3, "with fewer new songs");
-                assert!(!has_left(&mut b, k));
-            }
+            let mut b = bandit();
+            b.seed = s;
+            b.choose(&[], &[]);
+            let k = b.current.unwrap();
+            let (a0, b0) = (b.arms[k].alpha, b.arms[k].beta);
+            let items = serve(&mut b, k, 100, &["a", "b", "c"]);
+            b.feedback(&items[0], Verdict::Approved);
+            assert_eq!(b.arms[k].alpha, a0 + 1.0);
+            let left_before = b.block_left();
+            b.feedback(&items[1], Verdict::Rejected);
+            b.feedback(&items[2], Verdict::Rejected);
+            assert!((b.arms[k].beta - (b0 + 2.0)).abs() < 1e-4);
+            assert_eq!(b.skips_running(), 2);
+            assert_eq!(b.block_left(), left_before, "the settled block goes on");
+            assert!(b.settled());
+            assert_eq!(b.novelty_of(0.6), 0.3, "with fewer new songs");
+            assert!(!has_left(&mut b, k));
         }
     }
 
@@ -135,55 +131,54 @@
         }
     }
 
-    /// A vibe not settled yet (nothing heard out in it) is left at the third
-    /// skip running.
+    /// A vibe not settled yet (nothing heard out in it) stays on one skip and
+    /// leaves on the second running (`LEAVE_UNSETTLED = 2.0`).
     #[test]
-    fn three_skips_leave_an_unsettled_vibe() {
+    fn two_skips_leave_an_unsettled_vibe() {
         for s in 0..40 {
             let mut b = bandit();
             b.seed = s;
             b.choose(&[], &[]);
             let k = b.current.unwrap();
-            let items = serve(&mut b, k, 100, &["a", "a", "a"]);
+            let items = serve(&mut b, k, 100, &["a", "a"]);
             b.feedback(&items[0], Verdict::Rejected);
-            b.feedback(&items[1], Verdict::Rejected);
             assert!(b.settled());
-            b.feedback(&items[2], Verdict::Rejected);
+            b.feedback(&items[1], Verdict::Rejected);
             assert_eq!(b.block_left(), 0, "the block ends");
             assert!(has_left(&mut b, k), "the next block is of another cluster");
         }
     }
 
-    /// A settled vibe (a song of it heard out last) is left at the fourth
-    /// skip running, of two artists at least: four of one artist turn from
-    /// the artist, a fifth of another leaves.
+    /// A settled vibe (a song of it heard out last) is left at the third
+    /// skip running (`LEAVE_SETTLED = 2.5`), of two artists at least: three of
+    /// one artist turn from the artist, a fourth of another leaves.
     #[test]
-    fn a_settled_vibe_takes_four_skips_of_two_artists() {
+    fn a_settled_vibe_takes_three_skips_of_two_artists() {
         for s in 0..40 {
             let mut b = bandit();
             b.seed = s;
             b.choose(&[], &[]);
             let k = b.current.unwrap();
-            let items = serve(&mut b, k, 100, &["x", "a", "b", "a", "b"]);
+            let items = serve(&mut b, k, 100, &["x", "a", "b", "a"]);
             b.feedback(&items[0], Verdict::Approved);
-            for i in &items[1..4] {
+            for i in &items[1..3] {
                 b.feedback(i, Verdict::Rejected);
             }
-            assert!(b.settled(), "three stay");
-            b.feedback(&items[4], Verdict::Rejected);
-            assert!(has_left(&mut b, k), "the fourth leaves");
+            assert!(b.settled(), "two stay");
+            b.feedback(&items[3], Verdict::Rejected);
+            assert!(has_left(&mut b, k), "the third leaves");
 
             let mut b = bandit();
             b.seed = s;
             b.choose(&[], &[]);
             let k = b.current.unwrap();
-            let items = serve(&mut b, k, 100, &["x", "a", "a", "a", "a", "b"]);
+            let items = serve(&mut b, k, 100, &["x", "a", "a", "a", "b"]);
             b.feedback(&items[0], Verdict::Approved);
-            for i in &items[1..5] {
+            for i in &items[1..4] {
                 b.feedback(i, Verdict::Rejected);
             }
-            assert!(b.settled(), "four of one artist stay");
-            b.feedback(&items[5], Verdict::Rejected);
+            assert!(b.settled(), "three of one artist stay");
+            b.feedback(&items[4], Verdict::Rejected);
             assert!(has_left(&mut b, k), "another artist's leaves");
         }
     }
@@ -196,22 +191,23 @@
             b.seed = s;
             b.choose(&[], &[]);
             let k = b.current.unwrap();
-            let items = serve(&mut b, k, 100, &["a", "b", "c", "d"]);
+            let items = serve(&mut b, k, 100, &["x", "a", "b", "c", "d"]);
             let other = serve(&mut b, (k + 1) % 3, 200, &["e"]);
-            b.feedback(&items[0], Verdict::Rejected);
+            b.feedback(&items[0], Verdict::Approved);
             b.feedback(&items[1], Verdict::Rejected);
+            b.feedback(&items[2], Verdict::Rejected);
             b.feedback(&other[0], Verdict::Approved);
             assert_eq!(b.skips_running(), 0);
-            b.feedback(&items[2], Verdict::Rejected);
             b.feedback(&items[3], Verdict::Rejected);
-            assert_eq!(b.skips_running(), 2);
-            assert!(!has_left(&mut b, k), "two running, not four");
+            assert_eq!(b.skips_running(), 1);
+            assert!(!has_left(&mut b, k), "one running after approval, not three");
         }
     }
 
-    /// «Не сейчас» of a loved song: in a settled vibe the song is worn, not
-    /// the vibe (nothing counted: no β, no run, no memory); in a vibe not
-    /// settled it weighs one and a half, two leave.
+    /// «Не сейчас» of a loved song: in a settled vibe the first is free (the
+    /// song is worn, not the vibe: no β, no run, no memory), while repeated
+    /// «not now» without an approval weighs `MISSED_WEIGHT` so the user
+    /// eventually leaves; in a vibe not settled it weighs 1.5, two leave.
     #[test]
     fn not_now_counts_by_the_vibe() {
         for s in 0..40 {
@@ -223,13 +219,17 @@
             b.feedback(&items[0], Verdict::Approved);
             let before = b.arms.clone();
             let memory = b.memory.clone();
-            for i in &items[1..] {
-                b.feedback(i, Verdict::NotNow);
-            }
+            // First NotNow is free and sets one-shot stay.
+            b.feedback(&items[1], Verdict::NotNow);
             assert_eq!(b.arms, before);
             assert_eq!(b.memory, memory);
             assert_eq!(b.skips_running(), 0);
             assert!(b.settled());
+            // Subsequent NotNows weigh MISSED_WEIGHT (0.75 each): 4 more -> 3.0 >= 2.5 leaves.
+            for i in &items[2..] {
+                b.feedback(i, Verdict::NotNow);
+            }
+            assert!(has_left(&mut b, k), "repeated NotNow must eventually leave");
 
             let mut b = bandit();
             b.seed = s;
@@ -245,24 +245,24 @@
         }
     }
 
-    /// A song that did not land (unfamiliar) weighs half a skip: five stay,
-    /// the sixth leaves a vibe not settled.
+    /// A song that did not land (unfamiliar) weighs `MISSED_WEIGHT` (0.75):
+    /// two stay (1.5 < 2.0), the third (2.25 >= 2.0) leaves an unsettled vibe.
     #[test]
-    fn a_song_that_did_not_land_weighs_half() {
+    fn a_song_that_did_not_land_weighs_three_quarters() {
         for s in 0..40 {
             let mut b = bandit();
             b.seed = s;
             b.choose(&[], &[]);
             let k = b.current.unwrap();
             let b0 = b.arms[k].beta;
-            let items = serve(&mut b, k, 100, &["a", "b", "c", "d", "e", "f"]);
-            for i in &items[..5] {
+            let items = serve(&mut b, k, 100, &["a", "b", "c"]);
+            for i in &items[..2] {
                 b.feedback(i, Verdict::Missed);
             }
-            assert!((b.arms[k].beta - (b0 + 5.0 * MISSED_WEIGHT)).abs() < 1e-4);
-            assert!(b.settled(), "five stay");
-            b.feedback(&items[5], Verdict::Missed);
-            assert!(has_left(&mut b, k), "the sixth leaves");
+            assert!((b.arms[k].beta - (b0 + 2.0 * MISSED_WEIGHT)).abs() < 1e-4);
+            assert!(b.settled(), "two stay");
+            b.feedback(&items[2], Verdict::Missed);
+            assert!(has_left(&mut b, k), "the third leaves");
         }
     }
 
@@ -314,9 +314,10 @@
     }
 
     /// The songs of unknown artists are one artist, «unknown», in a settled
-    /// run: a known artist and unknown ones are two (left at the fourth
-    /// skip), two known ones are two, and unknown ones alone are one, left
-    /// only at the fifth skip; the next block is drawn for real each time.
+    /// run: a known artist and unknown ones are two (left at the third skip,
+    /// `LEAVE_SETTLED = 2.5`), two known ones are two, and unknown ones alone
+    /// are one, left at the third skip (`LEAVE_UNKNOWN = 3.0`); the next block
+    /// is drawn for real each time.
     #[test]
     fn unknown_artists_are_one_artist() {
         let run = |s: u64, artists: &[&str]| -> Vec<bool> {
@@ -338,17 +339,17 @@
                 .collect()
         };
         for s in 0..20 {
-            assert_eq!(run(s, &["a", "", "", ""]), [false, false, false, true], "a known artist and unknown ones");
-            assert_eq!(run(s, &["", "", "", "a"]), [false, false, false, true], "unknown ones, then a known artist");
-            assert_eq!(run(s, &["a", "b", "a", "b"]), [false, false, false, true], "two known artists");
-            assert_eq!(run(s, &["", "", "", "", ""]), [false, false, false, false, true], "unknown ones alone");
+            assert_eq!(run(s, &["a", "", ""]), [false, false, true], "a known artist and unknown ones");
+            assert_eq!(run(s, &["", "", "a"]), [false, false, true], "unknown ones, then a known artist");
+            assert_eq!(run(s, &["a", "b", "a"]), [false, false, true], "two known artists");
+            assert_eq!(run(s, &["", "", ""]), [false, false, true], "unknown ones alone");
             assert_eq!(run(s, &["a", "a", "a", "a", "a"]), [false; 5], "one known artist alone");
         }
     }
 
     /// After a skip, the radio's next song queued stays only when it is of
     /// the cluster held (a block of another picked ahead is replaced); two
-    /// skips running replace it whatever it is.
+    /// skips running or a cluster switch (`other_vibe`) replace it.
     #[test]
     fn the_next_song_stays_only_of_the_cluster_held() {
         for s in 1..30 {
@@ -365,6 +366,13 @@
             assert!(b.keep_next(None), "the user's own: kept");
             b.feedback(&a[a.len() - 2], Verdict::Rejected);
             assert!(!b.keep_next(Some(&a[0])), "two running: the whole tail");
+            // Cluster switch via other_vibe avoids the previous cluster even
+            // when skips_running() == 0.
+            let mut c = bandit();
+            c.seed = s;
+            let ca = played_block(&mut c, 0, 300);
+            assert!(c.other_vibe(ca.last()));
+            assert!(!c.keep_next(Some(&ca[0])), "avoided cluster after switch is replaced");
         }
     }
 
@@ -440,23 +448,25 @@
     }
 
     /// A song heard past its half ends the run, of its cluster or another:
-    /// skip, skip, past the half, skip does not leave; nothing else moves.
+    /// skip, skip, past the half, skip does not leave a settled vibe; nothing
+    /// else moves.
     #[test]
     fn a_song_heard_past_its_half_ends_the_run() {
         for other in [false, true] {
             let mut b = bandit();
             b.choose(&[], &[]);
             let k = b.current.unwrap();
-            let items = serve(&mut b, k, 100, &["a", "b", "c", "d"]);
-            let half = if other { serve(&mut b, (k + 1) % 3, 200, &["e"]).remove(0) } else { items[2].clone() };
-            b.feedback(&items[0], Verdict::Rejected);
+            let items = serve(&mut b, k, 100, &["x", "a", "b", "c", "d"]);
+            let half = if other { serve(&mut b, (k + 1) % 3, 200, &["e"]).remove(0) } else { items[3].clone() };
+            b.feedback(&items[0], Verdict::Approved);
             b.feedback(&items[1], Verdict::Rejected);
+            b.feedback(&items[2], Verdict::Rejected);
             let (arms, memory) = (b.arms.clone(), b.memory.clone());
             b.feedback(&half, Verdict::Neutral);
             assert_eq!((b.arms.clone(), b.memory.clone()), (arms, memory));
             assert_eq!(b.skips_running(), 0);
             assert_eq!(b.held(), None);
-            b.feedback(&items[3], Verdict::Rejected);
+            b.feedback(&items[4], Verdict::Rejected);
             assert_eq!(b.skips_running(), 1);
             assert!(b.settled(), "not three running");
         }
@@ -506,7 +516,8 @@
     }
 
     /// «↻ Другой вайб»: another cluster at once, and nothing counted
-    /// against the cluster or the song playing; so after a skip or two too.
+    /// against the cluster or the song playing; so after a skip too (and two
+    /// skips in a settled vibe).
     #[test]
     fn another_vibe_counts_no_skip() {
         for s in 0..40 {
@@ -515,8 +526,9 @@
                 b.seed = s;
                 b.choose(&[], &[]);
                 let k = b.current.unwrap();
-                let items = serve(&mut b, k, 100, &["a", "b", "c"]);
-                for i in &items[..skips] {
+                let items = serve(&mut b, k, 100, &["x", "a", "b", "c"]);
+                b.feedback(&items[0], Verdict::Approved);
+                for i in &items[1..=skips] {
                     b.feedback(i, Verdict::Rejected);
                 }
                 let (before, memory) = (b.arms.clone(), b.memory.clone());

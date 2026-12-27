@@ -572,11 +572,17 @@ impl QueueSheet {
                 if crate::parts::put(ui, shuffle, shuffle_btn).clicked() && !suppress_clicks {
                     out.push(Command::ToggleShuffle);
                 }
-                if crate::parts::put(ui, save, IconButton::new(Icon::PlaylistAdd).enabled(state.queue.current.is_some()).id_salt("phone-queue-save")).clicked() && !suppress_clicks {
+                if crate::parts::put(ui, save, IconButton::new(Icon::PlaylistAdd).enabled(state.queue.current.is_some()).id_salt("phone-queue-save")).clicked()
+                    && !suppress_clicks
+                    && state.queue.current.is_some()
+                {
                     self.name.clear();
                     self.naming = true;
                 }
-                if crate::parts::put(ui, clear, IconButton::new(Icon::Delete).enabled(has_next).id_salt("phone-queue-clear")).clicked() && !suppress_clicks {
+                if crate::parts::put(ui, clear, IconButton::new(Icon::Delete).enabled(has_next).id_salt("phone-queue-clear")).clicked()
+                    && !suppress_clicks
+                    && has_next
+                {
                     self.clear_confirm_until = Some(now + CLEAR_CONFIRM_S);
                     ctx.request_repaint();
                 }
@@ -1056,7 +1062,7 @@ mod tests {
             if i == 0 {
                 state.queue.current = Some(t);
             } else {
-                state.queue.next.push(nikgob_view::QueueEntry { entry: i as u64, track: t, guest: false, why: None });
+                state.queue.next.push(nikgob_view::QueueEntry { entry: i as u64, track: t, why: None });
             }
         }
 
@@ -1122,7 +1128,7 @@ mod tests {
     }
 
     fn queue_entry(entry: u64, track: u32) -> nikgob_view::QueueEntry {
-        nikgob_view::QueueEntry { entry, track: track_row(track), guest: false, why: None }
+        nikgob_view::QueueEntry { entry, track: track_row(track), why: None }
     }
 
     fn test_ctx() -> egui::Context {

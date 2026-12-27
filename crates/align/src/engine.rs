@@ -3,13 +3,219 @@
 //! DirectX 12 card) or on the CPU. Linux has the CPU only.
 
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Condvar, LazyLock, Mutex};
+use std::time::{Duration, Instant};
 
 use ort::session::Session;
 pub use ort::session::builder::GraphOptimizationLevel;
-use ort::value::Tensor;
+use ort::value::{Tensor, TensorRef};
 
 use crate::Error;
+
+/// Subsystem that may hold a DirectML GPU session in VRAM.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum GpuOwner {
+    Stems,
+    Align,
+    SoundModel,
+}
+
+impl GpuOwner {
+    const fn idx(self) -> usize {
+        match self {
+            Self::Stems => 0,
+            Self::Align => 1,
+            Self::SoundModel => 2,
+        }
+    }
+}
+
+struct GpuArbiterState {
+    active: Option<GpuOwner>,
+    resident: Option<GpuOwner>,
+    evictors: [Option<Arc<dyn Fn() + Send + Sync>>; 3],
+}
+
+/// Process-wide GPU VRAM arbiter ensuring at most one subsystem holds DirectML
+/// sessions in VRAM at a time: before handing the GPU to a new owner, it
+/// requests the previously resident owner to explicitly unload its sessions and
+/// waits until that unload completes.
+pub struct GpuArbiter {
+    state: Mutex<GpuArbiterState>,
+    cv: Condvar,
+}
+
+static GPU_ARBITER: LazyLock<GpuArbiter> = LazyLock::new(GpuArbiter::new);
+
+/// Returns the global process-wide [`GpuArbiter`].
+pub fn gpu_arbiter() -> &'static GpuArbiter {
+    &GPU_ARBITER
+}
+
+impl Default for GpuArbiter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl GpuArbiter {
+    /// Creates an isolated arbiter instance (used globally by [`gpu_arbiter`]
+    /// and directly in unit tests).
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            state: Mutex::new(GpuArbiterState {
+                active: None,
+                resident: None,
+                evictors: [None, None, None],
+            }),
+            cv: Condvar::new(),
+        }
+    }
+
+    /// Registers a callback invoked (outside internal locks) when another
+    /// owner needs the GPU and `owner` still holds a resident session. The
+    /// callback should trigger an unload that calls [`Self::mark_unloaded`].
+    pub fn register_evictor(&self, owner: GpuOwner, evictor: Arc<dyn Fn() + Send + Sync>) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.evictors[owner.idx()] = Some(evictor);
+    }
+
+    /// Removes `owner`'s evictor and clears any lingering residency (for
+    /// example when a worker thread exits).
+    pub fn unregister(&self, owner: GpuOwner) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.evictors[owner.idx()] = None;
+        if st.resident == Some(owner) {
+            st.resident = None;
+        }
+        if st.active == Some(owner) {
+            st.active = None;
+        }
+        self.cv.notify_all();
+    }
+
+    /// Marks `owner`'s GPU session(s) as unloaded and wakes any waiter
+    /// blocked on eviction.
+    pub fn mark_unloaded(&self, owner: GpuOwner) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.resident == Some(owner) {
+            st.resident = None;
+            self.cv.notify_all();
+        }
+    }
+
+    /// Current resident GPU owner, if any.
+    #[must_use]
+    pub fn resident(&self) -> Option<GpuOwner> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).resident
+    }
+
+    /// Acquires exclusive active access to the GPU for `owner`, waiting for
+    /// any active job of another owner to finish and evicting any other
+    /// resident owner's VRAM sessions first. Returns `None` if `cancelled()`
+    /// becomes true while waiting.
+    pub fn acquire<'a>(
+        &'a self,
+        owner: GpuOwner,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Option<GpuLease<'a>> {
+        const EVICT_RENUDGE_INTERVAL: Duration = Duration::from_millis(500);
+        self.acquire_inner(owner, cancelled, EVICT_RENUDGE_INTERVAL)
+    }
+
+    fn acquire_inner<'a>(
+        &'a self,
+        owner: GpuOwner,
+        cancelled: &dyn Fn() -> bool,
+        renudge_interval: Duration,
+    ) -> Option<GpuLease<'a>> {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut last_nudge: Option<(GpuOwner, Instant)> = None;
+        loop {
+            if cancelled() {
+                return None;
+            }
+            if st.active.is_some() {
+                last_nudge = None;
+                let (guard, _) = self
+                    .cv
+                    .wait_timeout(st, Duration::from_millis(40))
+                    .unwrap_or_else(|e| e.into_inner());
+                st = guard;
+                continue;
+            }
+            if let Some(other) = st.resident
+                && other != owner
+            {
+                let evictor = st.evictors[other.idx()].clone();
+                if let Some(cb) = evictor {
+                    let should_nudge = match last_nudge {
+                        Some((prev, at)) if prev == other => at.elapsed() >= renudge_interval,
+                        _ => true,
+                    };
+                    if should_nudge {
+                        last_nudge = Some((other, Instant::now()));
+                        drop(st);
+                        cb();
+                        st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                        continue;
+                    }
+                    let (guard, _) = self
+                        .cv
+                        .wait_timeout(st, Duration::from_millis(40))
+                        .unwrap_or_else(|e| e.into_inner());
+                    st = guard;
+                    continue;
+                }
+                // Unregistered owner cannot hold an active evictable session.
+                st.resident = None;
+            }
+            st.active = Some(owner);
+            st.resident = Some(owner);
+            return Some(GpuLease {
+                arbiter: self,
+                owner,
+                clear_resident_on_drop: false,
+            });
+        }
+    }
+}
+
+/// Guard holding exclusive active GPU usage for one [`GpuOwner`]. Dropping the
+/// lease releases the active lock while keeping the owner marked `resident`
+/// until it explicitly unloads via [`GpuArbiter::mark_unloaded`] (or calls
+/// [`Self::release_unloaded`]).
+pub struct GpuLease<'a> {
+    arbiter: &'a GpuArbiter,
+    owner: GpuOwner,
+    clear_resident_on_drop: bool,
+}
+
+impl GpuLease<'_> {
+    /// Drops the lease and immediately clears `resident` (use when the job
+    /// fell back to CPU or unloaded its GPU session before returning).
+    pub fn release_unloaded(mut self) {
+        self.clear_resident_on_drop = true;
+    }
+}
+
+impl Drop for GpuLease<'_> {
+    fn drop(&mut self) {
+        let mut st = self
+            .arbiter
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if st.active == Some(self.owner) {
+            st.active = None;
+        }
+        if self.clear_resident_on_drop && st.resident == Some(self.owner) {
+            st.resident = None;
+        }
+        self.arbiter.cv.notify_all();
+    }
+}
 
 /// Where a model runs.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
@@ -208,6 +414,28 @@ impl Model {
         Ok(data.to_vec())
     }
 
+    /// One borrowed float input, copying the first output into caller-provided
+    /// `out_buf` to eliminate per-chunk heap allocation churn.
+    pub fn run_f32_slice_into(
+        &mut self,
+        shape: &[usize],
+        data: &[f32],
+        out_buf: &mut Vec<f32>,
+    ) -> Result<(), Error> {
+        let input = TensorRef::from_array_view((shape, data))
+            .map_err(|e| Error::Model(e.to_string()))?;
+        let out = self
+            .session
+            .run(ort::inputs![input])
+            .map_err(|e| Error::Model(e.to_string()))?;
+        let (_, slice) = out[0]
+            .try_extract_tensor::<f32>()
+            .map_err(|e| Error::Model(e.to_string()))?;
+        out_buf.clear();
+        out_buf.extend_from_slice(slice);
+        Ok(())
+    }
+
     /// One float input, every output back with its shape (a model with
     /// several heads, as Discogs-EffNet's styles and embedding).
     pub fn run_f32_outputs(&mut self, shape: Vec<usize>, data: Vec<f32>) -> Result<Vec<(Vec<i64>, Vec<f32>)>, Error> {
@@ -264,5 +492,107 @@ mod tests {
         assert_eq!(combine_vram_free(dedicated, budget, Some(500 << 20)), budget);
         // PDH usage exceeding dedicated capacity saturates cleanly to 0.
         assert_eq!(combine_vram_free(dedicated, budget, Some(9_000 << 20)), 0);
+    }
+
+    #[test]
+    fn gpu_arbiter_evicts_resident_owner_before_swapping_and_enforces_exclusivity() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let arbiter = Arc::new(GpuArbiter::new());
+        let align_evictions = Arc::new(AtomicUsize::new(0));
+        let arbiter_cb = Arc::clone(&arbiter);
+        let evict_cnt = Arc::clone(&align_evictions);
+        arbiter.register_evictor(
+            GpuOwner::Align,
+            Arc::new(move || {
+                evict_cnt.fetch_add(1, Ordering::SeqCst);
+                let a = Arc::clone(&arbiter_cb);
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(15));
+                    a.mark_unloaded(GpuOwner::Align);
+                });
+            }),
+        );
+
+        // Align acquires and drops lease -> stays resident until evicted.
+        let lease_a = arbiter.acquire(GpuOwner::Align, &|| false).unwrap();
+        assert_eq!(arbiter.resident(), Some(GpuOwner::Align));
+
+        // While Align holds an active lease, Stems must wait until it drops
+        // and Align is explicitly evicted.
+        let arbiter_s = Arc::clone(&arbiter);
+        let stems_acquired = Arc::new(AtomicBool::new(false));
+        let stems_flag = Arc::clone(&stems_acquired);
+        let handle = std::thread::spawn(move || {
+            let lease_s = arbiter_s.acquire(GpuOwner::Stems, &|| false).unwrap();
+            stems_flag.store(true, Ordering::SeqCst);
+            assert_eq!(arbiter_s.resident(), Some(GpuOwner::Stems));
+            lease_s.release_unloaded();
+        });
+
+        std::thread::sleep(Duration::from_millis(30));
+        assert!(
+            !stems_acquired.load(Ordering::SeqCst),
+            "Stems must not acquire GPU while Align lease is active"
+        );
+        assert_eq!(align_evictions.load(Ordering::SeqCst), 0);
+
+        drop(lease_a);
+        handle.join().unwrap();
+        assert!(stems_acquired.load(Ordering::SeqCst));
+        assert_eq!(align_evictions.load(Ordering::SeqCst), 1);
+        assert_eq!(arbiter.resident(), None);
+
+        // Cancellation while waiting on an active owner returns None promptly.
+        let _hold = arbiter.acquire(GpuOwner::SoundModel, &|| false).unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_t = Arc::clone(&cancel);
+        let canceller = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            cancel_t.store(true, Ordering::SeqCst);
+        });
+        assert!(
+            arbiter
+                .acquire(GpuOwner::Stems, &|| cancel.load(Ordering::SeqCst))
+                .is_none()
+        );
+        canceller.join().unwrap();
+    }
+
+    #[test]
+    fn gpu_arbiter_renudges_resident_owner_when_first_eviction_is_missed() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let arbiter = Arc::new(GpuArbiter::new());
+        let nudges = Arc::new(AtomicUsize::new(0));
+        let arbiter_cb = Arc::clone(&arbiter);
+        let nudges_cb = Arc::clone(&nudges);
+        arbiter.register_evictor(
+            GpuOwner::Stems,
+            Arc::new(move || {
+                // Simulate a dropped/raced first eviction request; only the
+                // second nudge unloads the resident owner.
+                let n = nudges_cb.fetch_add(1, Ordering::SeqCst) + 1;
+                if n >= 2 {
+                    arbiter_cb.mark_unloaded(GpuOwner::Stems);
+                }
+            }),
+        );
+
+        let lease_s = arbiter.acquire(GpuOwner::Stems, &|| false).unwrap();
+        drop(lease_s);
+        assert_eq!(arbiter.resident(), Some(GpuOwner::Stems));
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let lease_a = arbiter
+            .acquire_inner(
+                GpuOwner::Align,
+                &|| Instant::now() >= deadline,
+                Duration::from_millis(25),
+            )
+            .expect("re-nudge must unblock waiting owner");
+        assert!(nudges.load(Ordering::SeqCst) >= 2);
+        assert_eq!(arbiter.resident(), Some(GpuOwner::Align));
+        lease_a.release_unloaded();
     }
 }

@@ -46,8 +46,8 @@ pub enum Act {
     Sleep(nikgob_view::SleepChoice),
     /// «Настроить таймер…»: opens the sleep timer slider & Sleep Ramp dialog.
     SleepCustom,
-    /// «Звуковой маршрут…»: opens the A → B sonic route dialog from this track.
-    SonicRoute,
+    /// «Караоке»: toggles session karaoke for the playing track.
+    Karaoke,
     /// «Где играть»: the output popover, where its button has no room.
     Output,
 }
@@ -325,9 +325,20 @@ impl Chrome {
                 .icon(Icon::PlayArrow)
                 .shortcut("Y"),
             Act::SleepMenu => MenuItem::new(super::sleep_ui::menu_label()).icon(Icon::Bedtime),
-            Act::Sleep(c) => MenuItem::new(super::sleep_ui::choice_label(c, nikgob_view::SleepContext::of(&state.player))),
-            Act::SleepCustom => MenuItem::new(nikgob_core::i18n::screens().sleep_configure).icon(Icon::Tune),
-            Act::SonicRoute => MenuItem::new(nikgob_core::i18n::screens().sonic_route).icon(Icon::AutoAwesome),
+            Act::Sleep(c) => MenuItem::new(super::sleep_ui::choice_label(
+                c,
+                nikgob_view::SleepContext::of(&state.player),
+            )),
+            Act::SleepCustom => {
+                MenuItem::new(nikgob_core::i18n::screens().sleep_configure).icon(Icon::Tune)
+            }
+            Act::Karaoke => MenuItem::new(nikgob_core::i18n::karaoke().title)
+                .glyph(if state.karaoke.active {
+                    super::karaoke_ui::mic_glyph_filled
+                } else {
+                    super::karaoke_ui::mic_glyph_outlined
+                })
+                .selected(state.karaoke.active),
         }
     }
 
@@ -390,6 +401,10 @@ impl Chrome {
             .iter()
             .chain(top)
             .filter(|a| !matches!(a, Act::Visualizer | Act::SleepMenu))
+            .filter(|a| {
+                !matches!(a, Act::Karaoke)
+                    || (state.karaoke.available && state.player.current.is_some())
+            })
             .map(|&a| own(a))
             .collect();
         // «Таймер сна ▸» after the player's own rows.
@@ -410,6 +425,7 @@ impl Chrome {
             also: state.also_on.get(&t.id),
             torrents: state.prefs.prowlarr_configured,
             wished: (!t.has_local || t.temporary).then(|| wish.of_track(Some(t.id), t.release_id)).flatten(),
+            karaoke: false,
         };
         for r in super::pages::library_track_rows(t, of) {
             if !matches!(r, Row::Item(TrackAct::Next | TrackAct::Queue, _)) {
@@ -518,7 +534,11 @@ impl Chrome {
         match act {
             PlayerAct::Own(Act::EditLyrics) => super::lyrics_ui::open_editor(ctx, state),
             PlayerAct::Own(Act::SleepCustom) => super::sleep_ui::open_dialog(ctx, state),
-            PlayerAct::Own(Act::SonicRoute) => super::sonic_route::open(ctx, track.clone(), state, out),
+            PlayerAct::Own(Act::Karaoke) => out.push(if state.karaoke.active {
+                Command::KaraokeOff
+            } else {
+                Command::KaraokeToggle
+            }),
             PlayerAct::Own(a) => self.apply(ctx, a, track, anchor, wh, out),
             PlayerAct::Track(a) => self.apply_track(ctx, a, track, state, anchor, wh, out),
         }
@@ -539,7 +559,7 @@ impl Chrome {
             Act::Volume => self.vol.pinned = Some(anchor),
             Act::Visualizer => self.visualizer = true,
             // Opened by the menu itself ([`Self::track_menu`]).
-            Act::EditLyrics | Act::SleepCustom | Act::SonicRoute => {}
+            Act::EditLyrics | Act::SleepCustom | Act::Karaoke => {}
             Act::Trash => super::pages::request_delete(ctx, super::pages::Doomed::Tracks(vec![t.id]), format!("«{}»", t.title), false),
             Act::Youtube => out.push(Command::PlayFromYoutube),
             Act::Sleep(c) => out.push(Command::SleepTimer(c)),
@@ -620,6 +640,7 @@ impl Chrome {
             A::FindSong => out.push(Command::FindSong { track: t.id, query: None }),
             A::WrongFile => out.push(Command::WrongFile(t.id)),
             A::RefreshCover => out.extend(t.release_id.map(Command::RefreshReleaseCover)),
+            A::PrepareKaraoke => out.push(Command::KaraokePrepareTrack(t.id)),
             A::Dislike => out.push(super::pages::dislike_command(t.id, &state.dislikes)),
             A::Ban => out.extend(t.artist_id().map(|a| super::pages::ban_command(a, &state.dislikes))),
             // A list's rows: not in the player's menu.
@@ -643,7 +664,11 @@ impl Chrome {
         super::output::handoff_prune(ctx, state);
         super::output::popover(self, ctx, state, out);
         super::sleep_ui::dialog(ctx, state, out);
-        super::sonic_route::dialog(ctx, state, out);
+    }
+
+    /// True while a pinned chrome popover (volume or output selector) is open.
+    pub(crate) fn has_popover(&self) -> bool {
+        self.vol.pinned.is_some() || self.output.is_open()
     }
 
     fn dialogs(&mut self, ctx: &Context, out: &mut Vec<Command>) {
@@ -1249,7 +1274,14 @@ mod tests {
         let ctx = egui::Context::default();
         let state = ViewState::default();
         let t = full(true);
-        let of = LibraryRowsOf { marks: &state.dislikes, info: true, also: None, torrents: false, wished: None };
+        let of = LibraryRowsOf {
+            marks: &state.dislikes,
+            info: true,
+            also: None,
+            torrents: false,
+            wished: None,
+            karaoke: false,
+        };
         let list: Vec<PlayerAct> = row_acts(&library_track_rows(&t, of))
             .into_iter()
             .filter(|a| !matches!(a, A::Next | A::Queue))
@@ -1415,5 +1447,92 @@ mod tests {
             .collect();
         assert!(labels.iter().any(|l| l == "Есть и на альбоме «Live»"));
         assert!(labels.iter().any(|l| l == "Разные песни"));
+    }
+
+    #[test]
+    fn karaoke_menu_row_respects_availability_and_toggles_cleanly() {
+        let ctx = egui::Context::default();
+        let t = full(true);
+        let mut state = ViewState::default();
+        // Hidden when unavailable or nothing plays.
+        let hidden = row_acts(&Chrome::player_rows(
+            &ctx,
+            &t,
+            &state,
+            &[Act::Karaoke],
+            true,
+            false,
+        ));
+        assert!(!hidden.contains(&PlayerAct::Own(Act::Karaoke)));
+
+        state.karaoke.available = true;
+        let still_hidden = row_acts(&Chrome::player_rows(
+            &ctx,
+            &t,
+            &state,
+            &[Act::Karaoke],
+            true,
+            false,
+        ));
+        assert!(!still_hidden.contains(&PlayerAct::Own(Act::Karaoke)));
+
+        // Shown once available and playing; emits KaraokeToggle when off and KaraokeOff when active.
+        state.player.current = Some(t.clone());
+        let rows = Chrome::player_rows(&ctx, &t, &state, &[Act::Karaoke], true, false);
+        let item = row_items(&rows)
+            .into_iter()
+            .find(|(a, _)| *a == PlayerAct::Own(Act::Karaoke))
+            .expect("karaoke menu item")
+            .1;
+        assert!(!item.selected);
+        assert!(item.glyph.is_some());
+
+        let mut chrome = Chrome::default();
+        let mut out = Vec::new();
+        chrome.pick(
+            &ctx,
+            PlayerAct::Own(Act::Karaoke),
+            &t,
+            &state,
+            Rect::NOTHING,
+            Where::Bar,
+            &mut out,
+        );
+        assert_eq!(out, vec![Command::KaraokeToggle]);
+
+        state.karaoke.active = true;
+        let active_rows = Chrome::player_rows(&ctx, &t, &state, &[Act::Karaoke], true, false);
+        let active_item = row_items(&active_rows)
+            .into_iter()
+            .find(|(a, _)| *a == PlayerAct::Own(Act::Karaoke))
+            .expect("active karaoke item")
+            .1;
+        assert!(active_item.selected);
+        out.clear();
+        chrome.pick(
+            &ctx,
+            PlayerAct::Own(Act::Karaoke),
+            &t,
+            &state,
+            Rect::NOTHING,
+            Where::Bar,
+            &mut out,
+        );
+        assert_eq!(out, vec![Command::KaraokeOff]);
+
+        // Playing track menu does not duplicate «Подготовить караоке» alongside Act::Karaoke,
+        // while apply_track still dispatches KaraokePrepareTrack for queue rows.
+        assert!(!row_acts(&active_rows).contains(&PlayerAct::Track(A::PrepareKaraoke)));
+        out.clear();
+        chrome.apply_track(
+            &ctx,
+            A::PrepareKaraoke,
+            &t,
+            &state,
+            Rect::NOTHING,
+            Where::Bar,
+            &mut out,
+        );
+        assert_eq!(out, vec![Command::KaraokePrepareTrack(t.id)]);
     }
 }

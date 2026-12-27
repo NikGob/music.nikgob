@@ -403,9 +403,6 @@ pub struct Prefs {
     pub like_downloads: bool,
     /// Sync mode of a playlist newly linked to a service.
     pub playlist_sync_default: PlaylistSyncMode,
-    /// The playlists (and «Любимые», [`LIKED_PLAYLIST`]) whose chip «✦ С
-    /// дополнением» is on: new songs join them as they play.
-    pub plus_playlists: Vec<PlaylistId>,
     /// Likes and unlikes here go to the services the track is in.
     pub push_likes: bool,
     /// A like of an album likes all its tracks too (into «Любимые» and the
@@ -686,6 +683,13 @@ pub struct Prefs {
     pub lyrics_align_center: bool,
     /// Saved default duration (minutes, 5..=120) for the mobile sleep timer dialog.
     pub sleep_default_mins: u16,
+    /// Preferred neural vocal separator for karaoke («Минусовка»).
+    pub karaoke_model: StemModelPref,
+    /// Disk budget for cached karaoke stems (`128..=8192` MiB, default `1024`).
+    pub karaoke_cache_mb: u32,
+    /// Show a permanent Karaoke mic button on the player bar (off by default:
+    /// entry lives in the `⋮` menu until toggled on).
+    pub karaoke_show_button: bool,
 }
 
 
@@ -839,7 +843,6 @@ impl Default for Prefs {
             like_download_scope: WishlistScope::Track,
             like_downloads: true,
             playlist_sync_default: PlaylistSyncMode::Follow,
-            plus_playlists: Vec::new(),
             push_likes: true,
             album_like_tracks: false,
             liked_albums_with_playlists: false,
@@ -931,6 +934,9 @@ impl Default for Prefs {
             net_bg_previews: true,
             lyrics_align_center: false,
             sleep_default_mins: 30,
+            karaoke_model: StemModelPref::Auto,
+            karaoke_cache_mb: KARAOKE_CACHE_MB_DEFAULT,
+            karaoke_show_button: false,
         }
     }
 }
@@ -1009,6 +1015,15 @@ impl Prefs {
             ..Self::default()
         }
     }
+
+    /// The prefs of a first start on mobile / Android: starts from
+    /// [`Self::first_start`] with a phone-appropriate 250 MB stream cache.
+    pub fn first_start_mobile() -> Self {
+        Self {
+            stream_cache_mb: 250,
+            ..Self::first_start()
+        }
+    }
 }
 
 impl Prefs {
@@ -1070,5 +1085,46 @@ mod tests {
         assert!(legacy.lyrics_from_streams);
         let off: Prefs = serde_json::from_str(r#"{"lyrics_from_streams":false}"#).unwrap();
         assert!(!off.lyrics_from_streams);
+    }
+
+    #[test]
+    fn karaoke_prefs_round_trip_and_clamp_cache_budget() {
+        for p in [Prefs::default(), Prefs::first_start()] {
+            assert_eq!(p.karaoke_model, StemModelPref::Auto);
+            assert_eq!(p.karaoke_cache_mb, KARAOKE_CACHE_MB_DEFAULT);
+            assert!(!p.karaoke_show_button);
+        }
+        let legacy: Prefs = serde_json::from_str("{}").unwrap();
+        assert_eq!(legacy.karaoke_model, StemModelPref::Auto);
+        assert_eq!(legacy.karaoke_cache_mb, 1024);
+        assert!(!legacy.karaoke_show_button);
+
+        let mut edited = Prefs::default();
+        PrefPatch::KaraokeModel(StemModelPref::RoFormerOnly).apply(&mut edited);
+        PrefPatch::KaraokeCacheMb(64).apply(&mut edited);
+        PrefPatch::KaraokeShowButton(true).apply(&mut edited);
+        assert_eq!(edited.karaoke_model, StemModelPref::RoFormerOnly);
+        assert_eq!(edited.karaoke_cache_mb, KARAOKE_CACHE_MB_MIN);
+        assert!(edited.karaoke_show_button);
+
+        PrefPatch::KaraokeCacheMb(50_000).apply(&mut edited);
+        assert_eq!(edited.karaoke_cache_mb, KARAOKE_CACHE_MB_MAX);
+
+        PrefPatch::KaraokeCacheMb(2048).apply(&mut edited);
+        let json = serde_json::to_string(&edited).unwrap();
+        let back: Prefs = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.karaoke_model, StemModelPref::RoFormerOnly);
+        assert_eq!(back.karaoke_cache_mb, 2048);
+        assert!(back.karaoke_show_button);
+    }
+
+    #[test]
+    fn first_start_mobile_uses_mobile_stream_cache_budget() {
+        let mobile = Prefs::first_start_mobile();
+        assert_eq!(mobile.stream_cache_mb, 250);
+        assert_eq!(
+            Prefs { stream_cache_mb: Prefs::first_start().stream_cache_mb, ..mobile },
+            Prefs::first_start()
+        );
     }
 }

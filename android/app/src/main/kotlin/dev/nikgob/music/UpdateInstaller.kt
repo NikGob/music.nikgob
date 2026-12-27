@@ -1,6 +1,9 @@
 package dev.nikgob.music
 
+import android.Manifest
 import android.app.Activity
+import android.app.NotificationChannel
+import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.BroadcastReceiver
 import android.content.Context
@@ -14,7 +17,9 @@ import android.os.Looper
 import android.provider.Settings
 import android.util.Log
 import android.widget.Toast
+import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
+import androidx.lifecycle.Lifecycle
 import java.io.File
 import java.io.FileInputStream
 import java.util.Locale
@@ -33,6 +38,12 @@ object UpdateInstaller {
     internal const val ACTION_INSTALL_RESULT = "dev.nikgob.music.ACTION_UPDATE_INSTALL_RESULT"
     private const val EXTRA_APK_PATH = "apk_path"
     private const val INSTALL_GUARD_TIMEOUT_MS = 30_000L
+    private const val PENDING_APK_TTL_MS = 15 * 60 * 1000L
+    private const val PREFS_NAME = "nikgob_updater"
+    private const val PENDING_APK_PATH_KEY = "pendingApkPath"
+    private const val PENDING_APK_SAVED_AT_KEY = "pending_apk_saved_at_ms"
+    private const val CHANNEL_UPDATES_ID = "nikgob_updates"
+    private const val UPDATE_CONFIRM_NOTIFICATION_ID = 4723
     private const val NO_ACTIVE_SESSION = -1
     private const val SESSION_STARTING = -2
 
@@ -46,6 +57,7 @@ object UpdateInstaller {
     private var pendingApkPath: String? = null
 
     fun installOrOpen(activity: MainActivity, path: String, fallbackUrl: String) {
+        clearPersistedPending(activity.applicationContext)
         if (path.isEmpty()) {
             if (fallbackUrl.startsWith("https://") || fallbackUrl.startsWith("http://")) {
                 NativeBridge.openExternalUrl(fallbackUrl)
@@ -70,6 +82,7 @@ object UpdateInstaller {
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !activity.packageManager.canRequestPackageInstalls()) {
             pendingApkPath = apk.absolutePath
+            persistPending(activity.applicationContext, apk.absolutePath)
             Log.i(TAG, "REQUEST_INSTALL_PACKAGES not granted yet; opening unknown-sources settings for ${apk.absolutePath}")
             showToast(
                 activity.applicationContext,
@@ -85,7 +98,7 @@ object UpdateInstaller {
                 )
                 activity.startActivity(settingsIntent)
             } catch (t: Throwable) {
-                pendingApkPath = null
+                clearPersistedPending(activity.applicationContext)
                 Log.w(TAG, "Failed to open ACTION_MANAGE_UNKNOWN_APP_SOURCES settings", t)
                 showToast(
                     activity.applicationContext,
@@ -98,7 +111,7 @@ object UpdateInstaller {
             return
         }
 
-        pendingApkPath = null
+        clearPersistedPending(activity.applicationContext)
         startSessionInstall(activity, apk)
     }
 
@@ -108,9 +121,16 @@ object UpdateInstaller {
      * without requiring the user to tap Install a second time.
      */
     fun onActivityResumed(activity: MainActivity) {
-        val queued = pendingApkPath ?: return
+        val appContext = activity.applicationContext
+        val queued = pendingApkPath ?: loadPending(appContext) ?: return
+        val savedAt = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getLong(PENDING_APK_SAVED_AT_KEY, 0L)
+        if (savedAt <= 0L || System.currentTimeMillis() - savedAt >= PENDING_APK_TTL_MS) {
+            clearPersistedPending(appContext)
+            return
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !activity.packageManager.canRequestPackageInstalls()) {
-            pendingApkPath = null
+            clearPersistedPending(appContext)
             Log.i(TAG, "Returned from Settings without unknown-sources permission; clearing pending APK")
             showToast(
                 activity.applicationContext,
@@ -122,9 +142,9 @@ object UpdateInstaller {
             return
         }
 
-        pendingApkPath = null
+        clearPersistedPending(appContext)
         val apk = File(queued)
-        if (!apk.isFile || apk.length() <= 0L) {
+        if (!isAllowedApkFile(appContext, apk)) {
             Log.w(TAG, "Pending APK vanished before resume: '$queued'")
             showToast(
                 activity.applicationContext,
@@ -160,17 +180,10 @@ object UpdateInstaller {
             return false
         }
 
-        val sessionStillAlive = runCatching {
-            appContext.packageManager.packageInstaller.getSessionInfo(current) != null
-        }.getOrDefault(true)
-        if (sessionStillAlive) {
-            Log.i(TAG, "Previous install session $current is still active after timeout; ignoring duplicate request")
-            return false
-        }
-
         if (activeSessionId.compareAndSet(current, SESSION_STARTING)) {
+            runCatching { appContext.packageManager.packageInstaller.abandonSession(current) }
             installStartedAtMs = nowMs
-            Log.w(TAG, "Previous install session $current no longer exists after timeout; starting fresh session")
+            Log.w(TAG, "Previous install session $current timed out; starting fresh session")
             return true
         }
         return false
@@ -185,6 +198,7 @@ object UpdateInstaller {
             runCatching { appContext.packageManager.packageInstaller.abandonSession(sessionId) }
         }
         clearActiveSession(sessionId)
+        cancelUpdateNotification(appContext)
     }
 
     private fun startSessionInstall(activity: MainActivity, apk: File) {
@@ -192,6 +206,7 @@ object UpdateInstaller {
         if (!tryAcquireInstallSlot(appContext, System.currentTimeMillis())) {
             return
         }
+        cancelUpdateNotification(appContext)
 
         val canonicalApk = runCatching { apk.canonicalFile }.getOrDefault(apk)
         Log.i(TAG, "Starting PackageInstaller session for ${canonicalApk.absolutePath} (${canonicalApk.length()} bytes)")
@@ -343,11 +358,45 @@ object UpdateInstaller {
                 mainHandler.post {
                     try {
                         val active = NativeBridge.currentActivity()
-                        if (active != null && !active.isFinishing && !active.isDestroyed) {
+                        if (active != null && !active.isFinishing && !active.isDestroyed &&
+                            active.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
+                        ) {
                             active.startActivity(confirmIntent)
                         } else {
-                            confirmIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                            context.applicationContext.startActivity(confirmIntent)
+                            val appContext = context.applicationContext
+                            val nm = appContext.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                            ensureUpdatesChannel(appContext, nm)
+                            if (!nm.areNotificationsEnabled() ||
+                                (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                                    ContextCompat.checkSelfPermission(appContext, Manifest.permission.POST_NOTIFICATIONS) !=
+                                        PackageManager.PERMISSION_GRANTED)
+                            ) {
+                                abandonAndClearSession(appContext, sessionId)
+                                return@post
+                            }
+                            val notificationIntent = confirmIntent.apply {
+                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                            }
+                            val pendingIntent = PendingIntent.getActivity(
+                                appContext,
+                                sessionId,
+                                notificationIntent,
+                                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+                            )
+                            val notification = androidx.core.app.NotificationCompat.Builder(appContext, CHANNEL_UPDATES_ID)
+                                .setSmallIcon(R.drawable.ic_notification)
+                                .setContentTitle(appContext.getString(R.string.update_confirm_title))
+                                .setContentText(appContext.getString(R.string.update_confirm_text))
+                                .setContentIntent(pendingIntent)
+                                .setAutoCancel(true)
+                                .setPriority(androidx.core.app.NotificationCompat.PRIORITY_HIGH)
+                                .build()
+                            try {
+                                nm.notify(UPDATE_CONFIRM_NOTIFICATION_ID, notification)
+                            } catch (t: Throwable) {
+                                Log.w(TAG, "Failed to post install confirmation notification", t)
+                                abandonAndClearSession(appContext, sessionId)
+                            }
                         }
                     } catch (t: Throwable) {
                         Log.w(TAG, "Failed to launch PackageInstaller confirmation intent for sessionId=$sessionId", t)
@@ -364,17 +413,22 @@ object UpdateInstaller {
             }
 
             PackageInstaller.STATUS_SUCCESS -> {
+                cancelUpdateNotification(context.applicationContext)
                 clearActiveSession(sessionId)
+                deleteAllowedApk(context.applicationContext, intent.getStringExtra(EXTRA_APK_PATH))
                 Log.i(TAG, "APK update installed successfully (sessionId=$sessionId)")
             }
 
             PackageInstaller.STATUS_FAILURE_ABORTED -> {
-                clearActiveSession(sessionId)
+                abandonAndClearSession(context.applicationContext, sessionId)
                 Log.i(TAG, "APK installation aborted by user (sessionId=$sessionId): $statusMessage")
             }
 
             else -> {
-                clearActiveSession(sessionId)
+                abandonAndClearSession(context.applicationContext, sessionId)
+                if (status == PackageInstaller.STATUS_FAILURE_INVALID) {
+                    deleteAllowedApk(context.applicationContext, intent.getStringExtra(EXTRA_APK_PATH))
+                }
                 Log.w(TAG, "APK installation failed (sessionId=$sessionId): status=$status message='$statusMessage'")
                 val readable = describeFailure(status, statusMessage)
                 showToast(context.applicationContext, readable)
@@ -430,8 +484,74 @@ object UpdateInstaller {
     }
 
     private fun localized(ru: String, en: String): String {
-        val lang = Locale.getDefault().language.lowercase(Locale.ROOT)
+        val lang = (NativeBridge.safeAppLocaleCode() ?: Locale.getDefault().language)
+            .substringBefore('-')
+            .substringBefore('_')
+            .lowercase(Locale.ROOT)
         return if (lang == "ru" || lang == "uk" || lang == "be") ru else en
+    }
+
+    private fun persistPending(context: Context, path: String) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
+            .putString(PENDING_APK_PATH_KEY, path)
+            .putLong(PENDING_APK_SAVED_AT_KEY, System.currentTimeMillis())
+            .commit()
+    }
+
+    private fun loadPending(context: Context): String? =
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getString(PENDING_APK_PATH_KEY, null)
+
+    private fun clearPersistedPending(context: Context) {
+        pendingApkPath = null
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
+            .remove(PENDING_APK_PATH_KEY)
+            .remove(PENDING_APK_SAVED_AT_KEY)
+            .apply()
+    }
+
+    internal fun isAllowedApkFile(appContext: Context, file: File): Boolean {
+        val canonical = runCatching { file.canonicalFile }.getOrNull() ?: return false
+        if (!canonical.isFile || canonical.length() <= 0L || !canonical.name.endsWith(".apk", ignoreCase = true)) {
+            return false
+        }
+        val roots = listOf(
+            File(appContext.cacheDir, "updates"),
+            File(appContext.filesDir, "updates"),
+        ).mapNotNull { runCatching { it.canonicalFile }.getOrNull() }
+        return roots.any { root ->
+            val prefix = root.path.trimEnd(File.separatorChar) + File.separator
+            canonical.path.startsWith(prefix)
+        }
+    }
+
+    private fun deleteAllowedApk(context: Context, path: String?) {
+        if (path.isNullOrBlank()) return
+        val file = File(path)
+        if (isAllowedApkFile(context, file)) {
+            runCatching { file.canonicalFile.delete() }
+        }
+    }
+
+    private fun ensureUpdatesChannel(context: Context, nm: NotificationManager) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            nm.createNotificationChannel(
+                NotificationChannel(
+                    CHANNEL_UPDATES_ID,
+                    context.getString(R.string.channel_updates_name),
+                    NotificationManager.IMPORTANCE_HIGH,
+                ).apply {
+                    description = context.getString(R.string.channel_updates_desc)
+                },
+            )
+        }
+    }
+
+    private fun cancelUpdateNotification(context: Context) {
+        runCatching {
+            (context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager)
+                .cancel(UPDATE_CONFIRM_NOTIFICATION_ID)
+        }
     }
 
     private fun showToast(appContext: Context, text: String) {

@@ -2,6 +2,7 @@ import { error, redirect } from '@sveltejs/kit';
 import { env } from '$env/dynamic/private';
 import { messagesFor, type Locale } from '$lib/i18n';
 import type { CardPageData } from '$lib/types';
+import { parseClientIp } from './client-ip';
 
 const FORBIDDEN_SLUG_PREFIXES = new Set(['t', 'a', 'p', 's', 'api', '_app', 'static', 'assets']);
 
@@ -24,9 +25,8 @@ function internalHeaders(clientIp?: string): Record<string, string> {
 	const token = env.INTERNAL_WEB_TOKEN?.trim();
 	if (token) {
 		headers['X-Internal-Token'] = token;
-		if (clientIp && clientIp !== 'unknown') {
-			headers['X-Client-IP'] = clientIp;
-		}
+		const parsedIp = parseClientIp(clientIp);
+		if (parsedIp) headers['X-Client-IP'] = parsedIp;
 	}
 	return headers;
 }
@@ -34,12 +34,13 @@ function internalHeaders(clientIp?: string): Record<string, string> {
 async function fetchCardFromPath(
 	fetchFn: typeof fetch,
 	path: string,
-	params: URLSearchParams
+	params: URLSearchParams,
+	clientIp?: string
 ): Promise<{ status: number; data: CardPageData | null }> {
 	const qs = params.toString();
 	const url = `${getApiOrigin()}${path}${qs ? `?${qs}` : ''}`;
 	try {
-		const res = await fetchFn(url, { headers: internalHeaders() });
+		const res = await fetchFn(url, { headers: internalHeaders(clientIp) });
 		if (!res.ok) {
 			return { status: res.status, data: null };
 		}
@@ -53,35 +54,35 @@ async function fetchCardFromPath(
 export function fetchCardPage(
 	fetchFn: typeof fetch,
 	id: string,
-	opts?: { view?: boolean; from?: string | null }
+	opts?: { view?: boolean; from?: string | null; clientIp?: string }
 ): Promise<{ status: number; data: CardPageData | null }> {
 	const params = new URLSearchParams();
 	if (opts?.view) params.set('view', '1');
 	if (opts?.from) params.set('from', opts.from);
-	return fetchCardFromPath(fetchFn, `/api/card/${encodeURIComponent(id)}`, params);
+	return fetchCardFromPath(fetchFn, `/api/card/${encodeURIComponent(id)}`, params, opts?.clientIp);
 }
 
 export function fetchPlaylistPage(
 	fetchFn: typeof fetch,
 	id: string,
-	opts?: { view?: boolean; from?: string | null }
+	opts?: { view?: boolean; from?: string | null; clientIp?: string }
 ): Promise<{ status: number; data: CardPageData | null }> {
 	const params = new URLSearchParams();
 	if (opts?.view) params.set('view', '1');
 	if (opts?.from) params.set('from', opts.from);
-	return fetchCardFromPath(fetchFn, `/api/playlist/${encodeURIComponent(id)}`, params);
+	return fetchCardFromPath(fetchFn, `/api/playlist/${encodeURIComponent(id)}`, params, opts?.clientIp);
 }
 
 export function fetchCardBySlug(
 	fetchFn: typeof fetch,
 	slug: string,
-	opts?: { view?: boolean; from?: string | null }
+	opts?: { view?: boolean; from?: string | null; clientIp?: string }
 ): Promise<{ status: number; data: CardPageData | null }> {
 	const params = new URLSearchParams();
 	params.set('slug', slug.toLowerCase());
 	if (opts?.view) params.set('view', '1');
 	if (opts?.from) params.set('from', opts.from);
-	return fetchCardFromPath(fetchFn, '/api/card-by-slug', params);
+	return fetchCardFromPath(fetchFn, '/api/card-by-slug', params, opts?.clientIp);
 }
 
 export function throwForApiStatus(status: number, notFoundMessage: string, locale: Locale = 'ru'): never {

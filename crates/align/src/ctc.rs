@@ -14,6 +14,10 @@ const STAR_PENALTY: f32 = 1.0;
 /// Backpointers kept at most (frames × states): about a 20-minute song with
 /// a long text. Longer ones are aligned in pieces by the caller.
 pub const MAX_CELLS: usize = 600_000_000;
+/// Maximum cells held in the active backpointer table at once (~16 MiB).
+/// Larger problems switch transparently to exact checkpointed Viterbi,
+/// producing bit-for-bit identical paths with O(sqrt(T)*S) memory.
+const BACK_BUDGET_CELLS: usize = 16_000_000;
 
 /// Per-frame log-probabilities of a CTC model over a whole song.
 #[derive(Clone, Debug, Default)]
@@ -126,6 +130,14 @@ pub struct TokenSpan {
 /// Aligns `tokens` (vocabulary ids, or [`STAR`]) to `em`. `None` when the
 /// sequence cannot fit (more tokens than frames) or is too long to keep.
 pub fn force_align(em: &Emissions, tokens: &[i32]) -> Option<Vec<TokenSpan>> {
+    force_align_with_budget(em, tokens, BACK_BUDGET_CELLS)
+}
+
+fn force_align_with_budget(
+    em: &Emissions,
+    tokens: &[i32],
+    back_budget_cells: usize,
+) -> Option<Vec<TokenSpan>> {
     let t_len = em.frames();
     let l = tokens.len();
     if l == 0 || t_len == 0 {
@@ -175,52 +187,123 @@ pub fn force_align(em: &Emissions, tokens: &[i32]) -> Option<Vec<TokenSpan>> {
     let skip: Vec<bool> = (0..s_len)
         .map(|s| s % 2 == 1 && s >= 3 && (tokens[s / 2] != tokens[s / 2 - 1] || tokens[s / 2] == STAR))
         .collect();
-    let mut dp = vec![NEG; s_len];
-    let mut next = vec![NEG; s_len];
-    let mut back = vec![0u8; t_len * s_len];
-    dp[0] = emit(0, 0);
-    dp[1] = emit(0, 1);
-    for t in 1..t_len {
+    let step_frame = |t: usize, dp: &[f32], next: &mut [f32], mut back_row: Option<&mut [u8]>| {
         // States that can still reach the end in the frames left, and
         // that the frames so far can have reached.
         let lo = s_len.saturating_sub(2 * (t_len - t) + 1);
         let hi = (2 * t + 2).min(s_len);
-        let row = &mut back[t * s_len..(t + 1) * s_len];
         for s in 0..s_len {
             if s < lo || s >= hi {
                 next[s] = NEG;
+                if let Some(row) = back_row.as_deref_mut() {
+                    row[s] = 0;
+                }
                 continue;
             }
-            let mut best = dp[s];
+            let mut b = dp[s];
             let mut k = 0u8;
-            if s >= 1 && dp[s - 1] > best {
-                best = dp[s - 1];
+            if s >= 1 && dp[s - 1] > b {
+                b = dp[s - 1];
                 k = 1;
             }
-            if skip[s] && dp[s - 2] > best {
-                best = dp[s - 2];
+            if skip[s] && dp[s - 2] > b {
+                b = dp[s - 2];
                 k = 2;
             }
-            next[s] = best + emit(t, s);
-            row[s] = k;
+            next[s] = b + emit(t, s);
+            if let Some(row) = back_row.as_deref_mut() {
+                row[s] = k;
+            }
         }
+    };
+
+    let mut dp = vec![NEG; s_len];
+    let mut next = vec![NEG; s_len];
+    dp[0] = emit(0, 0);
+    dp[1] = emit(0, 1);
+
+    if t_len.saturating_mul(s_len) <= back_budget_cells {
+        let mut back = vec![0u8; t_len * s_len];
+        for t in 1..t_len {
+            let row = &mut back[t * s_len..(t + 1) * s_len];
+            step_frame(t, &dp, &mut next, Some(row));
+            std::mem::swap(&mut dp, &mut next);
+        }
+        let mut s = if s_len >= 2 && dp[s_len - 2] > dp[s_len - 1] { s_len - 2 } else { s_len - 1 };
+        if dp[s] <= NEG / 2.0 {
+            return None;
+        }
+        let mut spans: Vec<Option<TokenSpan>> = vec![None; l];
+        for t in (0..t_len).rev() {
+            if s % 2 == 1 {
+                let i = s / 2;
+                let p = (emit(t, s) - best[t]).exp().min(1.0);
+                let span = spans[i].get_or_insert(TokenSpan { first: t, last: t, peak: 0.0 });
+                span.first = t;
+                span.peak = span.peak.max(p);
+            }
+            let k = back[t * s_len + s] as usize;
+            s -= k;
+        }
+        return spans.into_iter().collect();
+    }
+
+    // Checkpointed Viterbi: forward pass saves DP vectors at block boundaries
+    // without allocating `t_len * s_len` backpointers, then reconstructs one
+    // block at a time in reverse with a fixed `<= back_budget_cells` buffer.
+    let block = (back_budget_cells / s_len).max(1).min(t_len);
+    let num_blocks = t_len.div_ceil(block);
+    let mut checkpoints: Vec<Vec<f32>> = Vec::with_capacity(num_blocks.saturating_sub(1));
+    if 1 < t_len && 1 % block == 0 {
+        checkpoints.push(dp.clone());
+    }
+    for t in 1..t_len {
+        step_frame(t, &dp, &mut next, None);
         std::mem::swap(&mut dp, &mut next);
+        if t + 1 < t_len && (t + 1).is_multiple_of(block) {
+            checkpoints.push(dp.clone());
+        }
     }
     let mut s = if s_len >= 2 && dp[s_len - 2] > dp[s_len - 1] { s_len - 2 } else { s_len - 1 };
     if dp[s] <= NEG / 2.0 {
         return None;
     }
+
+    let mut back = vec![0u8; block * s_len];
     let mut spans: Vec<Option<TokenSpan>> = vec![None; l];
-    for t in (0..t_len).rev() {
-        if s % 2 == 1 {
-            let i = s / 2;
-            let p = (emit(t, s) - best[t]).exp().min(1.0);
-            let span = spans[i].get_or_insert(TokenSpan { first: t, last: t, peak: 0.0 });
-            span.first = t;
-            span.peak = span.peak.max(p);
+    for b in (0..num_blocks).rev() {
+        let start = b * block;
+        let end = ((b + 1) * block).min(t_len);
+        if b == 0 {
+            dp.fill(NEG);
+            dp[0] = emit(0, 0);
+            dp[1] = emit(0, 1);
+            back[..s_len].fill(0);
+            for t in 1..end {
+                let row = &mut back[t * s_len..(t + 1) * s_len];
+                step_frame(t, &dp, &mut next, Some(row));
+                std::mem::swap(&mut dp, &mut next);
+            }
+        } else {
+            dp.copy_from_slice(&checkpoints[b - 1]);
+            for t in start..end {
+                let row_idx = t - start;
+                let row = &mut back[row_idx * s_len..(row_idx + 1) * s_len];
+                step_frame(t, &dp, &mut next, Some(row));
+                std::mem::swap(&mut dp, &mut next);
+            }
         }
-        let k = back[t * s_len + s] as usize;
-        s -= k;
+        for t in (start..end).rev() {
+            if s % 2 == 1 {
+                let i = s / 2;
+                let p = (emit(t, s) - best[t]).exp().min(1.0);
+                let span = spans[i].get_or_insert(TokenSpan { first: t, last: t, peak: 0.0 });
+                span.first = t;
+                span.peak = span.peak.max(p);
+            }
+            let k = back[(t - start) * s_len + s] as usize;
+            s -= k;
+        }
     }
     spans.into_iter().collect()
 }
@@ -439,6 +522,15 @@ enum Emit {
 /// [`Costs`]; `None`: unknown, every frame may). A token's span is `None`
 /// where it was skipped (a filler). `None` when it cannot fit in its bands.
 pub fn align_path(em: &Emissions, path: &Path, voice: Option<Voice<'_>>) -> Option<Vec<Option<TokenSpan>>> {
+    align_path_with_budget(em, path, voice, BACK_BUDGET_CELLS)
+}
+
+fn align_path_with_budget(
+    em: &Emissions,
+    path: &Path,
+    voice: Option<Voice<'_>>,
+    back_budget_cells: usize,
+) -> Option<Vec<Option<TokenSpan>>> {
     let voiced = voice.map(|v| v.voiced);
     let costs = path.costs;
     let t_len = em.frames();
@@ -627,22 +719,26 @@ pub fn align_path(em: &Emissions, path: &Path, voice: Option<Voice<'_>>) -> Opti
     };
     let mut dp = vec![NEG; s_len];
     let mut next = vec![NEG; s_len];
-    let mut back = vec![0u8; t_len * s_len];
     // The path starts in the first blank or the first token.
     let in_band = |s: &State, t: usize| s.band.0 <= t && t <= s.band.1;
-    for s in [0, first[0]] {
-        if in_band(&states[s], 0) {
-            dp[s] = heard(0, &states[s]);
+    let init_dp = |dp: &mut [f32]| {
+        dp.fill(NEG);
+        for s in [0, first[0]] {
+            if in_band(&states[s], 0) {
+                dp[s] = heard(0, &states[s]);
+            }
         }
-    }
-    for t in 1..t_len {
-        let row = &mut back[t * s_len..(t + 1) * s_len];
+    };
+    let step_frame = |t: usize, dp: &[f32], next: &mut [f32], mut back_row: Option<&mut [u8]>| {
         for (s, st) in states.iter().enumerate() {
             if !in_band(st, t) {
                 next[s] = NEG;
+                if let Some(row) = back_row.as_deref_mut() {
+                    row[s] = 0;
+                }
                 continue;
             }
-            let mut best = dp[s];
+            let mut b = dp[s];
             let mut k = 0u8;
             let mut pull = st.at.map_or(0.0, |a| st.pull * ((t.abs_diff(a) as f32 / em.fps) - SLACK).max(0.0));
             if st.onset && voiced.is_some() && since[t] > ONSET {
@@ -656,41 +752,110 @@ pub fn align_path(em: &Emissions, path: &Path, voice: Option<Voice<'_>>) -> Opti
             }
             for (i, (p, c)) in st.from.iter().enumerate() {
                 let v = dp[*p] + c - pull;
-                if v > best {
-                    best = v;
+                if v > b {
+                    b = v;
                     k = i as u8 + 1;
                 }
             }
-            next[s] = if best <= NEG / 2.0 { NEG } else { best + heard(t, st) };
-            row[s] = k;
+            next[s] = if b <= NEG / 2.0 { NEG } else { b + heard(t, st) };
+            if let Some(row) = back_row.as_deref_mut() {
+                row[s] = k;
+            }
         }
+    };
+    let best_end = |dp: &[f32]| -> Option<usize> {
+        // It ends in the last blank or the last token (before a filler at the
+        // end that took nothing too).
+        let mut ends = vec![s_len - 1, last[n - 1]];
+        if n > 1 && path.toks[n - 1] == Tok::Filler {
+            ends.push(last[n - 2]);
+        }
+        let s = ends.into_iter().fold(s_len - 1, |a, b| if dp[b] > dp[a] { b } else { a });
+        (dp[s] > NEG / 2.0).then_some(s)
+    };
+
+    init_dp(&mut dp);
+    if t_len.saturating_mul(s_len) <= back_budget_cells {
+        let mut back = vec![0u8; t_len * s_len];
+        for t in 1..t_len {
+            let row = &mut back[t * s_len..(t + 1) * s_len];
+            step_frame(t, &dp, &mut next, Some(row));
+            std::mem::swap(&mut dp, &mut next);
+        }
+        let mut s = best_end(&dp)?;
+        let mut spans: Vec<Option<TokenSpan>> = vec![None; n];
+        for t in (0..t_len).rev() {
+            let st = &states[s];
+            if let Some(i) = st.tok {
+                let p = match st.emit {
+                    Emit::Letter(_) | Emit::Star => (emit(t, st.emit) - best[t]).exp().min(1.0),
+                    _ => 0.0,
+                };
+                let span = spans[i].get_or_insert(TokenSpan { first: t, last: t, peak: 0.0 });
+                span.first = t;
+                span.peak = span.peak.max(p);
+            }
+            match back[t * s_len + s] {
+                0 => {}
+                k => s = st.from[k as usize - 1].0,
+            }
+        }
+        return Some(spans);
+    }
+
+    // Checkpointed Viterbi for large alignments: caps active backpointer
+    // memory at `<= back_budget_cells` bytes while returning the exact same path.
+    let block = (back_budget_cells / s_len).max(1).min(t_len);
+    let num_blocks = t_len.div_ceil(block);
+    let mut checkpoints: Vec<Vec<f32>> = Vec::with_capacity(num_blocks.saturating_sub(1));
+    if 1 < t_len && 1 % block == 0 {
+        checkpoints.push(dp.clone());
+    }
+    for t in 1..t_len {
+        step_frame(t, &dp, &mut next, None);
         std::mem::swap(&mut dp, &mut next);
-    }
-    // It ends in the last blank or the last token (before a filler at the
-    // end that took nothing too).
-    let mut ends = vec![s_len - 1, last[n - 1]];
-    if n > 1 && path.toks[n - 1] == Tok::Filler {
-        ends.push(last[n - 2]);
-    }
-    let mut s = ends.into_iter().fold(s_len - 1, |a, b| if dp[b] > dp[a] { b } else { a });
-    if dp[s] <= NEG / 2.0 {
-        return None;
-    }
-    let mut spans: Vec<Option<TokenSpan>> = vec![None; n];
-    for t in (0..t_len).rev() {
-        let st = &states[s];
-        if let Some(i) = st.tok {
-            let p = match st.emit {
-                Emit::Letter(_) | Emit::Star => (emit(t, st.emit) - best[t]).exp().min(1.0),
-                _ => 0.0,
-            };
-            let span = spans[i].get_or_insert(TokenSpan { first: t, last: t, peak: 0.0 });
-            span.first = t;
-            span.peak = span.peak.max(p);
+        if t + 1 < t_len && (t + 1).is_multiple_of(block) {
+            checkpoints.push(dp.clone());
         }
-        match back[t * s_len + s] {
-            0 => {}
-            k => s = st.from[k as usize - 1].0,
+    }
+    let mut s = best_end(&dp)?;
+    let mut back = vec![0u8; block * s_len];
+    let mut spans: Vec<Option<TokenSpan>> = vec![None; n];
+    for b in (0..num_blocks).rev() {
+        let start = b * block;
+        let end = ((b + 1) * block).min(t_len);
+        if b == 0 {
+            init_dp(&mut dp);
+            back[..s_len].fill(0);
+            for t in 1..end {
+                let row = &mut back[t * s_len..(t + 1) * s_len];
+                step_frame(t, &dp, &mut next, Some(row));
+                std::mem::swap(&mut dp, &mut next);
+            }
+        } else {
+            dp.copy_from_slice(&checkpoints[b - 1]);
+            for t in start..end {
+                let row_idx = t - start;
+                let row = &mut back[row_idx * s_len..(row_idx + 1) * s_len];
+                step_frame(t, &dp, &mut next, Some(row));
+                std::mem::swap(&mut dp, &mut next);
+            }
+        }
+        for t in (start..end).rev() {
+            let st = &states[s];
+            if let Some(i) = st.tok {
+                let p = match st.emit {
+                    Emit::Letter(_) | Emit::Star => (emit(t, st.emit) - best[t]).exp().min(1.0),
+                    _ => 0.0,
+                };
+                let span = spans[i].get_or_insert(TokenSpan { first: t, last: t, peak: 0.0 });
+                span.first = t;
+                span.peak = span.peak.max(p);
+            }
+            match back[(t - start) * s_len + s] {
+                0 => {}
+                k => s = st.from[k as usize - 1].0,
+            }
         }
     }
     Some(spans)
@@ -1018,5 +1183,50 @@ mod tests {
 
         let mut empty = Vec::new();
         Emissions::log_softmax(&mut empty, 0);
+    }
+
+    #[test]
+    fn checkpointed_viterbi_is_bit_identical_to_full_backpointer_table() {
+        let seq = [
+            0, 1, 1, 0, 2, 0, 2, 2, 0, 3, 3, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 2, 3, 0, 1, 1,
+            0,
+        ];
+        let e = em(&seq, 0.88);
+        let tokens = [1, 2, 2, STAR, 1, 2, 3, 1];
+
+        let exact_force = force_align_with_budget(&e, &tokens, usize::MAX).unwrap();
+        for budget in [1, 17, 34, 64, 100] {
+            let ckpt = force_align_with_budget(&e, &tokens, budget).unwrap();
+            assert_eq!(ckpt, exact_force, "force_align mismatch for budget={budget}");
+        }
+
+        let mut p = Path::default();
+        p.push(Tok::Letter(1), Some((0, 6)));
+        p.push(Tok::Letter(2), None);
+        p.push(Tok::Filler, None);
+        p.push(Tok::Hum, None);
+        p.push_at(Tok::Letter(1), None, Some(22));
+        p.push(Tok::Letter(2), None);
+        p.push(Tok::Letter(3), None);
+        p.push(Tok::Letter(1), None);
+        p.gaps[0] = Gap::InWord;
+        p.gaps[4] = Gap::Words;
+        p.starts[4] = true;
+        p.costs.in_word_silent = 0.8;
+        p.costs.line_pause = 0.5;
+        p.costs.onset = 1.0;
+        let voiced: Vec<bool> = (0..seq.len()).map(|t| !(12..14).contains(&t)).collect();
+        let onset: Vec<f32> = (0..seq.len()).map(|t| if t == 22 { 1.0 } else { 0.0 }).collect();
+        let v = Voice {
+            voiced: &voiced,
+            onset: &onset,
+            ..Default::default()
+        };
+
+        let exact_path = align_path_with_budget(&e, &p, Some(v), usize::MAX).unwrap();
+        for budget in [1, 32, 80, 150] {
+            let ckpt = align_path_with_budget(&e, &p, Some(v), budget).unwrap();
+            assert_eq!(ckpt, exact_path, "align_path mismatch for budget={budget}");
+        }
     }
 }

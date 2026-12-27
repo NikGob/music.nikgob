@@ -433,7 +433,7 @@ impl Slider {
                             );
                         }
                         if running {
-                            ctx.request_repaint();
+                            ctx.request_repaint_after(std::time::Duration::from_millis(22));
                         }
                     }
 
@@ -603,7 +603,7 @@ impl Slider {
                         );
                     }
                     if running {
-                        ctx.request_repaint();
+                        ctx.request_repaint_after(std::time::Duration::from_millis(22));
                     }
                 }
 
@@ -756,7 +756,9 @@ fn wave_samples(
     let max_amp = if outer > 0.0 { 0.75 / (outer * k * k) } else { amplitude };
     let amp = amplitude.max(0.0).min(max_amp);
     let fade = (wavelength * 0.40).max(1.0);
-    let step = 1.0_f32.min(1.0 / ppp.max(0.5)).min((wavelength / 32.0).max(0.5)).max(0.5);
+    // ~24 samples per wavelength (~1.67 dp at 40 dp wavelength) keeps curves
+    // smooth with analytic normals while cutting ribbon vertices by ~3x at HiDPI.
+    let step = (wavelength / 24.0).clamp(1.5, 1.85);
 
     let est = (span / step).ceil().max(1.0) as usize + 2;
     let mut pts = Vec::with_capacity(est);

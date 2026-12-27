@@ -5,6 +5,7 @@ import android.content.ClipData
 import android.content.ClipDescription
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.res.Configuration
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.ConnectivityManager
@@ -279,6 +280,7 @@ class MainActivity : GameActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         WindowCompat.setDecorFitsSystemWindows(window, false)
         NativeBridge.initContext(this)
+        NativeBridge.pushSystemLocaleAndCacheDir(this)
         NativeBridge.ensureSslCertDir()
         // Push initial connectivity before super.onCreate() spawns android_main
         // so PhoneConfig.network_offline sees the OS state on cold offline launch.
@@ -343,6 +345,7 @@ class MainActivity : GameActivity() {
 
     override fun onStart() {
         super.onStart()
+        NativeBridge.setActivityForeground(true)
         NativeBridge.attachActivity(this)
         NativeBridge.onActivityForeground(this)
         syncReducedMotion()
@@ -365,10 +368,12 @@ class MainActivity : GameActivity() {
 
     override fun onStop() {
         NativeBridge.onAppForeground(false)
+        NativeBridge.setActivityForeground(false)
         super.onStop()
     }
 
     override fun onDestroy() {
+        NativeBridge.setActivityForeground(false)
         mainHandler.removeCallbacksAndMessages(null)
         launchOverlay = null
         ViewCompat.setOnApplyWindowInsetsListener(window.decorView, null)
@@ -500,11 +505,18 @@ class MainActivity : GameActivity() {
 
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
-        // Do not wipe cover textures on routine app minimize (TRIM_MEMORY_UI_HIDDEN);
-        // only release cached covers under severe OS memory pressure.
-        if (level >= TRIM_MEMORY_COMPLETE) {
+        // Do not wipe cover textures on routine app minimize (TRIM_MEMORY_UI_HIDDEN).
+        if (level >= TRIM_MEMORY_BACKGROUND ||
+            level == TRIM_MEMORY_RUNNING_LOW ||
+            level == TRIM_MEMORY_RUNNING_CRITICAL
+        ) {
             NativeBridge.onLowMemory()
         }
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        NativeBridge.onSystemLocaleChanged(java.util.Locale.getDefault().toLanguageTag())
     }
 
     /**

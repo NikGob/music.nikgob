@@ -25,15 +25,13 @@ log.workspace = true
 env_logger.workspace = true
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-tokio = { version = "1", features = ["rt-multi-thread", "io-std", "io-util", "sync", "macros", "time"] }
-# Only plain HTTP to the player on this computer (or the home network): no TLS.
-reqwest = { version = "0.13", default-features = false }
-# Workspace feature unification may enable reqwest's rustls-no-provider in
-# combined builds/tests, so keep ring available for install_default().
+tokio = { workspace = true, features = ["io-std"] }
+reqwest.workspace = true
+# Keep ring available for install_default() with workspace reqwest/rustls-no-provider.
 rustls.workspace = true
 
 [dev-dependencies]
-tokio = { version = "1", features = ["test-util"] }
+tokio = { workspace = true, features = ["test-util"] }
 
 [lints]
 workspace = true

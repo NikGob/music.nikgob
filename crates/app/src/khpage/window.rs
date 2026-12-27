@@ -182,9 +182,13 @@ impl App {
     }
 
     fn html(&mut self, el: &ActiveEventLoop, html: String) {
-        if html_is_check(&html) && self.started.elapsed() < self.args.timeout {
-            self.asked = false;
-            return;
+        if html_is_check(&html) {
+            if self.started.elapsed() < self.args.timeout {
+                self.asked = false;
+                return;
+            }
+            log::info!("the check did not clear in {:?}", self.args.timeout);
+            return self.finish(el, EXIT_TIMEOUT);
         }
         if html.is_empty() {
             self.asked = false;

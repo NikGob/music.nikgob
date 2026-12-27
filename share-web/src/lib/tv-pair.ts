@@ -26,3 +26,18 @@ export function buildTvPairDeepLink(code: string | null | undefined): string {
 	const normalized = normalizeTvCode(code);
 	return normalized ? `${TV_PAIR_SCHEME}?code=${normalized}` : TV_PAIR_SCHEME;
 }
+
+export function resolveTvPair(searchParams: URLSearchParams, hash = '') {
+	const rawCode = searchParams.get('code') ?? (hash ? hash.replace(/^#(?:code=)?/, '') : null);
+	const code = normalizeTvCode(rawCode);
+	return {
+		code,
+		formattedCode: code ? formatTvCode(code) : null,
+		deepLink: buildTvPairDeepLink(code),
+		hasRawCode: rawCode !== null
+	};
+}
+
+export function shouldScrubTvUrl(url: URL): boolean {
+	return url.searchParams.has('code') || url.href.includes('#');
+}

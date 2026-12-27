@@ -95,6 +95,9 @@ pub struct InstallUpdateRequest {
     pub version: String,
     pub file_path: Option<PathBuf>,
     pub fallback_url: String,
+    /// Expected lowercase hex SHA-256 digest from the release manifest,
+    /// re-verified immediately before swapping the executable on disk.
+    pub sha256: Option<String>,
 }
 
 #[cfg(test)]

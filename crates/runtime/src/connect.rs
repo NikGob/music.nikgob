@@ -59,6 +59,9 @@ const WAITING_MAX: usize = 16;
 const BUSY_TIMEOUT: Duration = Duration::from_secs(30);
 /// Files of the next tracks fetched ahead.
 const PULL_AHEAD: usize = 2;
+/// Maximum library track ids forwarded in a single remote `PlayTracks` payload
+/// so 50k+ libraries stay well below the remote API's JSON body limit.
+const REMOTE_LIBRARY_TRACKS_MAX: usize = 20_000;
 
 /// Where the loop hands the network part to the mesh service; false when
 /// the job could not be taken.
@@ -247,6 +250,74 @@ impl Worker {
         let Some((node, name)) = self.connect.target.as_ref().map(|t| (t.node.clone(), t.name.clone())) else {
             return Some(c);
         };
+        if let Command::PlayLibraryTracks { start, sort, filter, shuffle } = c {
+            let only_local = self.effective_offline() || self.state.read().prefs.library_only_downloaded;
+            let mut ids: Vec<TrackId> = match filter.as_deref().map(str::trim).filter(|q| !q.is_empty()) {
+                Some(q) => self
+                    .log_err(nikgob_core::i18n::LibOp::TrackFilter.label_in(self.locale()), self.lib.search(q, 10_000))
+                    .map(|r| r.tracks)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|t| t.is_downloaded() || !only_local)
+                    .map(|t| t.id)
+                    .collect(),
+                None => {
+                    let key = match sort {
+                        nikgob_view::TrackSort::Artist => nikgob_library::Sort::asc(nikgob_library::TrackSortKey::Artist),
+                        nikgob_view::TrackSort::Title => nikgob_library::Sort::asc(nikgob_library::TrackSortKey::Title),
+                        nikgob_view::TrackSort::Album => nikgob_library::Sort::asc(nikgob_library::TrackSortKey::Album),
+                        nikgob_view::TrackSort::Added => nikgob_library::Sort::desc(nikgob_library::TrackSortKey::Added),
+                        nikgob_view::TrackSort::Duration => nikgob_library::Sort::asc(nikgob_library::TrackSortKey::Duration),
+                    };
+                    self.log_err(
+                        nikgob_core::i18n::LibOp::Tracks.label_in(self.locale()),
+                        self.lib.track_ids_filtered(key, crate::track_filter(only_local)),
+                    )
+                    .unwrap_or_default()
+                }
+            };
+            if ids.is_empty() {
+                if self.effective_offline() {
+                    self.toast_err(nikgob_core::i18n::mobile_in(self.locale()).offline_cannot_play_toast, None);
+                } else {
+                    self.toast_nothing_to_play();
+                }
+                return None;
+            }
+            let mut start_idx = start.and_then(|s| ids.iter().position(|&id| id == s));
+            if ids.len() > REMOTE_LIBRARY_TRACKS_MAX {
+                let center = start_idx.unwrap_or(0);
+                let half = REMOTE_LIBRARY_TRACKS_MAX / 2;
+                let begin = center.saturating_sub(half).min(ids.len() - REMOTE_LIBRARY_TRACKS_MAX);
+                ids = ids[begin..begin + REMOTE_LIBRARY_TRACKS_MAX].to_vec();
+                start_idx = start_idx.map(|i| i - begin);
+            }
+            let origin = nikgob_view::QueueOrigin::Library;
+            let context = origin.legacy_text().unwrap_or_default();
+            let play = match start_idx {
+                Some(idx) => RemoteCommand::PlayTracks {
+                    tracks: ids,
+                    start: idx,
+                    context,
+                    origin: Some(origin),
+                },
+                None => RemoteCommand::PlayAll {
+                    tracks: ids,
+                    context,
+                    origin: Some(origin),
+                },
+            };
+            let mut commands = Vec::with_capacity(2);
+            if shuffle {
+                commands.push(RemoteCommand::Shuffle { on: true });
+            }
+            commands.push(play);
+            let sess = self.connect.sess;
+            if !self.connect_send(ConnectJob::Run { sess, node, commands }) {
+                log::warn!("connect: a command for the target dropped: no mesh service");
+            }
+            return None;
+        }
         if let Some(rc) = RemoteCommand::of(&c) {
             self.connect_optimistic(&rc);
             let sess = self.connect.sess;
@@ -912,7 +983,7 @@ impl Worker {
         let st = &m.state;
         let rows = &self.connect.rows;
         let row_of = |z: &ZoneTrack| rows.get(&z.id).cloned().unwrap_or_else(|| z.row());
-        let entry = |e: &ZoneEntry| nikgob_view::QueueEntry { entry: e.entry, track: row_of(&e.track), why: None, guest: false };
+        let entry = |e: &ZoneEntry| nikgob_view::QueueEntry { entry: e.entry, track: row_of(&e.track), why: None };
         let current = st.current.as_ref().map(|z| row_of(z));
         let prev: Vec<nikgob_view::QueueEntry> = st.prev.iter().map(entry).collect();
         let next: Vec<nikgob_view::QueueEntry> = st.next.iter().map(entry).collect();
@@ -993,7 +1064,6 @@ impl Worker {
             q.current = current;
             q.current_entry = current_entry;
             q.current_why = None;
-            q.current_guest = false;
             q.prev = prev;
             q.next = next;
             q.radio = radio;
@@ -1371,9 +1441,8 @@ mod tests {
 
     type Jobs = Arc<std::sync::Mutex<Vec<ConnectJob>>>;
 
-    fn test_runtime() -> (crate::Runtime, tempfile::TempDir, Jobs) {
+    fn test_runtime_with(lib: nikgob_library::Library) -> (crate::Runtime, tempfile::TempDir, Jobs) {
         let dir = tempfile::tempdir().unwrap();
-        let lib = nikgob_library::Library::open_in_memory().unwrap();
         let rt = crate::Runtime::start(
             crate::RuntimeConfig {
                 library: lib,
@@ -1402,6 +1471,10 @@ mod tests {
         })));
         wait_state(&rt, "online node", |s| s.mesh.node("pi").is_some_and(|n| n.online));
         (rt, dir, jobs)
+    }
+
+    fn test_runtime() -> (crate::Runtime, tempfile::TempDir, Jobs) {
+        test_runtime_with(nikgob_library::Library::open_in_memory().unwrap())
     }
 
     fn wait_state(rt: &crate::Runtime, what: &str, pred: impl Fn(&nikgob_view::ViewState) -> bool) {
@@ -1498,5 +1571,54 @@ mod tests {
             s.target.as_ref().is_some_and(|t| t.link == RemoteLink::Lost) && s.player.status == Status::Paused
         });
         assert_eq!(rt.state().player.rate, 0.0);
+    }
+
+    #[test]
+    fn play_library_tracks_forwards_to_remote_target() {
+        use nikgob_core::model::{Artist, ArtistCredit, Track};
+        let lib = nikgob_library::Library::open_in_memory().unwrap();
+        let a = lib.upsert_artist(&Artist::new("Artist")).unwrap();
+        let credit = ArtistCredit::single("Artist", Some(a.id));
+        let mut ids = Vec::new();
+        for title in ["Alpha", "Beta", "Gamma"] {
+            let t = lib.upsert_track(&Track::new(title, credit.clone())).unwrap();
+            lib.add_source(&Source::new(t.id, SourceKind::LocalFile, format!("{title}.flac"), Codec::Flac))
+                .unwrap();
+            ids.push(t.id);
+        }
+        let (rt, _dir, jobs) = test_runtime_with(lib);
+        rt.send(Command::OutputAttach { node_id: "pi".into() });
+        wait_state(&rt, "target attached", |s| s.target.is_some());
+
+        rt.send(Command::PlayLibraryTracks {
+            start: Some(ids[1]),
+            sort: nikgob_view::TrackSort::Title,
+            filter: None,
+            shuffle: true,
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let forwarded = loop {
+            let found = jobs.lock().unwrap().iter().find_map(|j| match j {
+                ConnectJob::Run { node, commands, .. } if node == "pi" => Some(commands.clone()),
+                _ => None,
+            });
+            if let Some(cmds) = found {
+                break cmds;
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for forwarded PlayLibraryTracks");
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert_eq!(forwarded.len(), 2);
+        assert_eq!(forwarded[0], RemoteCommand::Shuffle { on: true });
+        match &forwarded[1] {
+            RemoteCommand::PlayTracks { tracks, start, origin, .. } => {
+                assert_eq!(tracks, &ids);
+                assert_eq!(*start, 1);
+                assert_eq!(*origin, Some(nikgob_view::QueueOrigin::Library));
+            }
+            other => panic!("expected RemoteCommand::PlayTracks, got {other:?}"),
+        }
+        assert!(rt.state().player.current.is_none(), "must not start local playback when remote target is active");
     }
 }

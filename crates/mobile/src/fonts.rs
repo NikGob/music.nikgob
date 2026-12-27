@@ -81,6 +81,8 @@ fn read_android_fallbacks() -> Vec<(&'static str, Arc<FontData>)> {
         ("android-devanagari", "/system/fonts/NotoSansDevanagari-Regular.ttf"),
         ("android-symbols", "/system/fonts/NotoSansSymbols-Regular-Subsetted.ttf"),
         ("android-symbols2", "/system/fonts/NotoSansSymbols-Regular-Subsetted2.ttf"),
+        ("android-emoji", "/system/fonts/NotoEmoji-Regular.ttf"),
+        ("android-emoji-legacy", "/system/fonts/AndroidEmoji.ttf"),
         ("android-fallback", "/system/fonts/DroidSansFallback.ttf"),
     ];
     let mut loaded = Vec::new();

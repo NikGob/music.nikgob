@@ -12,7 +12,7 @@ function kebab(role: string): string {
 
 function declarations(palette: M3Palette): string {
 	return (Object.entries(palette) as Array<[string, string]>)
-		.filter(([, value]) => HEX.test(value))
+		.filter(([role, value]) => /^[a-zA-Z0-9-]+$/.test(role) && HEX.test(value))
 		.map(([role, value]) => `--md-${kebab(role)}:${value}`)
 		.join(';');
 }

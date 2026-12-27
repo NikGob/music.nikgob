@@ -87,6 +87,9 @@ fn visibility_key(state: &ViewState) -> u64 {
             }
         }
     }
+    if state.karaoke.available {
+        bits |= 1u64 << 63;
+    }
     bits
 }
 
@@ -144,6 +147,9 @@ fn is_visible(id: SettingId, own_build: bool, state: Option<&ViewState>) -> bool
                     .sources
                     .iter()
                     .any(|v| v.key == k && (v.available || matches!(k, SourceKey::Torrents | SourceKey::Soulseek)))
+        }
+        SettingId::KaraokeModel | SettingId::KaraokeCache | SettingId::KaraokeShowButton => {
+            st.karaoke.available
         }
         _ => true,
     }
@@ -370,7 +376,7 @@ fn is_stopword(tok: &str) -> bool {
             | "по" | "из" | "от" | "до" | "песня" | "песни" | "песен" | "трек" | "треки" | "треков" | "музыка"
             | "музыки" | "альбом" | "альбомы" | "волна" | "волны" | "микс" | "миксы" | "радио" | "кольцо"
             | "круг" | "винил" | "слова" | "строки" | "имя" | "дом" | "ночь" | "свет" | "день" | "звук" | "голос"
-            | "поиск" | "фон" | "вид" | "цвет" | "цвета" | "ритм" | "бас"
+            | "поиск" | "фон" | "вид" | "цвет" | "цвета" | "ритм" | "бас" | "тебя"
     )
 }
 
@@ -601,7 +607,7 @@ fn synonyms(id: SettingId) -> &'static str {
         S::SearchPlay => "поиск трек радио очередь воспроизведение search play radio queue",
         S::AlbumOpens | S::AlbumVersions => "альбом песни версии ремиксы инструментал караоке album tracks versions remix instrumental",
         S::RadioNewShare | S::NewShareBy(_) | S::MixesWithNew | S::MixesDownloadedOnly | S::MixCardsWave | S::RadioExplore | S::RadioUnheard | S::RadioNoRepeat => {
-            "рекомендации новизна открытия в ротации recs discovery novelty in rotation"
+            "рекомендации новизна открытия для тебя подборки миксы в ротации recs discovery novelty in rotation"
         }
         S::SoundNeural | S::SoundDevice => "нейросеть нейромодель анализ effnet discogs gpu cpu onnx neural analysis",
         S::DislikeButton | S::DislikeSkips | S::DislikeSkipEverywhere | S::DislikeInRecs | S::Marks => {
@@ -613,6 +619,9 @@ fn synonyms(id: SettingId) -> &'static str {
         S::ListShuffle(_) | S::ShuffleRadio => "перемешать шафл случайно порядок shuffle random",
         S::LyricsStyle | S::LyricsUnit | S::LyricsSmooth | S::LightSpeed | S::WaveJump | S::JumpSpeed | S::LyricsLift | S::LyricsScale | S::LyricsLead | S::LyricsDim | S::LyricsCascade | S::LyricsGlow | S::LyricsSoftEdges | S::LyricsSoftStrength | S::LyricsSoftDepth | S::LyricsSoftFade | S::LyricsGap | S::LyricsGapWavesAuto | S::LyricsGapWaves | S::LyricsGapHeight | S::LyricsGapSize | S::LyricsCountdown | S::WaveFallback | S::LyricsReturn | S::LyricsFromStreams | S::LyricsGenius | S::SaveLyrics | S::LyricsCheck | S::LyricsKeepMisfits | S::LyricsWordsPlaying | S::LyricsWordsAll | S::LyricsLinesAuto | S::LyricsStreams | S::LyricsStreamKeep | S::LyricsRecognize | S::LyricsSeparate | S::LyricsDeep | S::LyricsGpu | S::LyricsModelsAuto | S::LyricsModels | S::LyricsUi => {
             "текст караоке субтитры синхронизация гребни волна проигрыш lrc ttml whisper genius youtube spotify captions lyrics karaoke subtitles sync crests adaptive"
+        }
+        S::KaraokeModel | S::KaraokeCache | S::KaraokeShowButton => {
+            "караоке вокал инструментал акапелла разделение стемы роформер ким кэш кнопка микрофон выгрузить память karaoke instrumental minus vocal acapella stems separation roformer kim cache mic button unload memory"
         }
         S::Language => "язык русский английский перевод locale language russian english ui",
         S::Theme | S::Contrast | S::Scheme => "тема темная светлая палитра акцент theme color palette accent material",
@@ -722,6 +731,13 @@ mod tests {
 
         let discord = search_unified("lbcrjhl", false, false);
         assert!(discord.iter().any(|h| h.id == SettingId::DiscordRpc), "layout swap discord: {discord:?}");
+
+        let for_you = search_unified("для тебя", false, false);
+        assert!(for_you.iter().any(|h| h.id == SettingId::MixCardsWave), "RU for you cards: {for_you:?}");
+        assert!(for_you.iter().any(|h| h.id == SettingId::MixesWithNew), "RU for you with new: {for_you:?}");
+
+        let legacy_syn = search_unified("ротации", false, false);
+        assert!(legacy_syn.iter().any(|h| h.id == SettingId::MixCardsWave), "legacy synonym: {legacy_syn:?}");
     }
 
     #[test]
@@ -729,7 +745,7 @@ mod tests {
         for q in [
             "Кино", "Группа крови", "Radiohead", "The Beatles", "the", "Daft Punk", "Земфира", "a",
             "blur", "wave", "pulse", "home", "slowed", "nightcore", "ambient", "ring", "song", "track",
-            "песня", "трек", "музыка",
+            "песня", "трек", "музыка", "тебя",
         ] {
             let hits = search_unified(q, false, false);
             assert!(hits.is_empty(), "query {q:?} should not match settings, got: {hits:?}");
@@ -791,6 +807,37 @@ mod tests {
             assert!(!is_visible(SettingId::ProtocolNikgob, true, Some(&st)));
             assert!(!is_visible(SettingId::ProtocolSpotify, true, Some(&st)));
             assert!(!is_visible(SettingId::LyricsGpu, true, Some(&st)));
+        }
+    }
+
+    #[test]
+    fn karaoke_settings_search_respects_availability() {
+        let mut st = ViewState::default();
+        st.karaoke.available = false;
+        let hidden = search_unified_for("караоке", false, true, Some(&st));
+        assert!(!hidden.iter().any(|h| matches!(
+            h.id,
+            SettingId::KaraokeModel | SettingId::KaraokeCache | SettingId::KaraokeShowButton
+        )));
+
+        st.karaoke.available = true;
+        let ru = search_unified_for("караоке", false, true, Some(&st));
+        assert!(ru.iter().any(|h| h.id == SettingId::KaraokeModel));
+        assert!(ru.iter().any(|h| h.id == SettingId::KaraokeCache));
+        assert!(ru.iter().any(|h| h.id == SettingId::KaraokeShowButton));
+
+        let en = search_unified_for("roformer", false, false, Some(&st));
+        assert!(en.iter().any(|h| h.id == SettingId::KaraokeModel));
+
+        for id in [
+            SettingId::KaraokeModel,
+            SettingId::KaraokeCache,
+            SettingId::KaraokeShowButton,
+        ] {
+            assert!(
+                !synonyms(id).contains("минусов"),
+                "legacy word in synonyms for {id:?}"
+            );
         }
     }
 }

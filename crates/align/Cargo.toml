@@ -12,22 +12,25 @@ publish.workspace = true
 
 [dependencies]
 nikgob-core.workspace = true
-nikgob-import = { path = "../import" }
+nikgob-import = { path = "../import", default-features = false }
 log.workspace = true
 # Loaded at run time from the runtime the app downloads:
 # nothing is linked or fetched at build time.
-ort = { version = "=2.0.0-rc.14", default-features = false, features = ["std", "load-dynamic", "directml", "api-22"] }
+ort = { version = "=2.0.0-rc.14", default-features = false, features = ["std", "load-dynamic", "api-22"] }
 realfft = "3.5"
+ropus = "0.12.18"
+ogg = "0.9"
 rubato = "5.0.1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 thiserror = "2"
-reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "blocking"] }
+reqwest = { workspace = true, features = ["blocking"] }
 rustls.workspace = true
 zip = { version = "2", default-features = false, features = ["deflate"] }
 
 [target.'cfg(windows)'.dependencies]
+ort = { version = "=2.0.0-rc.14", default-features = false, features = ["directml"] }
 # How much of the card's memory is free before deep mode's separator loads.
 windows = { version = "0.62", features = ["Win32_Graphics_Dxgi", "Win32_System_Performance"] }
 

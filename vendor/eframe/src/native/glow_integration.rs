@@ -814,7 +814,45 @@ impl GlowWinitRunning<'_> {
         egui_winit.handle_platform_output_with_event_loop(&window, event_loop, platform_output);
 
         if is_visible {
+            let measure = crate::frame_timings::enabled();
+            let (shapes_count, textures_set, textures_freed, texture_bytes) = if measure {
+                let mut uploads = 0u32;
+                let mut bytes = 0u64;
+                for deltas in pending_deltas.set.values() {
+                    uploads = uploads.saturating_add(deltas.len() as u32);
+                    for d in deltas {
+                        let [w, h] = d.image.size();
+                        bytes = bytes.saturating_add(
+                            (w as u64).saturating_mul(h as u64).saturating_mul(4),
+                        );
+                    }
+                }
+                (
+                    shapes.len() as u32,
+                    uploads,
+                    pending_deltas.free.len() as u32,
+                    bytes,
+                )
+            } else {
+                (0, 0, 0, 0)
+            };
+
+            let t_tess = measure.then(Instant::now);
             let clipped_primitives = integration.egui_ctx.tessellate(shapes, pixels_per_point);
+            let tessellate_us = t_tess.map_or(0, |t| crate::frame_timings::micros(t.elapsed()));
+            let (primitives_count, vertices, triangles) = if measure {
+                let mut verts = 0u32;
+                let mut tris = 0u32;
+                for cp in &clipped_primitives {
+                    if let crate::epaint::Primitive::Mesh(mesh) = &cp.primitive {
+                        verts = verts.saturating_add(mesh.vertices.len() as u32);
+                        tris = tris.saturating_add((mesh.indices.len() / 3) as u32);
+                    }
+                }
+                (clipped_primitives.len() as u32, verts, tris)
+            } else {
+                (0, 0, 0)
+            };
 
             {
                 // We may need to switch contexts again, because of immediate viewports:
@@ -835,12 +873,14 @@ impl GlowWinitRunning<'_> {
                 painter.clear(screen_size_in_pixels, clear_color);
             }
 
+            let t_paint = measure.then(Instant::now);
             painter.paint_and_update_textures(
                 screen_size_in_pixels,
                 pixels_per_point,
                 &clipped_primitives,
                 pending_deltas,
             );
+            let gl_paint_us = t_paint.map_or(0, |t| crate::frame_timings::micros(t.elapsed()));
 
             {
                 for action in viewport.actions_requested.drain(..) {
@@ -879,7 +919,7 @@ impl GlowWinitRunning<'_> {
                 integration.post_rendering(&window);
             }
 
-            {
+            let gl_swap_us = {
                 // vsync - don't count as frame-time:
                 frame_timer.pause();
                 profiling::scope!("swap_buffers");
@@ -891,6 +931,7 @@ impl GlowWinitRunning<'_> {
 
                 // On Wayland this makes winit wait for the compositor's frame callback before
                 // the next `RedrawRequested`, so we don't block in a vsync swap while hidden:
+                let t_swap = measure.then(Instant::now);
                 window.pre_present_notify();
                 gl_surface.swap_buffers(context)?;
                 #[cfg(target_os = "windows")]
@@ -900,7 +941,25 @@ impl GlowWinitRunning<'_> {
                     // just swapped); glFinish takes no arguments.
                     unsafe { painter.gl().finish() };
                 }
+                let swap_us = t_swap.map_or(0, |t| crate::frame_timings::micros(t.elapsed()));
                 frame_timer.resume();
+                swap_us
+            };
+
+            if measure {
+                crate::frame_timings::record(crate::frame_timings::FrameTimings {
+                    seq: 0,
+                    tessellate_us,
+                    gl_paint_us,
+                    gl_swap_us,
+                    shapes: shapes_count,
+                    primitives: primitives_count,
+                    vertices,
+                    triangles,
+                    textures_set,
+                    textures_freed,
+                    texture_bytes,
+                });
             }
 
             // give it time to settle:

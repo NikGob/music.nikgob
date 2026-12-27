@@ -81,7 +81,6 @@ impl Worker {
             }
             Command::Seek(p) => self.seek(p),
             Command::SleepTimer(choice) => self.sleep_set(choice),
-            Command::StartSonicRoute { start, end, length } => self.start_sonic_route(start, end, length),
             // The app opens and resets the developer profile itself.
             Command::DevProfile(_) => {}
             Command::PickLyricsSource(t, src) => self.pick_lyrics_source(t, src),
@@ -150,12 +149,7 @@ impl Worker {
                     nikgob_view::QueueOrigin::Playlist(name)
                 };
                 let kind = self.playlist_kind(id);
-                let n = ids.len();
                 self.play_list(ids, start, shuffle, kind, origin, EventContext::Playlist, Some(format!("playlist:{id}")));
-                // Its entries are its own («✦ С дополнением» counts them).
-                if n > 0 {
-                    self.plus_queued(id);
-                }
             }
             Command::PlayArtist { id, shuffle } => self.play_artist(id, shuffle),
             Command::PlayTracks {
@@ -163,6 +157,12 @@ impl Worker {
                 start,
                 context,
             } => self.play_tracks(&tracks, Some(start), context),
+            Command::PlayLibraryTracks {
+                start,
+                sort,
+                filter,
+                shuffle,
+            } => self.play_library_tracks(start, sort, filter.as_deref(), shuffle),
             Command::PlayAll { tracks, context } => self.play_tracks(&tracks, None, context),
             Command::PlayNext(mut t) => {
                 if self.effective_offline() {
@@ -294,7 +294,6 @@ impl Worker {
             }
             Command::MoveInQueue { entry, anchor, after } => {
                 self.queue.move_next_to(entry, anchor, after);
-                self.plus_moved(entry);
                 self.preload_next();
                 self.publish_player();
             }
@@ -302,7 +301,6 @@ impl Worker {
                 let before: Vec<TrackId> = self.queue.history().iter().map(|e| e.track).collect();
                 let after: Vec<TrackId> = self.queue.upcoming().iter().map(|e| e.track).collect();
                 let playing = self.queue.current().map(|e| e.id);
-                self.plus_cleared();
                 self.autoplay_clear_suspended();
                 self.queue.clear_upcoming();
                 self.preload_next();
@@ -321,7 +319,6 @@ impl Worker {
                     && self.queue.current().map(|e| e.id) == playing
                 {
                     self.queue.restore_around(&before, &after);
-                    self.plus_uncleared();
                     self.preload_next();
                     self.publish_player();
                 }
@@ -375,7 +372,6 @@ impl Worker {
                     let mut wished = false;
                     if let LikeTarget::Track(t) = target {
                         if on {
-                            self.plus_kept(t);
                             self.liked_undislikes(t);
                             self.new_liked(t);
                             self.recs_liked(t);
@@ -434,9 +430,6 @@ impl Worker {
                 }
             }
             Command::AddToPlaylist(id, tracks) => {
-                for t in &tracks {
-                    self.plus_kept(*t);
-                }
                 let before = self.library_tracks();
                 // Only what it does not have yet: never a track twice.
                 let (mut added, mut already) = (0, 0);
@@ -699,14 +692,12 @@ impl Worker {
             Command::HomeMore(row) => self.home_more(row),
             Command::HomeMoreFeed => self.home_more_feed(),
             Command::Search(q) => self.search(q),
+            Command::SearchPlaylistTracks(q) => self.search_playlist_tracks(q),
             Command::SetPrefs(p) => self.set_prefs(p),
             Command::SetPref(patch) => {
                 let mut p = self.state.read().prefs.clone();
                 patch.apply(&mut p);
                 self.set_prefs(Box::new(p));
-                if let nikgob_view::PrefPatch::Plus { playlist, on } = &patch {
-                    self.plus_switched(*playlist, *on);
-                }
                 if let nikgob_view::PrefPatch::HideMix(m) = patch {
                     self.mix_hidden(m);
                 }
@@ -881,7 +872,10 @@ impl Worker {
             | Command::ApiCreatePlaylist { .. }
             | Command::McpPairRequest(_)
             | Command::ApproveMcpPair { .. }
-            | Command::DenyMcpPair { .. }) => self.api_command(c),
+            | Command::DenyMcpPair { .. }
+            | Command::McpApprovalRequest(_)
+            | Command::ApproveMcpAction { .. }
+            | Command::DenyMcpAction { .. }) => self.api_command(c),
             c @ (Command::MeshSetEnabled(_)
             | Command::MeshPairNearby { .. }
             | Command::MeshCreateInvite { .. }
@@ -947,8 +941,74 @@ impl Worker {
             Command::SetLogUploadKey(key) => self.set_log_upload_key(key),
             Command::ExportLogsUpload => self.export_logs_upload(),
             Command::ExportLogsSave(target) => self.export_logs_save(target),
+            Command::KaraokeToggle => self.karaoke_toggle(),
+            Command::KaraokeSetVocal(level) => self.karaoke_set_vocal(level),
+            Command::KaraokeSetSolo(solo) => self.karaoke_set_solo(solo),
+            Command::KaraokeSetScope(scope) => self.karaoke_set_scope(scope),
+            Command::KaraokeOff => self.karaoke_off(),
+            Command::KaraokeClearCache => self.karaoke_clear_cache(),
+            Command::KaraokeSetSaved(saved) => self.karaoke_set_saved(saved),
+            Command::KaraokePrepareTrack(track) => self.karaoke_prepare_track(track),
+            Command::KaraokeUnloadModel => self.karaoke_unload_model(),
+            Command::StemOffloadReport(report) => self.stem_offload_report(*report),
+            Command::ApiKaraokePrepare { track, pref, audio_override, reply } => {
+                self.api_karaoke_prepare(track, pref, audio_override, reply);
+            }
+            Command::ApiKaraokeStatus { track, pref, reply } => {
+                self.api_karaoke_status(track, pref, reply);
+            }
             Command::ReplicaRecheck { .. } => log::warn!("replica: a recheck goes to the mesh, not to the worker"),
         }
+    }
+
+    /// Plays the full library track list matching `sort`, optional `filter`,
+    /// and current offline / downloaded-only state without truncating to the
+    /// UI's ~200-row scroll window.
+    fn play_library_tracks(
+        &mut self,
+        start: Option<TrackId>,
+        sort: nikgob_view::TrackSort,
+        filter: Option<&str>,
+        shuffle: bool,
+    ) {
+        let only_local = self.effective_offline() || self.state.read().prefs.library_only_downloaded;
+        let ids: Vec<TrackId> = match filter.map(str::trim).filter(|q| !q.is_empty()) {
+            Some(q) => self
+                .log_err(nikgob_core::i18n::LibOp::TrackFilter.label_in(self.locale()), self.lib.search(q, 10_000))
+                .map(|r| r.tracks)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|t| t.is_downloaded() || !only_local)
+                .map(|t| t.id)
+                .collect(),
+            None => {
+                let key = match sort {
+                    nikgob_view::TrackSort::Artist => nikgob_library::Sort::asc(nikgob_library::TrackSortKey::Artist),
+                    nikgob_view::TrackSort::Title => nikgob_library::Sort::asc(nikgob_library::TrackSortKey::Title),
+                    nikgob_view::TrackSort::Album => nikgob_library::Sort::asc(nikgob_library::TrackSortKey::Album),
+                    nikgob_view::TrackSort::Added => nikgob_library::Sort::desc(nikgob_library::TrackSortKey::Added),
+                    nikgob_view::TrackSort::Duration => nikgob_library::Sort::asc(nikgob_library::TrackSortKey::Duration),
+                };
+                self.log_err(
+                    nikgob_core::i18n::LibOp::Tracks.label_in(self.locale()),
+                    self.lib.track_ids_filtered(key, track_filter(only_local)),
+                )
+                .unwrap_or_default()
+            }
+        };
+        if ids.is_empty() {
+            if self.effective_offline() {
+                self.toast_err(nikgob_core::i18n::mobile_in(self.locale()).offline_cannot_play_toast, None);
+            } else {
+                self.toast_nothing_to_play();
+            }
+            return;
+        }
+        let start_idx = start.and_then(|s| ids.iter().position(|&id| id == s));
+        if shuffle {
+            self.queue.shuffle = true;
+        }
+        self.play_tracks(&ids, start_idx, nikgob_view::QueueOrigin::Library);
     }
 
     /// A track was liked / unliked here: the services hear about it, and a
@@ -1018,6 +1078,7 @@ pub(crate) fn guest_allowed(c: &Command) -> bool {
         | Command::PlayReleaseMine { .. }
         | Command::PlayArtist { .. }
         | Command::PlayTracks { .. }
+        | Command::PlayLibraryTracks { .. }
         | Command::PlayAll { .. }
         | Command::PlayNext(_)
         | Command::Enqueue(_)
@@ -1045,6 +1106,11 @@ pub(crate) fn guest_allowed(c: &Command) -> bool {
         | Command::EnqueueStreamArtist(_)
         | Command::SetDuck { .. }
         | Command::ClearDuck { .. }
+        | Command::KaraokeToggle
+        | Command::KaraokeSetVocal(_)
+        | Command::KaraokeSetSolo(_)
+        | Command::KaraokeSetScope(_)
+        | Command::KaraokeOff
         | Command::ApiShuffle(_) => true,
 
         // Non-Liked playlists only (Liked Songs are private to the owner).
@@ -1069,6 +1135,7 @@ pub(crate) fn guest_allowed(c: &Command) -> bool {
         | Command::HomeMore(_)
         | Command::HomeMoreFeed
         | Command::Search(_)
+        | Command::SearchPlaylistTracks(_)
         | Command::SetSearchSources(_)
         | Command::LoadStream(_)
         | Command::LoadDiscography(_)
@@ -1111,6 +1178,7 @@ pub(crate) fn guest_allowed(c: &Command) -> bool {
         | Command::ApiShare { .. }
         | Command::ApiReadTags { .. }
         | Command::ConnectReport(_)
+        | Command::StemOffloadReport(_)
         | Command::ReplicaRechecked { .. }
         | Command::ReplicaCopiesChanged
         | Command::ReplicaFileKept
@@ -1183,6 +1251,15 @@ mod guest_tests {
         })));
         assert!(guest_blocked(&Command::ApiRevokeToken("id".into())));
         assert!(guest_blocked(&Command::ApproveMcpPair { id: "r1".into(), scope: nikgob_view::McpScope::Owner }));
+        assert!(guest_blocked(&Command::ApproveMcpAction { id: "ap_1".into() }));
+        assert!(guest_blocked(&Command::DenyMcpAction { id: "ap_1".into() }));
+        assert!(!guest_blocked(&Command::PlayLibraryTracks {
+            start: Some(t),
+            sort: nikgob_view::TrackSort::Artist,
+            filter: None,
+            shuffle: false,
+        }));
+        assert!(!guest_blocked(&Command::SearchPlaylistTracks("kino".into())));
         assert!(guest_blocked(&Command::MeshSetScope { node_id: "self".into(), scope: nikgob_view::MeshScope::Owner }));
         assert!(guest_blocked(&Command::MeshForget { node_id: "peer".into() }));
         assert!(guest_blocked(&Command::MeshCreateInvite { scope: nikgob_view::MeshScope::Owner }));
@@ -1201,6 +1278,10 @@ mod guest_tests {
         assert!(guest_blocked(&Command::OutputTransfer { node_id: Some("pc".into()) }));
         assert!(guest_blocked(&Command::ExportLogsUpload));
         assert!(guest_blocked(&Command::SetLogUploadKey("secret".into())));
+        assert!(guest_blocked(&Command::KaraokeClearCache));
+        assert!(guest_blocked(&Command::KaraokeSetSaved(true)));
+        assert!(guest_blocked(&Command::KaraokePrepareTrack(t)));
+        assert!(guest_blocked(&Command::KaraokeUnloadModel));
 
         // Allowed playback, navigation, read-only discography, and safe Mesh recovery/exit.
         assert!(!guest_blocked(&Command::PlayPlaylist { id: p, start: None, shuffle: false }));

@@ -11,8 +11,6 @@ use nikgob_view::{
 };
 
 use super::{PageState, widgets};
-#[cfg(target_os = "android")]
-use crate::no_rfd as rfd;
 use crate::{
     Icon, Theme, TypeRole,
     components::{
@@ -1027,12 +1025,21 @@ struct EditState {
     mode: Option<PlaylistCoverMode>,
 }
 
+/// Debounce delay before sending [`Command::SearchPlaylistTracks`] while typing.
+const ADD_SEARCH_DEBOUNCE_S: f64 = 0.220;
+
 /// State of the "Добавить треки" dialog.
 #[derive(Clone, Default)]
 struct AddState {
     open: bool,
     shown: bool,
     query: String,
+    /// Trimmed query awaiting the debounce interval before dispatch.
+    pending_query: Option<String>,
+    /// `ctx.input(|i| i.time)` when `query` last changed.
+    changed_at: Option<f64>,
+    /// Last trimmed query dispatched through [`Command::SearchPlaylistTracks`].
+    sent_query: String,
     added: Vec<TrackId>,
 }
 
@@ -1053,6 +1060,15 @@ fn edit_dialog(ctx: &Context, p: &PlaylistDetail, out: &mut Vec<Command>) {
     let valid = !name.trim().is_empty();
     let mut submitted = false;
     let current = p.card.cover.clone();
+    let cover_pick_key = key.with("cover-pick");
+    if open {
+        if let Some(path) = super::dialogs::take_picked_file(ctx, cover_pick_key) {
+            cover = Some(path);
+            mode = Some(PlaylistCoverMode::Custom);
+        }
+    } else {
+        let _ = super::dialogs::take_picked_file(ctx, cover_pick_key);
+    }
     let res = Dialog::new(("pl-edit-dialog", p.card.id), i18n::detail().edit_dialog)
         .action(i18n::common().cancel)
         .action_with(DialogAction::new(i18n::common().save).enabled(valid))
@@ -1096,13 +1112,15 @@ fn edit_dialog(ctx: &Context, p: &PlaylistDetail, out: &mut Vec<Command>) {
                                 .id_salt("pick-cover"),
                         )
                         .clicked()
-                        && let Some(f) = rfd::FileDialog::new()
-                            .set_title(i18n::detail().cover_dialog_title)
-                            .add_filter(i18n::detail().images_filter, &["jpg", "jpeg", "png", "webp"])
-                            .pick_file()
                     {
-                        cover = Some(f);
-                        mode = Some(PlaylistCoverMode::Custom);
+                        super::dialogs::pick_file_into(ctx, cover_pick_key, |dialog| {
+                            dialog
+                                .set_title(i18n::detail().cover_dialog_title)
+                                .add_filter(
+                                    i18n::detail().images_filter,
+                                    &["jpg", "jpeg", "png", "webp"],
+                                )
+                        });
                     }
                     if let Some(f) = cover.as_ref().and_then(|c| c.file_name()) {
                         ui.add_space(4.0);
@@ -1149,8 +1167,25 @@ fn add_dialog(ctx: &Context, p: &PlaylistDetail, state: &ViewState, out: &mut Ve
     let key = Id::new(("pl-add", p.card.id));
     let st: AddState = get(ctx, key);
     let s = Theme::get(ctx).scheme;
-    let (mut open, mut shown, mut query, mut added) = (st.open, st.shown, st.query, st.added);
-    let mut search = None;
+    let now = ctx.input(|i| i.time);
+    let (
+        mut open,
+        mut shown,
+        mut query,
+        mut pending_query,
+        mut changed_at,
+        mut sent_query,
+        mut added,
+    ) = (
+        st.open,
+        st.shown,
+        st.query,
+        st.pending_query,
+        st.changed_at,
+        st.sent_query,
+        st.added,
+    );
+    let mut dispatch_now: Option<String> = None;
     Dialog::new(("pl-add-dialog", p.card.id), i18n::detail().add_tracks)
         .action(i18n::common().done)
         .show_with(ctx, &mut open, |ui| {
@@ -1166,19 +1201,41 @@ fn add_dialog(ctx: &Context, p: &PlaylistDetail, state: &ViewState, out: &mut Ve
             let o = field.show(ui);
             shown = true;
             if o.response.changed() {
-                search = Some(query.clone());
+                let trimmed = query.trim().to_owned();
+                if trimmed.is_empty() {
+                    pending_query = None;
+                    changed_at = None;
+                    if !sent_query.is_empty() {
+                        dispatch_now = Some(String::new());
+                    }
+                } else {
+                    pending_query = Some(trimmed);
+                    changed_at = Some(now);
+                    ctx.request_repaint_after(Duration::from_millis(220));
+                }
+            }
+            if o.submitted {
+                let trimmed = query.trim().to_owned();
+                pending_query = None;
+                changed_at = None;
+                if trimmed != sent_query {
+                    dispatch_now = Some(trimmed);
+                }
             }
             ui.add_space(8.0);
             let q = query.trim();
             if q.is_empty() {
                 ui.label(TypeRole::BodyMedium.style().rich(i18n::detail().add_hint, s.on_surface_variant));
-            } else if state.search.searching || state.search.query.trim() != q {
+            } else if pending_query.is_some()
+                || state.playlist_search.searching
+                || state.playlist_search.query.trim() != q
+            {
                 ui.add(LoadingIndicator::new());
-            } else if state.search.tracks.is_empty() {
+            } else if state.playlist_search.tracks.is_empty() {
                 ui.label(TypeRole::BodyMedium.style().rich(i18n::detail().add_empty, s.on_surface_variant));
             } else {
                 egui::ScrollArea::vertical().max_height(320.0).auto_shrink([false, true]).show(ui, |ui| {
-                    for t in state.search.tracks.iter().take(50) {
+                    for t in state.playlist_search.tracks.iter().take(50) {
                         let have = added.contains(&t.id) || p.tracks.iter().any(|x| x.id == t.id);
                         let mut add = false;
                         ListItem::new(&t.title)
@@ -1210,13 +1267,47 @@ fn add_dialog(ctx: &Context, p: &PlaylistDetail, state: &ViewState, out: &mut Ve
                 });
             }
         });
-    if let Some(q) = search {
-        out.push(Command::Search(q));
-    }
-    if !open {
+    if open {
+        if dispatch_now.is_none()
+            && let (Some(pending), Some(at)) = (pending_query.as_ref(), changed_at)
+        {
+            let elapsed = (now - at).max(0.0);
+            if elapsed + 1e-6 >= ADD_SEARCH_DEBOUNCE_S {
+                if *pending != sent_query {
+                    dispatch_now = Some(pending.clone());
+                }
+                pending_query = None;
+                changed_at = None;
+            } else {
+                ctx.request_repaint_after(Duration::from_secs_f64((ADD_SEARCH_DEBOUNCE_S - elapsed).max(0.016)));
+            }
+        }
+        if let Some(q) = dispatch_now {
+            sent_query = q.clone();
+            out.push(Command::SearchPlaylistTracks(q));
+        }
+    } else {
+        if !sent_query.is_empty() {
+            out.push(Command::SearchPlaylistTracks(String::new()));
+            sent_query.clear();
+        }
+        pending_query = None;
+        changed_at = None;
         shown = false;
     }
-    put(ctx, key, AddState { open, shown, query, added });
+    put(
+        ctx,
+        key,
+        AddState {
+            open,
+            shown,
+            query,
+            pending_query,
+            changed_at,
+            sent_query,
+            added,
+        },
+    );
 }
 
 pub fn playlist(
@@ -1290,11 +1381,8 @@ pub fn playlist(
             }
         });
         ui.add_space(16.0);
-        // «Слушать», «Перемешать», «С дополнением» (new songs join the
-        // playlist as it plays: a tonal toggle), «Добавить треки», ⋮ — on
-        // one line: short of room «Добавить треки», then «Слушать», become
-        // icons (the toggle never goes to a line of its own).
-        let plus = state.prefs.plus_playlists.contains(&id);
+        // «Слушать», «Перемешать», «Добавить треки», ⋮ — on one line:
+        // short of room «Добавить треки», then «Слушать», become icons.
         let (compact_add, compact_play) = action_room(ui, !liked);
         let mut members: Vec<Member> = vec![
             if compact_play {
@@ -1303,7 +1391,6 @@ pub fn playlist(
                 Button::new(i18n::common().play).icon(Icon::PlayArrow).size(Size::M).style(Style::Filled).into()
             },
             widgets::shuffle_member(ui),
-            plus_toggle(plus).into(),
         ];
         if !liked {
             members.push(if compact_add {
@@ -1321,10 +1408,7 @@ pub fn playlist(
         if r[1].clicked() {
             out.push(Command::PlayPlaylist { id, start: None, shuffle: true });
         }
-        if r[2].clicked() {
-            out.push(Command::SetPref(nikgob_view::PrefPatch::Plus { playlist: id, on: !plus }));
-        }
-        if !liked && r[3].clicked() {
+        if !liked && r[2].clicked() {
             put(ui.ctx(), add_key, AddState { open: true, ..get(ui.ctx(), add_key) });
         }
         // The same actions as the playlist's right-click menu
@@ -1389,26 +1473,20 @@ pub fn playlist(
     nav
 }
 
-/// «С дополнением» of a playlist's page: a
-/// tonal icon toggle, on while new songs join the playlist as it plays.
-fn plus_toggle(on: bool) -> IconButton {
-    IconButton::new(Icon::AutoAwesome).size(Size::M).style(Style::Tonal).selected(on).tooltip(i18n::detail().plus_tip)
-}
-
 /// Whether a playlist's actions fit on one line only with «Добавить
 /// треки» (`add`: the playlist has it), then «Слушать» too, as icons:
 /// (`add` as an icon, «Слушать» as an icon).
 fn action_room(ui: &Ui, add: bool) -> (bool, bool) {
     let avail = ui.available_width();
     let gap = Size::M.group_gap();
-    let icon = plus_toggle(false).natural_width();
+    let icon = IconButton::new(Icon::MoreVert).size(Size::M).natural_width();
     // «Перемешать» is an icon below 640 already ([`widgets::shuffle_member`]).
     let shuffle = if avail < 640.0 { icon } else { Button::new(i18n::common().shuffle).icon(Icon::Shuffle).size(Size::M).natural_width(ui) };
     let play = Button::new(i18n::common().play).icon(Icon::PlayArrow).size(Size::M).natural_width(ui);
     let add_w = Button::new(i18n::detail().add_tracks).icon(Icon::Add).size(Size::M).natural_width(ui);
-    let n = if add { 5.0 } else { 4.0 };
-    // «Слушать», «Перемешать», the toggle and ⋮ (and «Добавить треки»).
-    let need = |play: f32, add_w: f32| play + shuffle + 2.0 * icon + if add { add_w } else { 0.0 } + gap * (n - 1.0);
+    let n = if add { 4.0 } else { 3.0 };
+    // «Слушать», «Перемешать» and ⋮ (and «Добавить треки»).
+    let need = |play: f32, add_w: f32| play + shuffle + icon + if add { add_w } else { 0.0 } + gap * (n - 1.0);
     if need(play, add_w) <= avail {
         (false, false)
     } else if need(play, icon) <= avail {
@@ -1594,10 +1672,10 @@ mod tests {
             got
         };
         assert_eq!(at(900.0, true), (false, false));
-        assert_eq!(at(450.0, true), (true, false));
-        assert_eq!(at(340.0, true), (true, true));
-        assert_eq!(at(340.0, false), (false, false));
-        assert_eq!(at(300.0, false), (true, true));
+        assert_eq!(at(340.0, true), (true, false));
+        assert_eq!(at(270.0, true), (true, true));
+        assert_eq!(at(280.0, false), (false, false));
+        assert_eq!(at(200.0, false), (true, true));
     }
 
     /// «Слушать» and «Перемешать» of an album's page play the chip it
@@ -1900,5 +1978,123 @@ mod artist_tests {
             ui.click(&state, Icon::PlayArrow),
             [Command::PlayStreamAlbum { id: remote("Newest"), start: None, shuffle: false }]
         );
+    }
+
+    #[test]
+    fn playlist_add_dialog_debounces_and_uses_isolated_playlist_search_slot() {
+        let ctx = Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        crate::typography::install_fonts(&mut fonts);
+        ctx.set_fonts(fonts);
+        crate::icons::install(&ctx);
+        Theme::default().with_reduced_motion(true).install(&ctx);
+
+        let pl_id = PlaylistId::new();
+        let detail = PlaylistDetail {
+            card: nikgob_view::PlaylistCard {
+                id: pl_id,
+                name: "Mix".into(),
+                pinned: false,
+                track_count: 0,
+                cover: None,
+                covers: Vec::new(),
+                cover_mode: PlaylistCoverMode::Smart,
+                service: None,
+            },
+            tracks: Vec::new(),
+            total_duration: Duration::ZERO,
+            sync: None,
+        };
+        let key = Id::new(("pl-add", pl_id));
+        put(&ctx, key, AddState { open: true, ..Default::default() });
+
+        let mut state = ViewState::default();
+        state.search.query = "kin".into();
+        state.search.tracks.push(nikgob_view::TrackRow {
+            id: TrackId::new(),
+            title: "Main Search Song".into(),
+            artist: "Other".into(),
+            album: None,
+            release_id: None,
+            artists: Default::default(),
+            disc_no: 1,
+            track_no: 1,
+            duration: None,
+            quality: None,
+            source: None,
+            has_local: true,
+            recording_local: false,
+            liked: false,
+            cover: None,
+            clip: false,
+            in_library: true,
+            temporary: false,
+        });
+
+        let step = |t: f64, events: Vec<egui::Event>, st: &ViewState| {
+            let mut out = Vec::new();
+            let mut rendered = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 700.0))),
+                    time: Some(t),
+                    events,
+                    ..Default::default()
+                },
+                |ui| add_dialog(ui.ctx(), &detail, st, &mut out),
+            );
+            rendered.textures_delta.clear();
+            (rendered.shapes, out)
+        };
+
+        // Open and focus the text field.
+        for t in [1.0, 1.05, 1.10] {
+            let (_, out) = step(t, vec![], &state);
+            assert!(out.is_empty());
+        }
+
+        // Rapid typing within < 220 ms must not send Command::Search or premature SearchPlaylistTracks.
+        let (_, out1) = step(1.20, vec![egui::Event::Text("ki".into())], &state);
+        assert!(out1.is_empty(), "must debounce initial input: {out1:?}");
+        let (_, out2) = step(1.30, vec![egui::Event::Text("n".into())], &state);
+        assert!(out2.is_empty(), "must debounce rapid input: {out2:?}");
+        let (_, out3) = step(1.45, vec![], &state);
+        assert!(out3.is_empty(), "must wait full 220 ms after last keystroke: {out3:?}");
+
+        // Once 220 ms elapses after 1.30, exactly one isolated SearchPlaylistTracks fires.
+        let (_, out4) = step(1.55, vec![], &state);
+        assert_eq!(out4, [Command::SearchPlaylistTracks("kin".into())]);
+        assert!(!out4.iter().any(|c| matches!(c, Command::Search(_))));
+
+        // Populate isolated playlist_search slot and confirm UI displays it instead of state.search.
+        state.playlist_search.query = "kin".into();
+        state.playlist_search.tracks.push(nikgob_view::TrackRow {
+            id: TrackId::new(),
+            title: "Isolated Playlist Hit".into(),
+            artist: "Kino".into(),
+            album: None,
+            release_id: None,
+            artists: Default::default(),
+            disc_no: 1,
+            track_no: 1,
+            duration: None,
+            quality: None,
+            source: None,
+            has_local: true,
+            recording_local: false,
+            liked: false,
+            cover: None,
+            clip: false,
+            in_library: true,
+            temporary: false,
+        });
+        let (shapes, out5) = step(1.60, vec![], &state);
+        assert!(out5.is_empty());
+        let has_text = |needle: &str| {
+            shapes.iter().any(|s| {
+                matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == needle)
+            })
+        };
+        assert!(has_text("Isolated Playlist Hit"), "must display playlist_search tracks");
+        assert!(!has_text("Main Search Song"), "must not read main state.search tracks");
     }
 }

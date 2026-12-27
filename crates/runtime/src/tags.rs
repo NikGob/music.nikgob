@@ -323,8 +323,8 @@ fn outside_library(importer: &nikgob_import::Importer, track: TrackId) -> bool {
     let Some(src) = importer.library().active_source(track).ok().flatten().filter(|s| s.kind.is_local()) else {
         return false;
     };
-    let path = std::path::Path::new(&src.locator);
-    path.exists() && importer.check_in_library(path).is_err()
+    let path = nikgob_import::trash::resolve_locator(&importer.config().library_dir, &src.locator);
+    path.exists() && importer.check_in_library(&path).is_err()
 }
 
 /// Whether each field the plan showed still has the value it showed.

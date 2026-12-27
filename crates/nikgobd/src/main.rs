@@ -6,7 +6,7 @@
 //! `$XDG_CONFIG_HOME/nikgob/nikgobd.toml`, see [`config::Config`]);
 //! `NIKGOBD_*` variables override it. `--print-config` prints an example.
 //! It logs to stderr (the journal under systemd) and appends panics to
-//! `crash.log` in its data dir; SIGTERM or Ctrl+C stops it as the app
+//! `logs/crash.log` in its data dir; SIGTERM or Ctrl+C stops it as the app
 //! quits, its session and prefs saved. `--console` takes commands typed on
 //! stdin (the duck, the output, play and pause) for trying it by hand.
 //! `nikgobd token <name> [control|full|read] [owner|assistant|agent|guest]`
@@ -26,6 +26,13 @@ mod wake;
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
+
+#[cfg(feature = "mimalloc")]
+#[global_allocator]
+static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
+/// Maximum retained size of `logs/crash.log` (1 MiB).
+const CRASH_LOG_MAX_BYTES: u64 = 1024 * 1024;
 
 fn main() {
     let _ = rustls::crypto::ring::default_provider().install_default();
@@ -161,6 +168,7 @@ fn main() {
     }
     init_log(&cfg.log_filters());
     let paths = config::Paths::of(&cfg);
+    migrate_legacy_crash_log(&paths.data, &paths.crash_log);
     log_panics(paths.crash_log.clone());
     log::info!("nikgobd {} starting", env!("CARGO_PKG_VERSION"));
     match &from {
@@ -727,8 +735,83 @@ fn init_log(filters: &str) {
     b.init();
 }
 
-/// Panics (thread, message, place, backtrace) are appended to `crash.log`
-/// in the data dir, then logged and handled as usual.
+/// Moves a pre-upgrade `<data>/crash.log` into `<data>/logs/crash.log` without
+/// overwriting an existing file at the new location.
+fn migrate_legacy_crash_log(data_dir: &Path, target: &Path) {
+    let legacy = data_dir.join("crash.log");
+    if legacy == target || !legacy.is_file() || target.exists() {
+        return;
+    }
+    if let Some(dir) = target.parent()
+        && std::fs::create_dir_all(dir).is_err()
+    {
+        return;
+    }
+    if std::fs::rename(&legacy, target).is_err() && std::fs::copy(&legacy, target).is_ok() {
+        let _ = std::fs::remove_file(&legacy);
+    }
+}
+
+/// Appends `report` to `file`, keeping the file capped at `max_bytes` (retaining
+/// the newest lines on clean UTF-8 / line boundaries when truncation is needed).
+fn append_crash_report(file: &Path, report: &[u8], max_bytes: u64) {
+    use std::io::{Read, Seek, SeekFrom};
+
+    let max_len = usize::try_from(max_bytes).unwrap_or(usize::MAX);
+    if max_len == 0 {
+        return;
+    }
+    if let Some(dir) = file.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let existing_len = std::fs::metadata(file).map_or(0, |m| m.len());
+    let report_len = report.len() as u64;
+    if existing_len.saturating_add(report_len) <= max_bytes {
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(file) {
+            let _ = f.write_all(report);
+        }
+        return;
+    }
+    let mut buf = Vec::with_capacity(max_len);
+    if report.len() >= max_len {
+        let mut start = report.len() - max_len;
+        while start < report.len() && (report[start] & 0b1100_0000) == 0b1000_0000 {
+            start += 1;
+        }
+        buf.extend_from_slice(&report[start..]);
+    } else {
+        let keep = max_len - report.len();
+        if existing_len > 0
+            && keep > 0
+            && let Ok(mut f) = std::fs::File::open(file)
+        {
+            let offset = existing_len.saturating_sub(keep as u64);
+            if f.seek(SeekFrom::Start(offset)).is_ok() {
+                let mut tail = Vec::with_capacity(keep);
+                if f.take(keep as u64).read_to_end(&mut tail).is_ok() {
+                    let mut start = 0;
+                    if offset > 0 {
+                        if let Some(nl) = tail.iter().position(|&b| b == b'\n') {
+                            start = nl + 1;
+                        } else {
+                            while start < tail.len() && (tail[start] & 0b1100_0000) == 0b1000_0000 {
+                                start += 1;
+                            }
+                        }
+                    }
+                    buf.extend_from_slice(&tail[start..]);
+                }
+            }
+        }
+        buf.extend_from_slice(report);
+    }
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).write(true).truncate(true).open(file) {
+        let _ = f.write_all(&buf);
+    }
+}
+
+/// Panics (thread, message, place, backtrace) are appended to `logs/crash.log`
+/// (capped to [`CRASH_LOG_MAX_BYTES`]), then logged and handled as usual.
 fn log_panics(file: PathBuf) {
     let default = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
@@ -741,12 +824,7 @@ fn log_panics(file: PathBuf) {
             thread.name().unwrap_or("?"),
             std::backtrace::Backtrace::force_capture(),
         );
-        if let Some(dir) = file.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
-        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&file) {
-            let _ = f.write_all(report.as_bytes());
-        }
+        append_crash_report(&file, report.as_bytes(), CRASH_LOG_MAX_BYTES);
         log::error!("{info}");
         default(info);
     }));
@@ -864,5 +942,44 @@ mod tests {
         assert!(parse_admit_args(&s(&[])).is_err());
         assert!(parse_admit_args(&s(&["nkj1abc", "admin"])).is_err());
         assert!(parse_admit_args(&s(&["nkj1abc", "guest", "extra"])).is_err());
+    }
+
+    #[test]
+    fn crash_log_caps_at_limit_preserving_latest_report_and_utf8() {
+        let dir = tempfile::tempdir().unwrap();
+        let crash = dir.path().join("logs").join("crash.log");
+
+        append_crash_report(&crash, b"first line\nsecond line\n", 128);
+        assert_eq!(std::fs::read_to_string(&crash).unwrap(), "first line\nsecond line\n");
+
+        // Exceed cap repeatedly with multibyte UTF-8 text: must never exceed cap
+        // and must always keep valid UTF-8 and the newest report.
+        for i in 0..8 {
+            let msg = format!("--- panic #{i} ошибка\n");
+            append_crash_report(&crash, msg.as_bytes(), 64);
+            let bytes = std::fs::read(&crash).unwrap();
+            assert!(bytes.len() <= 64, "crash log grew to {} bytes", bytes.len());
+            let text = std::str::from_utf8(&bytes).expect("crash log must remain valid UTF-8");
+            assert!(text.ends_with(&msg), "latest report missing: {text:?}");
+        }
+
+        // A single report larger than cap is trimmed cleanly on a UTF-8 boundary.
+        let huge = "ж".repeat(50); // 100 bytes
+        append_crash_report(&crash, huge.as_bytes(), 33);
+        let bytes = std::fs::read(&crash).unwrap();
+        assert!(bytes.len() <= 33);
+        assert!(std::str::from_utf8(&bytes).is_ok());
+    }
+
+    #[test]
+    fn crash_log_migrates_legacy_file_into_logs_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let legacy = dir.path().join("crash.log");
+        let target = dir.path().join("logs").join("crash.log");
+        std::fs::write(&legacy, b"old panic\n").unwrap();
+
+        migrate_legacy_crash_log(dir.path(), &target);
+        assert!(!legacy.exists());
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "old panic\n");
     }
 }

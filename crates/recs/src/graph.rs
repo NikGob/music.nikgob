@@ -231,25 +231,72 @@ pub fn cocite<K: Copy + Eq + std::hash::Hash + Ord>(edges: &[(K, u32, f32)], hel
     out
 }
 
-/// Rows of `forth` with the edges back at [`BACK`], the best `top` of each.
-fn symmetric<K: Copy + Eq + std::hash::Hash + Ord>(forth: HashMap<K, HashMap<K, f32>>, top: usize) -> HashMap<K, Vec<(K, f32)>> {
-    let mut both: HashMap<K, HashMap<K, f32>> = HashMap::new();
-    for (a, row) in &forth {
-        for (b, w) in row {
-            let e = both.entry(*a).or_default().entry(*b).or_insert(0.0);
-            *e = e.max(*w);
-            let e = both.entry(*b).or_default().entry(*a).or_insert(0.0);
-            *e = e.max(BACK * *w);
+/// Collapses duplicate targets in a dense adjacency row in place using `combine`.
+pub(crate) fn collapse_row(row: &mut Vec<(u32, f32)>, combine: impl Fn(&mut f32, f32)) {
+    if row.is_empty() {
+        return;
+    }
+    if row.len() == 1 {
+        let mut slot = 0.0f32;
+        combine(&mut slot, row[0].1);
+        if slot > 0.0 {
+            row[0].1 = slot;
+        } else {
+            row.clear();
+        }
+        return;
+    }
+    row.sort_by_key(|&(b, _)| b);
+    let mut out = 0usize;
+    for k in 0..row.len() {
+        let (b, w) = row[k];
+        if out > 0 && row[out - 1].0 == b {
+            combine(&mut row[out - 1].1, w);
+        } else {
+            let mut slot = 0.0f32;
+            combine(&mut slot, w);
+            row[out] = (b, slot);
+            out += 1;
         }
     }
-    both.into_iter()
-        .map(|(a, row)| {
-            let mut row: Vec<(K, f32)> = row.into_iter().filter(|(_, w)| *w > 0.0).collect();
-            row.sort_by(|x, y| y.1.total_cmp(&x.1).then(x.0.cmp(&y.0)));
-            row.truncate(top);
-            (a, row)
-        })
-        .collect()
+    row.truncate(out);
+    row.retain(|(_, w)| *w > 0.0);
+}
+
+/// Symmetrizes a dense adjacency list `forth` (`0..n`, already collapsed per row)
+/// in place by adding reverse edges at [`BACK`] and keeping the best `top` per node.
+pub(crate) fn symmetric_dense(mut forth: Vec<Vec<(u32, f32)>>, top: usize) -> Vec<Vec<(u32, f32)>> {
+    let n = forth.len();
+    let mut back_deg = vec![0u32; n];
+    let mut orig_len = Vec::with_capacity(n);
+    for row in &forth {
+        orig_len.push(row.len());
+        for &(b, _) in row {
+            back_deg[b as usize] += 1;
+        }
+    }
+    for (row, &deg) in forth.iter_mut().zip(&back_deg) {
+        if deg > 0 {
+            row.reserve_exact(deg as usize);
+        }
+    }
+    for a in 0..n {
+        let len = orig_len[a];
+        for k in 0..len {
+            let (b, w) = forth[a][k];
+            forth[b as usize].push((a as u32, BACK * w));
+        }
+    }
+    for row in &mut forth {
+        if row.is_empty() {
+            continue;
+        }
+        collapse_row(row, |slot, w| *slot = slot.max(w));
+        row.sort_by(|x, y| y.1.total_cmp(&x.1).then(x.0.cmp(&y.0)));
+        row.truncate(top);
+        row.shrink_to_fit();
+    }
+    forth
 }
 
 impl SimGraph {
@@ -257,46 +304,89 @@ impl SimGraph {
     /// does not hold are left out).
     pub fn build(catalog: &Catalog, input: &GraphInput) -> Self {
         let n = catalog.len();
-        // Track → track.
-        let mut forth: HashMap<u32, HashMap<u32, f32>> = HashMap::new();
+        // Track → track: flat dense adjacency list (no nested HashMaps).
+        let mut forth: Vec<Vec<(u32, f32)>> = vec![Vec::new(); n];
         for e in &input.tracks {
             let (Some(a), Some(b)) = (catalog.position(e.from), catalog.position(e.to)) else { continue };
             if a == b {
                 continue;
             }
-            join(forth.entry(a as u32).or_default().entry(b as u32).or_insert(0.0), rank_weight(e.rank, e.of) * e.source.trust());
+            forth[a].push((b as u32, rank_weight(e.rank, e.of) * e.source.trust()));
         }
         // Bridges through the songs the catalog lacks.
         let outside: Vec<(u32, u32, f32)> =
             input.outside_tracks.iter().filter_map(|&(t, x, w)| Some((catalog.position(t)? as u32, x, w))).collect();
         for (a, row) in cocite(&outside, &|_| true, TRACK_TOP) {
-            for (b, w) in row {
-                join(forth.entry(a).or_default().entry(b).or_insert(0.0), w);
+            let dst = &mut forth[a as usize];
+            dst.reserve(row.len());
+            dst.extend(row);
+        }
+        for row in &mut forth {
+            collapse_row(row, join);
+        }
+        let track = symmetric_dense(forth, TRACK_TOP);
+
+        // Artist → artist: map active artists to dense u32 indices sorted by ArtistId
+        // so u32 tie-break order matches ArtistId order identically without nested HashMaps.
+        let held = |a: ArtistId| !catalog.of_artist(a).is_empty();
+        let tag_pairs = tag_likeness(&input.tags, &held);
+        let artist_cocite = cocite(&input.outside_artists, &held, ARTIST_TOP);
+        let mut artist_ids: Vec<ArtistId> = Vec::new();
+        for e in &input.artists {
+            if e.from != e.to && held(e.from) && held(e.to) {
+                artist_ids.push(e.from);
+                artist_ids.push(e.to);
             }
         }
-        let rows = symmetric(forth, TRACK_TOP);
-        let mut track = vec![Vec::new(); n];
-        for (a, row) in rows {
-            track[a as usize] = row;
+        for &(a, b, _) in &tag_pairs {
+            artist_ids.push(a);
+            artist_ids.push(b);
         }
-        // Artist → artist: the lists, then the tags.
-        let held = |a: ArtistId| !catalog.of_artist(a).is_empty();
-        let mut forth: HashMap<ArtistId, HashMap<ArtistId, f32>> = HashMap::new();
+        for (a, row) in &artist_cocite {
+            if !row.is_empty() {
+                artist_ids.push(*a);
+                for &(b, _) in row {
+                    artist_ids.push(b);
+                }
+            }
+        }
+        artist_ids.sort_unstable();
+        artist_ids.dedup();
+        let artist_pos: HashMap<ArtistId, u32> = artist_ids.iter().enumerate().map(|(i, &a)| (a, i as u32)).collect();
+        let mut a_forth: Vec<Vec<(u32, f32)>> = vec![Vec::new(); artist_ids.len()];
         for e in &input.artists {
-            if e.from == e.to || !held(e.from) || !held(e.to) {
+            if e.from == e.to {
                 continue;
             }
-            join(forth.entry(e.from).or_default().entry(e.to).or_insert(0.0), rank_weight(e.rank, e.of) * e.source.trust());
+            let (Some(&a), Some(&b)) = (artist_pos.get(&e.from), artist_pos.get(&e.to)) else { continue };
+            a_forth[a as usize].push((b, rank_weight(e.rank, e.of) * e.source.trust()));
         }
-        for (a, b, cos) in tag_likeness(&input.tags, &held) {
-            join(forth.entry(a).or_default().entry(b).or_insert(0.0), TAG_WEIGHT * cos);
-        }
-        for (a, row) in cocite(&input.outside_artists, &held, ARTIST_TOP) {
-            for (b, w) in row {
-                join(forth.entry(a).or_default().entry(b).or_insert(0.0), w);
+        for (a, b, cos) in tag_pairs {
+            if let (Some(&ia), Some(&ib)) = (artist_pos.get(&a), artist_pos.get(&b)) {
+                a_forth[ia as usize].push((ib, TAG_WEIGHT * cos));
             }
         }
-        let artist = symmetric(forth, ARTIST_TOP);
+        for (a, row) in artist_cocite {
+            let Some(&ia) = artist_pos.get(&a) else { continue };
+            let dst = &mut a_forth[ia as usize];
+            dst.reserve(row.len());
+            for (b, w) in row {
+                if let Some(&ib) = artist_pos.get(&b) {
+                    dst.push((ib, w));
+                }
+            }
+        }
+        for row in &mut a_forth {
+            collapse_row(row, join);
+        }
+        let a_rows = symmetric_dense(a_forth, ARTIST_TOP);
+        let mut artist: HashMap<ArtistId, Vec<(ArtistId, f32)>> = HashMap::new();
+        for (ia, row) in a_rows.into_iter().enumerate() {
+            if !row.is_empty() {
+                let mapped: Vec<(ArtistId, f32)> = row.into_iter().map(|(ib, w)| (artist_ids[ib as usize], w)).collect();
+                artist.insert(artist_ids[ia], mapped);
+            }
+        }
         let mut g = Self { track, artist, prior: Vec::new() };
         g.prior = g.priors(catalog, input);
         g
@@ -498,12 +588,7 @@ fn tag_likeness(tags: &[(ArtistId, String, f32)], held: &dyn Fn(ArtistId) -> boo
 /// position, the best [`TRACK_TOP`] of each track.
 pub fn personal(catalog: &Catalog, events: &[Play], playlists: &[Vec<TrackId>]) -> Vec<Vec<(u32, f32)>> {
     let n = catalog.len();
-    let mut forth: HashMap<u32, HashMap<u32, f32>> = HashMap::new();
-    let mut add = |a: usize, b: usize, w: f32| {
-        if a != b {
-            *forth.entry(a as u32).or_default().entry(b as u32).or_insert(0.0) += w;
-        }
-    };
+    let mut forth: Vec<Vec<(u32, f32)>> = vec![Vec::new(); n];
     // The sessions of an imported history.
     let mut starts: Vec<(UnixMs, usize)> = events
         .iter()
@@ -517,7 +602,9 @@ pub fn personal(catalog: &Catalog, events: &[Play], playlists: &[Vec<TrackId>]) 
             session.clear();
         }
         for (k, &(_, s)) in session.iter().rev().take(3).enumerate() {
-            add(s, i, 0.5f32.powi(k as i32));
+            if s != i {
+                forth[s].push((i as u32, 0.5f32.powi(k as i32)));
+            }
         }
         session.push((ts, i));
     }
@@ -526,16 +613,16 @@ pub fn personal(catalog: &Catalog, events: &[Play], playlists: &[Vec<TrackId>]) 
         let at: Vec<usize> = list.iter().filter_map(|t| catalog.position(*t)).collect();
         for (k, &a) in at.iter().enumerate() {
             for (d, &b) in at.iter().skip(k + 1).take(3).enumerate() {
-                add(a, b, 0.5f32.powi(d as i32));
+                if a != b {
+                    forth[a].push((b as u32, 0.5f32.powi(d as i32)));
+                }
             }
         }
     }
-    let rows = symmetric(forth, TRACK_TOP);
-    let mut out = vec![Vec::new(); n];
-    for (a, row) in rows {
-        out[a as usize] = row;
+    for row in &mut forth {
+        collapse_row(row, |slot, w| *slot += w);
     }
-    out
+    symmetric_dense(forth, TRACK_TOP)
 }
 
 #[cfg(test)]

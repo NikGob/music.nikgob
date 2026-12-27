@@ -1,11 +1,11 @@
-//! Interactive MD3E confirmation dialog for local MCP / AI clients
-//! requesting access to the player (`POST /v1/mcp/pair`).
+//! Interactive MD3E confirmation dialogs for local MCP / AI clients:
+//! - Pairing requests (`POST /v1/mcp/pair`, [`ViewState::mcp_pair`]) with a
+//!   3-tier least-privilege scope selector (`Guest` / `Control` / `Owner`).
+//! - In-player destructive action approvals ([`ViewState::mcp_approvals`]) with
+//!   a safety cooldown before confirming destructive operations.
 //!
-//! Shown over the desktop shell whenever [`ViewState::mcp_pair`] is non-empty,
-//! letting the user inspect the client name, loopback origin, and expiry
-//! countdown, override the granted scope (`Owner` vs `Guest`), and either
-//! approve or deny the connection. Shared helpers also power the mobile
-//! bottom sheet in `crates/mobile/src/mcp_pair.rs`.
+//! Shared pairing helpers also power the mobile bottom sheet in
+//! `crates/mobile/src/mcp_pair.rs`.
 
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -13,13 +13,20 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use egui::{Align, Color32, Context, Galley, Id, Layout, Painter, Rect, Sense, Stroke, Ui, pos2, vec2};
 use nikgob_core::i18n::{
     Locale, mobile_in,
-    screens::{fmt_mcp_pair_expires_in, fmt_mcp_pair_source_in, screens_in},
+    screens::{
+        fmt_mcp_approval_more_in, fmt_mcp_pair_expires_in, fmt_mcp_pair_source_in, screens_in,
+    },
 };
-use nikgob_view::{Command, McpScope, PendingMcpClient, ViewState};
+use nikgob_view::{Command, McpScope, PendingMcpApproval, PendingMcpClient, ViewState};
 
 use crate::{
     Icon, Theme, TypeRole, TypeStyle,
-    components::{Button, ConnectedGroup, Dialog, Radii, Size, Style, paint, text_plain},
+    components::{
+        Button, ConnectedGroup, Dialog, Radii, Size, Style,
+        button::Colors,
+        dialog::{DESTRUCTIVE_COOLDOWN_S, cooldown_state},
+        paint, text_plain,
+    },
 };
 
 fn active_id_key() -> Id {
@@ -28,6 +35,14 @@ fn active_id_key() -> Id {
 
 fn closed_id_key() -> Id {
     Id::new("md3e-mcp-pair-closed-id")
+}
+
+fn active_approval_id_key() -> Id {
+    Id::new("md3e-mcp-approval-active-id")
+}
+
+fn closed_approval_id_key() -> Id {
+    Id::new("md3e-mcp-approval-closed-id")
 }
 
 /// Current wall-clock unix timestamp in milliseconds.
@@ -65,18 +80,45 @@ pub fn set_active(ctx: &Context, id: Option<&str>) {
     });
 }
 
-/// True while an MCP client approval dialog/sheet is currently open.
-pub fn is_open(ctx: &Context) -> bool {
-    ctx.data(|d| d.get_temp::<String>(active_id_key()).is_some())
+/// Records the currently visible destructive MCP approval id in `ctx`.
+fn set_active_approval(ctx: &Context, id: Option<&str>) {
+    ctx.data_mut(|d| match id {
+        Some(id) => {
+            d.insert_temp(active_approval_id_key(), id.to_owned());
+        }
+        None => {
+            d.remove::<String>(active_approval_id_key());
+        }
+    });
 }
 
-/// Dismisses the active MCP pairing dialog/sheet by denying its request.
-/// Returns `true` when an active prompt was closed.
+fn take_closed_approval_id(ctx: &Context) -> Option<String> {
+    ctx.data_mut(|d| d.remove_temp::<String>(closed_approval_id_key()))
+}
+
+/// True while an MCP pairing dialog/sheet or destructive action approval dialog
+/// is currently open.
+pub fn is_open(ctx: &Context) -> bool {
+    ctx.data(|d| {
+        d.get_temp::<String>(active_id_key()).is_some()
+            || d.get_temp::<String>(active_approval_id_key()).is_some()
+    })
+}
+
+/// Dismisses the active MCP pairing or destructive approval dialog/sheet by
+/// denying its request. Returns `true` when an active prompt was closed.
 pub fn close(ctx: &Context, out: &mut Vec<Command>) -> bool {
-    let id = ctx.data_mut(|d| d.remove_temp::<String>(active_id_key()));
-    if let Some(id) = id {
+    let pair_id = ctx.data_mut(|d| d.remove_temp::<String>(active_id_key()));
+    if let Some(id) = pair_id {
         ctx.data_mut(|d| d.insert_temp(closed_id_key(), id.clone()));
         out.push(Command::DenyMcpPair { id });
+        ctx.request_repaint();
+        return true;
+    }
+    let approval_id = ctx.data_mut(|d| d.remove_temp::<String>(active_approval_id_key()));
+    if let Some(id) = approval_id {
+        ctx.data_mut(|d| d.insert_temp(closed_approval_id_key(), id.clone()));
+        out.push(Command::DenyMcpAction { id });
         ctx.request_repaint();
         true
     } else {
@@ -270,36 +312,43 @@ pub fn show_details_for(
 
     ui.add_space(16.0);
 
-    // 2-way scope selector (Owner vs Guest) with equal-width connected buttons.
+    // 3-tier scope selector (Guest / Control / Owner) with equal-width connected buttons.
     ui.label(TypeRole::LabelLarge.style().rich_para(scr.mcp_pair_access, s.on_surface_variant));
-    if client.requested == McpScope::Owner {
+    let requested_note = match client.requested {
+        McpScope::Owner => Some(scr.mcp_pair_owner_requested),
+        McpScope::Control => Some(scr.mcp_pair_control_requested),
+        McpScope::Guest => None,
+    };
+    if let Some(note) = requested_note {
         ui.add_space(4.0);
         ui.add(
-            egui::Label::new(
-                TypeRole::BodySmall
-                    .style()
-                    .rich_para(scr.mcp_pair_owner_requested, s.on_surface_variant),
-            )
-            .wrap(),
+            egui::Label::new(TypeRole::BodySmall.style().rich_para(note, s.on_surface_variant))
+                .wrap(),
         );
     }
     ui.add_space(8.0);
-    let labels = [scr.mcp_scope_owner, scr.mcp_scope_guest];
+    let labels = [scr.mcp_scope_guest, scr.mcp_scope_control, scr.mcp_scope_owner];
     let selected = match *scope {
-        McpScope::Owner => 0,
-        McpScope::Guest => 1,
+        McpScope::Guest => 0,
+        McpScope::Control => 1,
+        McpScope::Owner => 2,
     };
-    let half_w = ((ui.available_width() - 2.0) * 0.5).max(80.0);
+    let third_w = ((ui.available_width() - 4.0) / 3.0).floor().max(72.0);
     if let Some(picked) = ConnectedGroup::new(("mcp-pair-scope", &client.id), &labels)
         .size(Size::S)
-        .equal_width(half_w)
+        .equal_width(third_w)
         .show(ui, selected)
     {
-        *scope = if picked == 0 { McpScope::Owner } else { McpScope::Guest };
+        *scope = match picked {
+            0 => McpScope::Guest,
+            1 => McpScope::Control,
+            _ => McpScope::Owner,
+        };
     }
     ui.add_space(8.0);
     let hint = match *scope {
         McpScope::Owner => scr.mcp_scope_owner_hint,
+        McpScope::Control => scr.mcp_scope_control_hint,
         McpScope::Guest => scr.mcp_scope_guest_hint,
     };
     ui.add(egui::Label::new(TypeRole::BodySmall.style().rich_para(hint, s.on_surface_variant)).wrap());
@@ -314,7 +363,234 @@ pub fn show_details_for(
     );
 }
 
-/// Presentation state for the Desktop MCP client confirmation dialog.
+fn action_icon(action: &str) -> Icon {
+    match action {
+        "trash" | "playlist_delete" | "playlist_remove" => Icon::Delete,
+        "retag" | "playlist_rename" => Icon::Edit,
+        _ => Icon::Error,
+    }
+}
+
+fn action_label<'a>(loc: Locale, action: &'a str) -> &'a str {
+    let scr = screens_in(loc);
+    match action {
+        "trash" => scr.mcp_action_trash,
+        "retag" => scr.mcp_action_retag,
+        "playlist_remove" => scr.mcp_action_playlist_remove,
+        "playlist_rename" => scr.mcp_action_playlist_rename,
+        "playlist_delete" => scr.mcp_action_playlist_delete,
+        other => other,
+    }
+}
+
+fn paint_expiry_pill(ui: &mut Ui, loc: Locale, rem_s: u64, avail_w: f32) {
+    let s = Theme::get(ui.ctx()).scheme;
+    let expires_text = fmt_mcp_pair_expires_in(loc, rem_s);
+    let max_expires_text = fmt_mcp_pair_expires_in(loc, countdown_sample_secs(rem_s));
+    let pill_style = TypeRole::LabelMedium.style();
+    let max_galley = text_plain(ui.painter(), &max_expires_text, pill_style, s.on_surface_variant);
+    let cur_galley = text_plain(ui.painter(), &expires_text, pill_style, s.on_surface_variant);
+    let icon_size = 14.0;
+    let icon_gap = 6.0;
+    let pad_x = 10.0;
+    let pill_h = (max_galley.size().y + 8.0).ceil().max(24.0);
+    let text_w = max_galley.size().x.max(cur_galley.size().x);
+    let pill_w = (pad_x * 2.0 + icon_size + icon_gap + text_w)
+        .ceil()
+        .min(avail_w);
+    let (pill_rect, _) = ui.allocate_exact_size(vec2(pill_w, pill_h), Sense::hover());
+    paint::container(
+        ui.painter(),
+        pill_rect,
+        Radii::all(pill_h * 0.5),
+        s.surface_container_high,
+        Stroke::NONE,
+    );
+    let icon_center = pos2(pill_rect.left() + pad_x + icon_size * 0.5, pill_rect.center().y);
+    Icon::HourglassEmpty
+        .widget(false, s.on_surface_variant, icon_size)
+        .paint_at(ui, Rect::from_center_size(icon_center, vec2(icon_size, icon_size)));
+    let text_pos = pos2(
+        pill_rect.left() + pad_x + icon_size + icon_gap,
+        pill_rect.center().y - cur_galley.size().y * 0.5,
+    );
+    ui.painter().galley(text_pos, cur_galley, s.on_surface_variant);
+}
+
+fn show_approval_details(
+    ui: &mut Ui,
+    approval: &PendingMcpApproval,
+    queue_len: usize,
+    loc: Locale,
+    now_ms: i64,
+) {
+    let theme = Theme::get(ui.ctx());
+    let s = theme.scheme;
+    let scr = screens_in(loc);
+    let rem_s = remaining_secs(approval.expires_unix_ms, now_ms);
+    if rem_s > 0 && ui.is_enabled() {
+        ui.ctx().request_repaint_after(Duration::from_millis(500));
+    }
+
+    ui.add(
+        egui::Label::new(
+            TypeRole::BodyMedium
+                .style()
+                .rich_para(scr.mcp_approval_subtitle, s.on_surface_variant),
+        )
+        .wrap(),
+    );
+    ui.add_space(14.0);
+
+    egui::Frame::NONE
+        .fill(s.surface_container)
+        .corner_radius(16)
+        .inner_margin(egui::Margin::symmetric(14, 12))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 0.0;
+
+            let avail_w = ui.available_width();
+            let name = quoted_client_name(loc, &approval.client_name);
+            let name_style = TypeRole::TitleMedium.emphasized();
+            if queue_len > 1 {
+                let counter = format!("1 / {queue_len}");
+                let counter_galley = text_plain(
+                    ui.painter(),
+                    &counter,
+                    TypeRole::LabelMedium.emphasized(),
+                    s.on_secondary_container,
+                );
+                let col_w = (counter_galley.size().x + 16.0).ceil().max(48.0);
+                let badge_h = (counter_galley.size().y + 6.0).ceil().max(24.0);
+                let gap = 10.0;
+                let name_w = (avail_w - col_w - gap).max(80.0);
+                let name_galley = wrap_text(ui.painter(), &name, name_style, s.on_surface, name_w);
+                let row_h = name_galley.size().y.max(badge_h);
+                let (row_rect, _) = ui.allocate_exact_size(vec2(avail_w, row_h), Sense::hover());
+                let name_y = if name_galley.rows.len() <= 1 {
+                    row_rect.top() + (row_h - name_galley.size().y).max(0.0) * 0.5
+                } else {
+                    row_rect.top()
+                };
+                ui.painter().galley(pos2(row_rect.left(), name_y), name_galley, s.on_surface);
+                let badge_rect = Rect::from_min_size(
+                    pos2(row_rect.right() - col_w, row_rect.top()),
+                    vec2(col_w, badge_h),
+                );
+                paint::container(
+                    ui.painter(),
+                    badge_rect,
+                    Radii::all(badge_h * 0.5),
+                    s.secondary_container,
+                    Stroke::NONE,
+                );
+                ui.painter().galley(
+                    badge_rect.center() - counter_galley.size() * 0.5,
+                    counter_galley,
+                    s.on_secondary_container,
+                );
+            } else {
+                let name_galley = wrap_text(ui.painter(), &name, name_style, s.on_surface, avail_w);
+                let (row_rect, _) =
+                    ui.allocate_exact_size(vec2(avail_w, name_galley.size().y), Sense::hover());
+                ui.painter().galley(row_rect.min, name_galley, s.on_surface);
+            }
+
+            ui.add_space(8.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+                let label = action_label(loc, &approval.action);
+                let (pill_bg, pill_fg) = if approval.reversible {
+                    (s.secondary_container, s.on_secondary_container)
+                } else {
+                    (s.error_container, s.on_error_container)
+                };
+                let pill_galley = text_plain(
+                    ui.painter(),
+                    label,
+                    TypeRole::LabelMedium.emphasized(),
+                    pill_fg,
+                );
+                let pill_h = (pill_galley.size().y + 8.0).ceil().max(24.0);
+                let pill_w = (pill_galley.size().x + 20.0).ceil().min(avail_w);
+                let (pill_rect, _) = ui.allocate_exact_size(vec2(pill_w, pill_h), Sense::hover());
+                paint::container(
+                    ui.painter(),
+                    pill_rect,
+                    Radii::all(pill_h * 0.5),
+                    pill_bg,
+                    Stroke::NONE,
+                );
+                ui.painter().galley(
+                    pill_rect.center() - pill_galley.size() * 0.5,
+                    pill_galley,
+                    pill_fg,
+                );
+                paint_expiry_pill(ui, loc, rem_s, avail_w);
+            });
+
+            if !approval.summary.trim().is_empty() {
+                ui.add_space(10.0);
+                ui.add(
+                    egui::Label::new(
+                        TypeRole::BodyMedium
+                            .style()
+                            .rich_para(approval.summary.trim(), s.on_surface),
+                    )
+                    .wrap(),
+                );
+            }
+
+            if !approval.items_preview.is_empty() {
+                ui.add_space(10.0);
+                egui::Frame::NONE
+                    .fill(s.surface_container_low)
+                    .corner_radius(12)
+                    .inner_margin(egui::Margin::symmetric(10, 8))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.spacing_mut().item_spacing.y = 4.0;
+                        for item in &approval.items_preview {
+                            ui.add(
+                                egui::Label::new(
+                                    TypeRole::BodySmall
+                                        .style()
+                                        .rich_para(format!("• {item}"), s.on_surface_variant),
+                                )
+                                .wrap(),
+                            );
+                        }
+                        if let Some(extra) = approval
+                            .affected
+                            .checked_sub(approval.items_preview.len())
+                            .filter(|&n| n > 0)
+                        {
+                            ui.add(
+                                egui::Label::new(
+                                    TypeRole::LabelSmall.style().rich_para(
+                                        fmt_mcp_approval_more_in(loc, extra),
+                                        s.outline,
+                                    ),
+                                )
+                                .wrap(),
+                            );
+                        }
+                    });
+            }
+
+            ui.add_space(10.0);
+            let (rev_text, rev_col, rev_style) = if approval.reversible {
+                (scr.mcp_approval_reversible, s.on_surface_variant, TypeRole::BodySmall.style())
+            } else {
+                (scr.mcp_approval_irreversible, s.error, TypeRole::LabelMedium.emphasized())
+            };
+            ui.add(egui::Label::new(rev_style.rich_para(rev_text, rev_col)).wrap());
+        });
+}
+
+/// Presentation state for the Desktop MCP pairing and destructive action
+/// approval dialogs.
 #[derive(Default)]
 pub struct McpPairDialog {
     active_id: Option<String>,
@@ -322,6 +598,10 @@ pub struct McpPairDialog {
     scope: McpScope,
     /// Keeps the last shown client around briefly for the dialog's exit fade.
     last_shown: Option<PendingMcpClient>,
+    approval_active_id: Option<String>,
+    approval_answered_id: Option<String>,
+    approval_opened_at: Option<f64>,
+    approval_last_shown: Option<PendingMcpApproval>,
 }
 
 impl McpPairDialog {
@@ -357,76 +637,204 @@ impl McpPairDialog {
         let mut open = live_client.is_some();
         set_active(ctx, live_client.map(|c| c.id.as_str()));
 
-        let Some(shown) = live_client.cloned().or_else(|| self.last_shown.clone()) else {
+        let pair_visible = if let Some(shown) = live_client.cloned().or_else(|| self.last_shown.clone()) {
+            let loc = state.prefs.resolved_locale();
+            let scr = screens_in(loc);
+            let queue_len = state.mcp_pair.len();
+            let screen = ctx.content_rect();
+            let avail_h = (screen.height() - crate::ime_bottom(ctx)).max(200.0);
+            let max_body_h = (avail_h - 240.0).max(80.0);
+            let mut approve = false;
+            let mut deny = false;
+
+            let res = Dialog::new("md3e-mcp-pair-dialog", scr.mcp_pair_title)
+                .icon(Icon::AutoAwesome)
+                .max_width(440.0)
+                .show_with(ctx, &mut open, |ui| {
+                    if live_client.is_none() {
+                        ui.disable();
+                    }
+                    ui.add_space(12.0);
+                    egui::ScrollArea::vertical()
+                        .id_salt(("md3e-mcp-pair-scroll", &shown.id))
+                        .min_scrolled_height(max_body_h)
+                        .max_height(max_body_h)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            show_details_for(ui, &shown, queue_len, loc, &mut self.scope, now_ms, false);
+                        });
+                    ui.add_space(20.0);
+                    let row = vec2(ui.available_width(), Size::S.height());
+                    ui.allocate_ui_with_layout(row, Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        approve = ui
+                            .add(
+                                Button::new(scr.mcp_pair_allow)
+                                    .style(Style::Filled)
+                                    .size(Size::S)
+                                    .emphasized(true)
+                                    .id_salt(("mcp-pair-allow", &shown.id)),
+                            )
+                            .clicked();
+                        deny = ui
+                            .add(
+                                Button::new(scr.mcp_pair_deny)
+                                    .style(Style::Text)
+                                    .size(Size::S)
+                                    .id_salt(("mcp-pair-deny", &shown.id)),
+                            )
+                            .clicked();
+                    });
+                });
+
+            if !open && !Dialog::is_animating(ctx, "md3e-mcp-pair-dialog") && head.is_none() {
+                self.last_shown = None;
+            }
+
+            if let Some(client) = live_client {
+                if approve {
+                    self.answered_id = Some(client.id.clone());
+                    set_active(ctx, None);
+                    out.push(Command::ApproveMcpPair {
+                        id: client.id.clone(),
+                        scope: self.scope,
+                    });
+                } else if deny || res.dismissed {
+                    self.answered_id = Some(client.id.clone());
+                    set_active(ctx, None);
+                    out.push(Command::DenyMcpPair { id: client.id.clone() });
+                }
+            }
+            live_client.is_some()
+        } else {
+            false
+        };
+
+        if pair_visible {
+            set_active_approval(ctx, None);
+            return;
+        }
+
+        self.show_approval_at(ctx, state, now_ms, out);
+    }
+
+    fn show_approval_at(
+        &mut self,
+        ctx: &Context,
+        state: &ViewState,
+        now_ms: i64,
+        out: &mut Vec<Command>,
+    ) {
+        let now_s = ctx.input(|i| i.time);
+        let head = state.mcp_approvals.first();
+        if let Some(approval) = head {
+            if self.approval_active_id.as_deref() != Some(approval.id.as_str()) {
+                self.approval_active_id = Some(approval.id.clone());
+                self.approval_answered_id = None;
+                self.approval_opened_at = Some(now_s);
+            }
+            if take_closed_approval_id(ctx).as_deref() == Some(approval.id.as_str()) {
+                self.approval_answered_id = Some(approval.id.clone());
+            }
+            self.approval_last_shown = Some(approval.clone());
+        } else {
+            let _ = take_closed_approval_id(ctx);
+            self.approval_active_id = None;
+            self.approval_answered_id = None;
+            self.approval_opened_at = None;
+        }
+
+        let live = head.filter(|a| self.approval_answered_id.as_deref() != Some(a.id.as_str()));
+        let mut open = live.is_some();
+        set_active_approval(ctx, live.map(|a| a.id.as_str()));
+
+        let Some(shown) = live.cloned().or_else(|| self.approval_last_shown.clone()) else {
             return;
         };
 
         let loc = state.prefs.resolved_locale();
         let scr = screens_in(loc);
-        let queue_len = state.mcp_pair.len();
+        let s = Theme::get(ctx).scheme;
+        let queue_len = state.mcp_approvals.len();
         let screen = ctx.content_rect();
         let avail_h = (screen.height() - crate::ime_bottom(ctx)).max(200.0);
         let max_body_h = (avail_h - 240.0).max(80.0);
+        let elapsed = self
+            .approval_opened_at
+            .map_or(0.0, |opened| (now_s - opened).max(0.0) as f32);
+        let (rem_cd, approve_label) =
+            cooldown_state(scr.mcp_approval_approve, DESTRUCTIVE_COOLDOWN_S, elapsed);
+        let approve_ready = live.is_some() && rem_cd <= 0.0;
+        if live.is_some() && rem_cd > 0.0 {
+            ctx.request_repaint_after(Duration::from_secs_f32(rem_cd.clamp(0.016, 0.1)));
+        }
+
         let mut approve = false;
         let mut deny = false;
-
-        let res = Dialog::new("md3e-mcp-pair-dialog", scr.mcp_pair_title)
-            .icon(Icon::AutoAwesome)
-            .max_width(440.0)
+        let res = Dialog::new("md3e-mcp-approval-dialog", scr.mcp_approval_title)
+            .icon(action_icon(&shown.action))
+            .max_width(460.0)
             .show_with(ctx, &mut open, |ui| {
-                if live_client.is_none() {
+                if live.is_none() {
                     ui.disable();
                 }
                 ui.add_space(12.0);
                 egui::ScrollArea::vertical()
-                    .id_salt(("md3e-mcp-pair-scroll", &shown.id))
+                    .id_salt(("md3e-mcp-approval-scroll", &shown.id))
                     .min_scrolled_height(max_body_h)
                     .max_height(max_body_h)
                     .auto_shrink([false, true])
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
-                        show_details_for(ui, &shown, queue_len, loc, &mut self.scope, now_ms, false);
+                        show_approval_details(ui, &shown, queue_len, loc, now_ms);
                     });
                 ui.add_space(20.0);
                 let row = vec2(ui.available_width(), Size::S.height());
                 ui.allocate_ui_with_layout(row, Layout::right_to_left(Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
-                    approve = ui
-                        .add(
-                            Button::new(scr.mcp_pair_allow)
-                                .style(Style::Filled)
-                                .size(Size::S)
-                                .emphasized(true)
-                                .id_salt(("mcp-pair-allow", &shown.id)),
-                        )
-                        .clicked();
+                    let mut approve_btn = Button::new(&approve_label)
+                        .style(Style::Filled)
+                        .size(Size::S)
+                        .emphasized(true)
+                        .enabled(approve_ready)
+                        .id_salt(("mcp-approval-approve", &shown.id));
+                    if !shown.reversible && approve_ready {
+                        approve_btn = approve_btn.colors(Colors {
+                            container: s.error,
+                            content: s.on_error,
+                            border: Color32::TRANSPARENT,
+                        });
+                    }
+                    approve = ui.add(approve_btn).clicked() && approve_ready;
                     deny = ui
                         .add(
                             Button::new(scr.mcp_pair_deny)
                                 .style(Style::Text)
                                 .size(Size::S)
-                                .id_salt(("mcp-pair-deny", &shown.id)),
+                                .id_salt(("mcp-approval-deny", &shown.id)),
                         )
                         .clicked();
                 });
             });
 
-        if !open && !Dialog::is_animating(ctx, "md3e-mcp-pair-dialog") && head.is_none() {
-            self.last_shown = None;
+        if !open && !Dialog::is_animating(ctx, "md3e-mcp-approval-dialog") && head.is_none() {
+            self.approval_last_shown = None;
         }
 
-        if let Some(client) = live_client {
+        if let Some(approval) = live {
             if approve {
-                self.answered_id = Some(client.id.clone());
-                set_active(ctx, None);
-                out.push(Command::ApproveMcpPair {
-                    id: client.id.clone(),
-                    scope: self.scope,
+                self.approval_answered_id = Some(approval.id.clone());
+                set_active_approval(ctx, None);
+                out.push(Command::ApproveMcpAction {
+                    id: approval.id.clone(),
                 });
             } else if deny || res.dismissed {
-                self.answered_id = Some(client.id.clone());
-                set_active(ctx, None);
-                out.push(Command::DenyMcpPair { id: client.id.clone() });
+                self.approval_answered_id = Some(approval.id.clone());
+                set_active_approval(ctx, None);
+                out.push(Command::DenyMcpAction {
+                    id: approval.id.clone(),
+                });
             }
         }
     }
@@ -695,6 +1103,128 @@ mod tests {
         assert!(!is_open(&ctx));
         let (_, out) = step(vec![], &state);
         assert!(out.is_empty());
+        assert!(!is_open(&ctx));
+    }
+
+    #[test]
+    fn three_tier_scope_supports_control_tier_and_requested_note() {
+        let ctx = test_context();
+        let mut dlg = McpPairDialog::default();
+        let mut state = ViewState::default();
+        state.prefs.language = nikgob_core::i18n::LangPref::Ru;
+        state.mcp_pair.push(pending("ctrl1", "Claude Code", McpScope::Control, 70_000));
+        let scr = screens_in(Locale::Ru);
+
+        let mut time = 0.0;
+        let mut step = |dlg: &mut McpPairDialog, events: Vec<Event>, st: &ViewState| {
+            time += 0.2;
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1000.0, 700.0))),
+                time: Some(time),
+                events,
+                ..Default::default()
+            };
+            let mut out = Vec::new();
+            let mut rendered = ctx.run_ui(input, |ui| dlg.show_at(ui.ctx(), st, 10_000, &mut out));
+            rendered.textures_delta.clear();
+            (rendered.shapes, out)
+        };
+
+        let mut shapes = Vec::new();
+        for _ in 0..3 {
+            let (s, out) = step(&mut dlg, vec![], &state);
+            assert!(out.is_empty());
+            shapes = s;
+        }
+        assert_eq!(dlg.scope, McpScope::Guest);
+        assert!(text_center(&shapes, scr.mcp_pair_control_requested).is_some());
+
+        let ctrl_pos = text_center(&shapes, scr.mcp_scope_control).expect("Control tier button");
+        let (shapes, out) = step(&mut dlg, click_events(ctrl_pos), &state);
+        assert!(out.is_empty());
+        assert_eq!(dlg.scope, McpScope::Control);
+
+        let allow_pos = text_center(&shapes, scr.mcp_pair_allow).expect("Allow button");
+        let (_, out) = step(&mut dlg, click_events(allow_pos), &state);
+        assert_eq!(
+            out,
+            [Command::ApproveMcpPair {
+                id: "ctrl1".into(),
+                scope: McpScope::Control,
+            }]
+        );
+    }
+
+    #[test]
+    fn destructive_approval_enforces_cooldown_and_dismisses_cleanly() {
+        let ctx = test_context();
+        let mut dlg = McpPairDialog::default();
+        let mut state = ViewState::default();
+        state.prefs.language = nikgob_core::i18n::LangPref::En;
+        state.mcp_approvals.push(PendingMcpApproval {
+            id: "ap_1".into(),
+            client_name: "MCP: Claude Desktop".into(),
+            action: "trash".into(),
+            summary: "Move 3 tracks to Trash".into(),
+            affected: 3,
+            items_preview: vec!["Kino — Gruppa Krovi".into(), "Ado — Show".into()],
+            reversible: true,
+            expires_unix_ms: 70_000,
+        });
+
+        let mut step_at = |t: f64, size: egui::Vec2, events: Vec<Event>, st: &ViewState| {
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+                time: Some(t),
+                events,
+                ..Default::default()
+            };
+            let mut out = Vec::new();
+            let mut rendered = ctx.run_ui(input, |ui| dlg.show_at(ui.ctx(), st, 10_000, &mut out));
+            rendered.textures_delta.clear();
+            (rendered.shapes, out)
+        };
+
+        // Initial frames: cooldown active ("Approve (2)"), early click does not emit.
+        let _ = step_at(10.0, vec2(900.0, 700.0), vec![], &state);
+        let _ = step_at(10.1, vec2(900.0, 700.0), vec![], &state);
+        let (shapes, out) = step_at(10.2, vec2(900.0, 700.0), vec![], &state);
+        assert!(out.is_empty());
+        assert!(is_open(&ctx));
+        assert!(text_center(&shapes, "and 1 more").is_some());
+        let early_pos = text_center(&shapes, "Approve (2)").expect("Cooldown Approve label");
+        let (_, early_out) = step_at(10.3, vec2(900.0, 700.0), click_events(early_pos), &state);
+        assert!(early_out.is_empty(), "cooldown must block early approve: {early_out:?}");
+
+        // After >= 2.0 s cooldown, Approve is enabled and emits ApproveMcpAction.
+        let (shapes_ready, _) = step_at(12.2, vec2(600.0, 360.0), vec![], &state);
+        let approve_rect = text_rect(&shapes_ready, "Approve").expect("Ready Approve button");
+        let deny_rect = text_rect(&shapes_ready, "Deny").expect("Deny button on short viewport");
+        assert!(approve_rect.bottom() <= 360.0 && deny_rect.bottom() <= 360.0);
+        let (_, approved_out) =
+            step_at(12.3, vec2(600.0, 360.0), click_events(approve_rect.center()), &state);
+        assert_eq!(approved_out, [Command::ApproveMcpAction { id: "ap_1".into() }]);
+        assert!(!is_open(&ctx));
+
+        // Second approval denied cleanly via Escape / external close().
+        state.mcp_approvals = vec![PendingMcpApproval {
+            id: "ap_2".into(),
+            client_name: "MCP: Cursor".into(),
+            action: "playlist_delete".into(),
+            summary: "Delete playlist Mix".into(),
+            affected: 1,
+            items_preview: vec!["Mix".into()],
+            reversible: false,
+            expires_unix_ms: 80_000,
+        }];
+        let _ = step_at(13.0, vec2(900.0, 700.0), vec![], &state);
+        let _ = step_at(13.1, vec2(900.0, 700.0), vec![], &state);
+        assert!(is_open(&ctx));
+        let mut back_out = Vec::new();
+        assert!(close(&ctx, &mut back_out));
+        assert_eq!(back_out, [Command::DenyMcpAction { id: "ap_2".into() }]);
+        let (_, dup_out) = step_at(13.2, vec2(900.0, 700.0), vec![], &state);
+        assert!(dup_out.is_empty());
         assert!(!is_open(&ctx));
     }
 }

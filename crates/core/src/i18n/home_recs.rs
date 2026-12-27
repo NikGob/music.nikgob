@@ -66,7 +66,7 @@ pub static RU: HomeRecsStrings = HomeRecsStrings {
     my_wave: "Моя волна",
     listen_again: "Слушать снова",
     discover: "Новое для тебя",
-    mixes_for_you: "В ротации",
+    mixes_for_you: "Для тебя",
     of_day: "Подборки дня",
     your_mix: "Твой микс",
     daily_mix: "Микс дня",

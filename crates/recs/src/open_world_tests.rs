@@ -46,8 +46,10 @@ fn pool_of(model: &UserModel, n: usize) -> Vec<OpenCandidate> {
 }
 
 /// The wave's library songs are ranked by the user model, by the
-/// weights it was handed: weights that care for liked songs play those
-/// first, weights against them play none of them.
+/// weights it was handed: positive `liked` weights play liked songs first,
+/// the default sign-guard clamps negative `liked` drift to `0.0` so noisy
+/// history cannot purge favorites, and turning `guard_liked` off explicitly
+/// honors negative weights.
 #[test]
 fn the_library_is_ranked_by_the_model() {
     let model = listener();
@@ -57,16 +59,42 @@ fn the_library_is_ranked_by_the_model() {
     let (ok, no) = (|_: usize| true, |_: usize| false);
     let none = |_: &StreamTrack| Vec::new();
     let familiar = WaveFilter { novelty: 0.0, ..WaveFilter::default() };
-    for (w, want) in [(50.0, true), (-50.0, false)] {
-        let weights = caring_for(&model, "liked", w);
-        let ctx = WaveContext { model: &model, ok: &ok, genre: None, background: &no, artist_tracks: &none, index: None, learned: Some(&weights) };
-        let next = next_ranked(&ctx, &[], &familiar, &Session::default(), 8, &HashSet::new(), true, WaveTurn::default());
-        assert_eq!(next.picks.len(), 8);
-        for p in &next.picks {
-            let Item::Track(id) = p.item else { panic!("a library pick") };
-            let i = model.position(id).unwrap();
-            assert_eq!(model.tracks[i].liked(model.now()), want, "{w}");
-        }
+
+    let weights_pos = caring_for(&model, "liked", 50.0);
+    let ctx_pos = WaveContext { model: &model, ok: &ok, genre: None, background: &no, artist_tracks: &none, index: None, learned: Some(&weights_pos) };
+    let next_pos = next_ranked(&ctx_pos, &[], &familiar, &Session::default(), 8, &HashSet::new(), true, WaveTurn::default());
+    assert_eq!(next_pos.picks.len(), 8);
+    for p in &next_pos.picks {
+        let Item::Track(id) = p.item else { panic!("a library pick") };
+        let i = model.position(id).unwrap();
+        assert!(model.tracks[i].liked(model.now()), "positive w[liked] selects liked tracks");
+    }
+
+    let weights_neg = caring_for(&model, "liked", -50.0);
+    let ctx_neg = WaveContext { model: &model, ok: &ok, genre: None, background: &no, artist_tracks: &none, index: None, learned: Some(&weights_neg) };
+    let guarded = next_ranked(&ctx_neg, &[], &familiar, &Session::default(), 8, &HashSet::new(), true, WaveTurn::default());
+    assert_eq!(guarded.picks.len(), 8);
+    assert!(
+        guarded.picks.iter().any(|p| matches!(p.item, Item::Track(id) if model.tracks[model.position(id).unwrap()].liked(model.now()))),
+        "default guard_liked clamps negative w[liked] instead of purging liked tracks"
+    );
+
+    let unguarded = next_with(
+        &ctx_neg,
+        &[],
+        &familiar,
+        &Session::default(),
+        8,
+        &HashSet::new(),
+        true,
+        WaveTurn::default(),
+        WaveTuning { guard_liked: false, ..WaveTuning::DEFAULT },
+    );
+    assert_eq!(unguarded.picks.len(), 8);
+    for p in &unguarded.picks {
+        let Item::Track(id) = p.item else { panic!("a library pick") };
+        let i = model.position(id).unwrap();
+        assert!(!model.tracks[i].liked(model.now()), "unguarded negative w[liked] avoids liked tracks");
     }
 }
 
@@ -84,12 +112,12 @@ fn a_wave_ranks_by_the_weights_learnt_since() {
         radio.attune(Session::default(), Some(caring_for(&model, "liked", w)));
         radio.extend_wave(&ctx, &[], 6, 1)
     };
-    let against = picks(-50.0);
-    assert!(!against.is_empty());
+    let favored = picks(50.0);
+    assert!(!favored.is_empty());
     if model_ranking() {
-        assert!(against.iter().all(|p| matches!(p.item, Item::Track(id) if !model.tracks[model.position(id).unwrap()].liked(model.now()))));
+        assert!(favored.iter().all(|p| matches!(p.item, Item::Track(id) if model.tracks[model.position(id).unwrap()].liked(model.now()))));
     } else {
-        assert_eq!(against, picks(50.0));
+        assert_eq!(favored, picks(0.0));
     }
 }
 
@@ -742,4 +770,286 @@ fn preview_near_dislike_is_skipped_and_after_skip_stabilizes_on_familiar() {
     let after = next_ranked(&ctx, &pool, &more, &Session::default(), 3, &HashSet::new(), false, WaveTurn { after_skip: true, ..WaveTurn::default() });
     assert!(!after.picks[0].new, "after a skip, slot 0 stabilizes on a familiar song");
     assert_eq!(after.picks.iter().filter(|x| x.new).count(), plain.picks.iter().filter(|x| x.new).count(), "batch novelty share is preserved");
+}
+
+/// Poisoned learned weights (inverted `skip_push`, negative `aff_long` /
+/// `sound`, positive `recent3h` / `interlude`) are sanitized inside
+/// [`LibStepper`] so a skipped song always repels nearby sounds rather than
+/// pulling them in.
+#[test]
+fn model_ranking_guards_poisoned_weights() {
+    use crate::model::ModelInput;
+    use crate::taste::{Catalog, TasteInput};
+    use crate::test_util::{info, line, tid};
+    let cat = Catalog::new((0..4u128).map(|i| info(i, &[i as u32], Some(i)).with_duration(Some(200_000))));
+    let mut idx = VectorIndex::new();
+    // Track 0 is skipped at x=0; track 1 sits right next to it (x=0.05);
+    // track 2 sits far away (x=6.0); track 3 anchors scale.
+    idx.insert(tid(0), line(0.0));
+    idx.insert(tid(1), line(0.05));
+    idx.insert(tid(2), line(6.0));
+    idx.insert(tid(3), line(12.0));
+    let now = 20_000 * crate::taste::DAY_MS;
+    let m = UserModel::build(&cat, &TasteInput::default(), ModelInput { index: &idx, types: None, weights: None, graph: None }, now);
+    let mut session = Session::default();
+    session.start(tid(0), now - 60_000, EventContext::Radio, Some(EventOrigin::Radio));
+    session.end_at(tid(0), Ended::Early, 8_000, Some(200_000), None);
+    let mut poisoned = m.weights;
+    poisoned.next.w = [0.0; F];
+    poisoned.next.w[F_SKIP_PUSH] = -20.0;
+    poisoned.next.w[F_AFF_LONG] = -10.0;
+    poisoned.next.w[F_SOUND] = -10.0;
+    poisoned.next.w[F_RECENT3H] = 20.0;
+    poisoned.next.w[F_INTERLUDE] = 20.0;
+    let picks = by_model(&m, Some(&poisoned), &session, 1, WaveTurn::default());
+    assert_eq!(picks.len(), 1);
+    assert_ne!(picks[0], 1, "inverted skip_push must never pull the twin of a skipped song to rank 0");
+}
+
+/// Smooth cross-call and intra-batch artist fatigue inside [`LibStepper`]
+/// breaks artist ping-pong on the model path just as on the pull path.
+#[test]
+fn model_ranking_intra_batch_artist_fatigue_breaks_ping_pong() {
+    let model = listener();
+    let picks = by_model(&model, None, &Session::default(), 12, WaveTurn::default());
+    assert_eq!(picks.len(), 12);
+    let distinct: HashSet<Option<ArtistId>> = picks.iter().map(|&i| model.main_artist_at(i)).collect();
+    assert!(distinct.len() >= 7, "expected broad intra-batch artist spread on model path, got {} of 12", distinct.len());
+    // Heavily loaded top artist in `recent_artists` yields even when outside
+    // the immediate `artist_window`.
+    let top = model.main_artist_at(picks[0]).expect("an artist");
+    let top_label = ArtistKey::of_track(&model, picks[0]).label(String::new);
+    let recent = vec![
+        top_label.clone(),
+        "other-1".to_owned(),
+        top_label.clone(),
+        "other-2".to_owned(),
+        top_label.clone(),
+        "other-3".to_owned(),
+        top_label.clone(),
+        "filler-a".to_owned(),
+        "filler-b".to_owned(),
+    ];
+    let next = by_model(&model, None, &Session::default(), 1, WaveTurn { recent_artists: &recent, ..WaveTurn::default() });
+    assert_ne!(model.main_artist_at(next[0]), Some(top), "fatigued artist should yield on model path");
+}
+
+/// `Character::Background` adopts behavioral passive listening once the user
+/// has passive sessions (allowing sung tracks they genuinely play passively)
+/// and falls back to acoustic/wordless rules on cold start.
+#[test]
+fn behavioral_background_filter_accepts_sung_passive_tracks() {
+    use crate::model::ModelInput;
+    use crate::songtype::{SongType, SongTypes, Voice};
+    use crate::taste::{Catalog, DAY_MS, Play, TasteInput};
+    use crate::test_util::{info, line, tid};
+    use nikgob_core::model::EventType;
+
+    let n = 20usize;
+    let cat = Catalog::new((0..n as u128).map(|i| info(i, &[(i / 4) as u32], Some(i / 4)).with_duration(Some(200_000))));
+    let mut idx = VectorIndex::new();
+    let mut types = SongTypes::default();
+    for i in 0..n {
+        idx.insert(tid(i as u128), line(if i < 10 { i as f32 * 0.05 } else { 10.0 + i as f32 * 0.05 }));
+        types.by_track.insert(tid(i as u128), SongType { voice: Voice::Sung, ..SongType::default() });
+    }
+    let t0 = 20_000 * DAY_MS - 40 * DAY_MS;
+    let mut events = Vec::new();
+    let mut at = t0;
+    for s in 0..18 {
+        let passive = s % 3 == 0;
+        let len = if passive { 16 } else { 6 };
+        for k in 0..len {
+            let track_i = if passive { k % 8 } else { 10 + (k % 8) };
+            let ts = at + k as i64 * 200_000;
+            let origin = if passive && k > 0 { EventOrigin::Autoplay } else { EventOrigin::Manual };
+            events.push(Play { origin: Some(origin), ..Play::new(tid(track_i as u128), ts, EventType::Start, Some(0)) });
+            let skip = !passive && k % 2 == 1;
+            let (kind, pos) = if skip { (EventType::Skip, 10_000) } else { (EventType::Complete, 200_000) };
+            events.push(Play {
+                attention: Some(if passive { 1.0 } else { 0.1 }),
+                ..Play::new(tid(track_i as u128), ts + i64::from(pos), kind, Some(pos))
+            });
+        }
+        at += 2 * DAY_MS;
+    }
+    let now = at + HOUR_MS;
+    let model = UserModel::build(&cat, &TasteInput { events, ..TasteInput::default() }, ModelInput { index: &idx, types: Some(&types), weights: None, graph: None }, now);
+    assert!(model.has_behavioral_background());
+    let (ok, no) = (|_: usize| true, |_: usize| false);
+    let none = |_: &StreamTrack| Vec::new();
+    let ctx = WaveContext { model: &model, ok: &ok, genre: None, background: &no, artist_tracks: &none, index: Some(&idx), learned: None };
+    let bg_filter = WaveFilter { novelty: 0.0, character: Character::Background, scene: Scene::All };
+    assert!(fits_filter(&ctx, &bg_filter, 0), "passive sung track must fit Character::Background");
+    assert!(!fits_filter(&ctx, &bg_filter, 15), "active-only sung track must stay out of Character::Background");
+}
+
+/// CR-02: `Character::Background` validates external audio previews in both
+/// `next` and `still_fits`, rejecting loud/aggressive or cold-start vocal
+/// previews while keeping calm instrumental previews.
+#[test]
+fn background_character_validates_audio_previews() {
+    use crate::model::ModelInput;
+    use crate::songtype::{Lang, SongType, SongTypes, Voice};
+    use crate::taste::{Catalog, DAY_MS, TasteInput};
+    use crate::test_util::{info, tid};
+
+    let cat = Catalog::new((0..6u128).map(|i| info(i, &[i as u32], Some(i)).with_duration(Some(200_000))));
+    let mut idx = VectorIndex::new();
+    let mut types = SongTypes::default();
+    let calm_vec: Vector = {
+        let mut v = [0.0f32; crate::analysis::DIM];
+        for f in crate::mood::ENERGY_FEATURES {
+            v[f] = -0.4;
+        }
+        v[crate::mood::LOUDNESS] = 0.25;
+        v
+    };
+    let loud_vec: Vector = {
+        let mut v = [0.0f32; crate::analysis::DIM];
+        for f in crate::mood::ENERGY_FEATURES {
+            v[f] = 1.5;
+        }
+        v[crate::mood::LOUDNESS] = 0.92;
+        v
+    };
+    for i in 0..6u128 {
+        idx.insert(tid(i), if i < 3 { calm_vec } else { loud_vec });
+        types.by_track.insert(tid(i), SongType { voice: if i < 3 { Voice::Instrumental } else { Voice::Sung }, ..SongType::default() });
+    }
+    let now = 20_000 * DAY_MS;
+    let model = UserModel::build(&cat, &TasteInput::default(), ModelInput { index: &idx, types: Some(&types), weights: None, graph: None }, now);
+    let (ok, basic) = (|_: usize| true, |i: usize| i < 3);
+    let none = |_: &StreamTrack| Vec::new();
+    let ctx = WaveContext { model: &model, ok: &ok, genre: None, background: &basic, artist_tracks: &none, index: Some(&idx), learned: None };
+    let bg_filter = WaveFilter { novelty: 1.0, character: Character::Background, scene: Scene::All };
+
+    let mk = |id: &str, vec: Option<Vector>, lane: Option<LaneKey>| {
+        let mut track = StreamTrack::new(RemoteId::new(Service::Youtube, id), id);
+        track.artists.push(ArtistRef::new(None, format!("Art {id}")));
+        OpenCandidate { key: crate::stream_song_key(&track), track, vector: vec, embedding: None, lane, near: vec![0, 1], weight: 1.0 }
+    };
+    let loud_cand = mk("loud", Some(loud_vec), Some(LaneKey::Instrumental));
+    let vocal_unheard = mk("vocal_blind", None, Some(LaneKey::Sung(Lang::English)));
+    let calm_cand = mk("calm", Some(calm_vec), Some(LaneKey::Instrumental));
+
+    assert!(!still_fits(&ctx, &bg_filter, &loud_cand), "loud preview must fail still_fits for Character::Background");
+    assert!(still_fits(&ctx, &bg_filter, &calm_cand), "calm instrumental preview must pass still_fits");
+
+    let picked = next_ranked(&ctx, &[loud_cand, vocal_unheard, calm_cand.clone()], &bg_filter, &Session::default(), 3, &HashSet::new(), false, WaveTurn::default());
+    assert_eq!(picked.picks.len(), 1);
+    assert_eq!(picked.picks[0].item, Item::Stream(calm_cand.track.id));
+}
+
+/// CR-03: `fits_filter` for `Character::Background` transitions smoothly
+/// without a cliff at `BG_MIN_BEHAVIORAL_TRACKS` (4 vs 5): a user with 3
+/// passive sung tracks already sees those tracks admitted alongside unheard
+/// metadata-matched background tracks.
+#[test]
+fn background_filter_has_no_cliff_below_five_behavioral_tracks() {
+    use crate::model::ModelInput;
+    use crate::songtype::{SongType, SongTypes, Voice};
+    use crate::taste::{Catalog, DAY_MS, Play, TasteInput};
+    use crate::test_util::{info, line, tid};
+    use nikgob_core::model::EventType;
+
+    // Only 3 distinct passive sung tracks (below BG_MIN_BEHAVIORAL_TRACKS = 5),
+    // plus an unheard lo-fi/metadata track at index 10.
+    let n = 12usize;
+    let cat = Catalog::new((0..n as u128).map(|i| info(i, &[i as u32], Some(i)).with_duration(Some(200_000))));
+    let mut idx = VectorIndex::new();
+    let mut types = SongTypes::default();
+    for i in 0..n {
+        idx.insert(tid(i as u128), line(i as f32 * 5.0));
+        types.by_track.insert(tid(i as u128), SongType { voice: if i == 10 { Voice::Instrumental } else { Voice::Sung }, ..SongType::default() });
+    }
+    let t0 = 20_000 * DAY_MS - 30 * DAY_MS;
+    let mut events = Vec::new();
+    let mut at = t0;
+    for s in 0..12 {
+        let passive = s % 3 == 0;
+        let len = if passive { 12 } else { 6 };
+        for k in 0..len {
+            let track_i = if passive { k % 3 } else { 4 + (k % 5) };
+            let ts = at + k as i64 * 200_000;
+            let origin = if passive && k > 0 { EventOrigin::Autoplay } else { EventOrigin::Manual };
+            events.push(Play { origin: Some(origin), ..Play::new(tid(track_i as u128), ts, EventType::Start, Some(0)) });
+            let skip = !passive && k % 2 == 1;
+            let (kind, pos) = if skip { (EventType::Skip, 10_000) } else { (EventType::Complete, 200_000) };
+            events.push(Play {
+                attention: Some(if passive { 1.0 } else { 0.1 }),
+                ..Play::new(tid(track_i as u128), ts + i64::from(pos), kind, Some(pos))
+            });
+        }
+        at += 2 * DAY_MS;
+    }
+    let model = UserModel::build(&cat, &TasteInput { events, ..TasteInput::default() }, ModelInput { index: &idx, types: Some(&types), weights: None, graph: None }, at + HOUR_MS);
+    assert!(!model.has_behavioral_background(), "only 3 behavioral tracks (< 5)");
+    let (ok, basic) = (|_: usize| true, |i: usize| i == 10);
+    let none = |_: &StreamTrack| Vec::new();
+    let ctx = WaveContext { model: &model, ok: &ok, genre: None, background: &basic, artist_tracks: &none, index: Some(&idx), learned: None };
+    let bg_filter = WaveFilter { novelty: 0.0, character: Character::Background, scene: Scene::All };
+    assert!(fits_filter(&ctx, &bg_filter, 0), "proven passive sung track fits smoothly even below 5 hits");
+    assert!(fits_filter(&ctx, &bg_filter, 10), "unheard basic background track stays eligible smoothly");
+    assert!(!fits_filter(&ctx, &bg_filter, 5), "active-only sung track stays excluded");
+}
+
+/// 07-REC-3: On the pull path (`WAVE_MODEL_RANKING = false`), tracks from the
+/// same OST/compilation release with different artists are separated across a
+/// sliding `RELEASE_WINDOW` instead of playing back-to-back, while a single-
+/// album filter still falls back cleanly and returns all requested tracks.
+#[test]
+fn pull_path_separates_consecutive_tracks_from_same_ost_release() {
+    use crate::model::ModelInput;
+    use crate::taste::{Catalog, DAY_MS, Play, TasteInput};
+    use crate::test_util::{info, tid};
+    use nikgob_core::model::EventType;
+
+    // 4 high-affinity tracks on OST release 100 (distinct artists 0..4), plus
+    // 5 tracks on distinct releases 200..205 (distinct artists 10..15).
+    let mut infos = Vec::new();
+    for i in 0..4u128 {
+        infos.push(info(i, &[i as u32], Some(100)).with_duration(Some(200_000)));
+    }
+    for i in 0..5u128 {
+        infos.push(info(10 + i, &[(10 + i) as u32], Some(200 + i)).with_duration(Some(200_000)));
+    }
+    let cat = Catalog::new(infos);
+    let idx = VectorIndex::new();
+    let t0 = 20_000 * DAY_MS - 10 * DAY_MS;
+    let mut events = Vec::new();
+    let mut ts = t0;
+    // Give the OST tracks higher affinity so without the release guard they
+    // would otherwise be picked back-to-back first.
+    for _ in 0..4 {
+        for i in 0..4u128 {
+            events.push(Play { origin: Some(EventOrigin::Manual), ..Play::new(tid(i), ts, EventType::Start, Some(0)) });
+            events.push(Play::new(tid(i), ts + 200_000, EventType::Complete, Some(200_000)));
+            ts += 201_000;
+        }
+    }
+    for i in 0..5u128 {
+        events.push(Play { origin: Some(EventOrigin::Manual), ..Play::new(tid(10 + i), ts, EventType::Start, Some(0)) });
+        events.push(Play::new(tid(10 + i), ts + 200_000, EventType::Complete, Some(200_000)));
+        ts += 201_000;
+    }
+    let now = ts + 10 * HOUR_MS;
+    let model = UserModel::build(&cat, &TasteInput { events, ..TasteInput::default() }, ModelInput { index: &idx, types: None, weights: None, graph: None }, now);
+    let picks = by_pull(&model, &Session::default(), 6, WaveTurn::default());
+    assert_eq!(picks.len(), 6);
+    // First pick may be from OST 100; the next RELEASE_WINDOW picks must come
+    // from distinct releases instead of back-to-back OST 100 tracks.
+    let ost_rel = model.release_at(0).unwrap();
+    let rels: Vec<Option<u64>> = picks.iter().map(|&i| model.release_at(i)).collect();
+    assert_eq!(rels[0], Some(ost_rel));
+    for slot in 1..=RELEASE_WINDOW {
+        assert_ne!(rels[slot], Some(ost_rel), "OST release repeated within RELEASE_WINDOW at slot {slot}: {rels:?}");
+    }
+    // Single-album fallback: filtering only OST tracks still returns all 4.
+    let (only_ost, no) = (|i: usize| i < 4, |_: usize| false);
+    let none = |_: &StreamTrack| Vec::new();
+    let ctx = WaveContext { model: &model, ok: &only_ost, genre: None, background: &no, artist_tracks: &none, index: None, learned: None };
+    let familiar = WaveFilter { novelty: 0.0, ..WaveFilter::default() };
+    let narrow = next_ranked(&ctx, &[], &familiar, &Session::default(), 4, &HashSet::new(), false, WaveTurn::default());
+    assert_eq!(narrow.picks.len(), 4, "single-album pool must fall back cleanly without dropping picks");
 }

@@ -381,9 +381,28 @@ impl Library {
             };
 
             tx.execute("DELETE FROM source WHERE track_id = ?1", [&tid])?;
-            for table in ["track_artist", "lyrics", "lyrics_text", "lyrics_pick", "analysis", "analysis_failed", "sound_embedding", "sound_sketch", "master", "wrong_audio", "release_track_selection"] {
+            for table in [
+                "track_artist",
+                "lyrics",
+                "lyrics_text",
+                "lyrics_pick",
+                "lyrics_show",
+                "lyrics_align",
+                "lyrics_align_done",
+                "track_fx",
+                "track_put",
+                "recording_link",
+                "analysis",
+                "analysis_failed",
+                "sound_embedding",
+                "sound_sketch",
+                "master",
+                "wrong_audio",
+                "release_track_selection",
+            ] {
                 tx.execute(&format!("DELETE FROM {table} WHERE track_id = ?1"), [&tid])?;
             }
+            tx.execute("DELETE FROM recording_apart WHERE track_id = ?1 OR other_track = ?1", [&tid])?;
             if let Some(hash) = &out.master_hash {
                 tx.execute(
                     "DELETE FROM replica WHERE file_hash = ?1

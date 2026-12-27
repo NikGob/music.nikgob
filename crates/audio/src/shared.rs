@@ -132,7 +132,96 @@ impl Cursor {
     }
 }
 
+/// Last item id and item-relative position (ns) consumed by the audio callback,
+/// published as a lock-free seqlock so the decoder never observes a torn
+/// `(id, pos_ns)` pair across a track boundary (x86-64 or ARM64).
+#[derive(Debug)]
+pub(crate) struct Consumed {
+    seq: AtomicU32,
+    id: AtomicU64,
+    pos_ns: AtomicU64,
+}
+
+impl Default for Consumed {
+    fn default() -> Self {
+        Self {
+            seq: AtomicU32::new(0),
+            id: AtomicU64::new(u64::MAX),
+            pos_ns: AtomicU64::new(0),
+        }
+    }
+}
+
+impl Consumed {
+    /// Single writer (the audio callback). Lock-free and allocation-free.
+    pub(crate) fn write(&self, id: Option<u64>, pos_ns: u64) {
+        let seq = self.seq.load(Ordering::Relaxed);
+        self.seq.store(seq.wrapping_add(1), Ordering::Release);
+        fence(Ordering::Release);
+        self.id.store(id.unwrap_or(u64::MAX), Ordering::Relaxed);
+        self.pos_ns.store(pos_ns, Ordering::Relaxed);
+        self.seq.store(seq.wrapping_add(2), Ordering::Release);
+    }
+
+    /// Reads a consistent `(id, pos_ns)` snapshot.
+    pub(crate) fn read(&self) -> (Option<u64>, u64) {
+        loop {
+            let before = self.seq.load(Ordering::Acquire);
+            if before & 1 == 1 {
+                std::hint::spin_loop();
+                continue;
+            }
+            let raw_id = self.id.load(Ordering::Relaxed);
+            let pos_ns = self.pos_ns.load(Ordering::Relaxed);
+            fence(Ordering::Acquire);
+            if self.seq.load(Ordering::Relaxed) == before {
+                return ((raw_id != u64::MAX).then_some(raw_id), pos_ns);
+            }
+        }
+    }
+
+    /// Reads a consistent `(id, pos_ns)` snapshot and returns how many
+    /// seqlock retries occurred before succeeding.
+    #[cfg(feature = "perf-bench")]
+    pub(crate) fn read_with_retries(&self) -> ((Option<u64>, u64), u32) {
+        let mut retries = 0u32;
+        loop {
+            let before = self.seq.load(Ordering::Acquire);
+            if before & 1 == 1 {
+                retries = retries.saturating_add(1);
+                std::hint::spin_loop();
+                continue;
+            }
+            let raw_id = self.id.load(Ordering::Relaxed);
+            let pos_ns = self.pos_ns.load(Ordering::Relaxed);
+            fence(Ordering::Acquire);
+            if self.seq.load(Ordering::Relaxed) == before {
+                return (((raw_id != u64::MAX).then_some(raw_id), pos_ns), retries);
+            }
+            retries = retries.saturating_add(1);
+        }
+    }
+
+    /// Returns `Some(pos_ns)` if the callback is currently consuming `want_id`.
+    pub(crate) fn pos_of(&self, want_id: u64) -> Option<u64> {
+        let (id, pos_ns) = self.read();
+        (id == Some(want_id)).then_some(pos_ns)
+    }
+
+    /// Whether the callback is currently consuming `want_id`.
+    pub(crate) fn is_id(&self, want_id: u64) -> bool {
+        self.read().0 == Some(want_id)
+    }
+}
+
+/// Zero-sized 64-byte alignment marker used to keep callback-written,
+/// decoder-written, and control-written atomics on separate cache lines.
+#[repr(align(64))]
+#[derive(Debug, Default)]
+struct CachePad;
+
 /// Everything the three threads agree on.
+#[repr(C)]
 #[derive(Debug)]
 pub(crate) struct Shared {
     // --- output configuration, written by `Render::configure` ---
@@ -144,6 +233,10 @@ pub(crate) struct Shared {
     // --- user settings ---
     /// Linear volume gain (already through the perceptual curve), f32 bits.
     pub volume: AtomicU32,
+    /// Linear vocal stem mix level (`0.0..=1.0`), f32 bits (default `1.0`).
+    pub vocal_level: AtomicU32,
+    /// Vocal solo / acapella mode (`true`: inst -> 0.0, vocal -> 1.0).
+    pub solo_vocal: AtomicBool,
     /// A fade over the volume of its own (the sleep timer's): the level it
     /// glides to (0..1, on the volume's perceptual curve), f32 bits, and
     /// how long the glide takes (ns, 0 = at once); then `fade_gen`, which
@@ -176,12 +269,12 @@ pub(crate) struct Shared {
     /// Gain before the bands in dB (never positive), f32 bits.
     pub eq_preamp: AtomicU32,
     pub eq_gen: AtomicU32,
-    // --- published by the callback ---
+    // --- published by the callback (isolated cache line) ---
+    _pad_callback: CachePad,
     pub cursor: Cursor,
     /// Item-relative position (ns) of the next sample the callback will
-    /// consume, and the item it belongs to.
-    pub consumed_pos_ns: AtomicU64,
-    pub consumed_id: AtomicU64,
+    /// consume, paired atomically with the item it belongs to.
+    pub consumed: Consumed,
     /// Callback blocks that ran out of data while an item was playing.
     pub underruns: AtomicU64,
     /// Callbacks of steady playback that came late or found the device
@@ -196,7 +289,8 @@ pub(crate) struct Shared {
     /// The device buffer asked for, in nanoseconds (0: the driver's own,
     /// or a size in frames, unknown here).
     pub device_buffer_ns: AtomicU64,
-    // --- published by the decoder thread ---
+    // --- published by the decoder thread (isolated cache line) ---
+    _pad_decoder: CachePad,
     /// The decoder has nothing to produce (no current item).
     pub decoder_idle: AtomicBool,
     /// Commands sent to the decoder thread and not yet handled.
@@ -215,6 +309,8 @@ impl Shared {
             cfg_channels: AtomicU32::new(0),
             cfg_gen: AtomicU32::new(0),
             volume: AtomicU32::new(volume_curve(1.0).to_bits()),
+            vocal_level: AtomicU32::new(1f32.to_bits()),
+            solo_vocal: AtomicBool::new(false),
             fade_level: AtomicU32::new(1f32.to_bits()),
             fade_over_ns: AtomicU64::new(0),
             fade_gen: AtomicU32::new(0),
@@ -229,14 +325,15 @@ impl Shared {
             eq_gains: std::array::from_fn(|_| AtomicU32::new(0f32.to_bits())),
             eq_preamp: AtomicU32::new(0f32.to_bits()),
             eq_gen: AtomicU32::new(0),
+            _pad_callback: CachePad,
             cursor: Cursor::default(),
-            consumed_pos_ns: AtomicU64::new(0),
-            consumed_id: AtomicU64::new(0),
+            consumed: Consumed::default(),
             underruns: AtomicU64::new(0),
             late_callbacks: AtomicU64::new(0),
             worst_callback_gap_us: AtomicU64::new(0),
             ring_low_samples: AtomicU64::new(u64::MAX),
             device_buffer_ns: AtomicU64::new(0),
+            _pad_decoder: CachePad,
             decoder_idle: AtomicBool::new(true),
             inflight: AtomicU32::new(0),
             end_frame: AtomicU64::new(u64::MAX),
@@ -247,6 +344,37 @@ impl Shared {
     pub(crate) fn volume_gain(&self) -> f32 {
         let v = f32::from_bits(self.volume.load(Ordering::Relaxed));
         if v.is_finite() { v.clamp(0.0, 4.0) } else { 1.0 }
+    }
+
+    pub(crate) fn set_vocal_level(&self, level: f32) {
+        let v = if level.is_finite() {
+            level.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        self.vocal_level.store(v.to_bits(), Ordering::Relaxed);
+    }
+
+    pub(crate) fn vocal_level(&self) -> f32 {
+        let v = f32::from_bits(self.vocal_level.load(Ordering::Relaxed));
+        if v.is_finite() { v.clamp(0.0, 1.0) } else { 1.0 }
+    }
+
+    pub(crate) fn set_vocal_solo(&self, solo: bool) {
+        self.solo_vocal.store(solo, Ordering::Relaxed);
+    }
+
+    pub(crate) fn vocal_solo(&self) -> bool {
+        self.solo_vocal.load(Ordering::Relaxed)
+    }
+
+    /// Target `(inst_gain, vocal_gain)` for dual-stem playback.
+    pub(crate) fn stem_targets(&self) -> (f32, f32) {
+        if self.vocal_solo() {
+            (0.0, 1.0)
+        } else {
+            (1.0, self.vocal_level())
+        }
     }
 
     /// Asks the callback to glide the duck to the linear `gain` (clamped to
@@ -441,5 +569,65 @@ mod tests {
                 assert_eq!(ns_to_frames(frames_to_ns(frames, rate), rate), frames);
             }
         }
+    }
+
+    #[test]
+    fn vocal_level_defaults_to_full_and_clamps_safely() {
+        let sh = Shared::new();
+        assert_eq!(sh.vocal_level(), 1.0);
+        sh.set_vocal_level(0.0);
+        assert_eq!(sh.vocal_level(), 0.0);
+        sh.set_vocal_level(0.35);
+        assert!((sh.vocal_level() - 0.35).abs() < 1e-6);
+        sh.set_vocal_level(-2.0);
+        assert_eq!(sh.vocal_level(), 0.0);
+        sh.set_vocal_level(5.0);
+        assert_eq!(sh.vocal_level(), 1.0);
+        sh.set_vocal_level(f32::NAN);
+        assert_eq!(sh.vocal_level(), 1.0);
+        sh.set_vocal_level(f32::INFINITY);
+        assert_eq!(sh.vocal_level(), 1.0);
+    }
+
+    #[test]
+    fn consumed_seqlock_prevents_torn_id_pos_pairs() {
+        let c = Arc::new(Consumed::default());
+        assert_eq!(c.read(), (None, 0));
+        assert!(!c.is_id(0));
+        assert_eq!(c.pos_of(0), None);
+
+        c.write(Some(1), 210_000_000_000);
+        assert!(c.is_id(1));
+        assert_eq!(c.pos_of(1), Some(210_000_000_000));
+        assert_eq!(c.pos_of(2), None);
+
+        // Concurrent writer toggling between two distinct `(id, pos_ns)` pairs:
+        // reader must never observe a cross-paired `(1, 0)` or `(2, 210s)`.
+        let writer_c = Arc::clone(&c);
+        let done = Arc::new(AtomicBool::new(false));
+        let done_w = Arc::clone(&done);
+        let t = std::thread::spawn(move || {
+            let mut i = 0u64;
+            while !done_w.load(Ordering::Relaxed) {
+                if i % 2 == 0 {
+                    writer_c.write(Some(1), 210_000_000_000);
+                } else {
+                    writer_c.write(Some(2), 0);
+                }
+                i = i.wrapping_add(1);
+            }
+        });
+        let deadline = Instant::now() + Duration::from_millis(80);
+        let mut checks = 0u64;
+        while Instant::now() < deadline && checks < 50_000 {
+            let pair = c.read();
+            assert!(
+                pair == (Some(1), 210_000_000_000) || pair == (Some(2), 0),
+                "observed torn consumed pair: {pair:?}"
+            );
+            checks += 1;
+        }
+        done.store(true, Ordering::Relaxed);
+        t.join().unwrap();
     }
 }

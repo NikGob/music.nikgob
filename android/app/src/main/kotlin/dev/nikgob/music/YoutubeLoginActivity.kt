@@ -8,6 +8,7 @@ import android.view.Gravity
 import android.view.ViewGroup
 import android.webkit.CookieManager
 import android.webkit.WebResourceRequest
+import android.webkit.WebResourceError
 import android.webkit.WebStorage
 import android.webkit.WebView
 import android.webkit.WebViewClient
@@ -132,6 +133,7 @@ class YoutubeLoginActivity : AppCompatActivity() {
             setBackgroundColor(Color.TRANSPARENT)
             setColorFilter(Color.WHITE)
             setPadding(dp(12), dp(12), dp(12), dp(12))
+            contentDescription = getString(android.R.string.cancel)
             setOnClickListener { finish() }
         }
         val title = TextView(this).apply {
@@ -147,8 +149,9 @@ class YoutubeLoginActivity : AppCompatActivity() {
             val bars = insets.getInsets(
                 WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout()
             )
+            val ime = insets.getInsets(WindowInsetsCompat.Type.ime())
             header.setPadding(dp(8), bars.top + dp(6), dp(16), dp(8))
-            root.setPadding(0, 0, 0, bars.bottom)
+            root.setPadding(bars.left, 0, bars.right, maxOf(bars.bottom, ime.bottom))
             insets
         }
 
@@ -175,6 +178,8 @@ class YoutubeLoginActivity : AppCompatActivity() {
                 )
                 settings.javaScriptEnabled = true
                 settings.domStorageEnabled = true
+                settings.allowFileAccess = false
+                settings.allowContentAccess = false
                 // Strip "; wv" marker so Google does not refuse embedded WebView sign-in.
                 settings.userAgentString = settings.userAgentString.replace("; wv", "")
                 cm.setAcceptThirdPartyCookies(this, true)
@@ -183,8 +188,18 @@ class YoutubeLoginActivity : AppCompatActivity() {
                         view: WebView?,
                         request: WebResourceRequest?,
                     ): Boolean {
-                        request?.url?.toString()?.let { checkUrl(it) }
+                        val url = request?.url ?: return true
+                        if (url.scheme?.lowercase() != "https") return true
+                        checkUrl(url.toString())
                         return false
+                    }
+
+                    override fun onReceivedError(
+                        view: WebView?,
+                        request: WebResourceRequest?,
+                        error: WebResourceError?,
+                    ) {
+                        if (request?.isForMainFrame == true) deliver(NativeBridge.LOGIN_ERROR, "")
                     }
 
                     override fun onPageFinished(view: WebView?, url: String?) {
@@ -198,6 +213,7 @@ class YoutubeLoginActivity : AppCompatActivity() {
             root.addView(header)
             root.addView(wv)
             setContentView(root)
+            clearCookies()
             wv.loadUrl(START_URL)
             wv.postDelayed(poll, COOKIE_POLL_MS)
         } catch (_: RuntimeException) {
@@ -229,7 +245,10 @@ class YoutubeLoginActivity : AppCompatActivity() {
         val scheme = uri.scheme?.lowercase() ?: return
         val host = uri.host?.lowercase() ?: return
         val path = uri.path?.lowercase() ?: ""
-        if (scheme == "https" && host.contains("accounts.google.") && (path.contains("rejected") || path.contains("disallowed"))) {
+        if (scheme == "https" &&
+            (host == "accounts.google.com" || host.endsWith(".accounts.google.com")) &&
+            (path.contains("rejected") || path.contains("disallowed"))
+        ) {
             deliver(NativeBridge.LOGIN_REFUSED, "")
             return
         }
@@ -282,6 +301,9 @@ class YoutubeLoginActivity : AppCompatActivity() {
         if (!delivered && attemptId > 0L) {
             delivered = true
             NativeBridge.onYoutubeLoginResult(attemptId, NativeBridge.LOGIN_CLOSED, "")
+        }
+        if (NativeBridge.shouldClearYoutubeCookies(attemptId)) {
+            runCatching { clearCookies() }
         }
         super.onDestroy()
     }

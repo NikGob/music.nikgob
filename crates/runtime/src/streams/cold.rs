@@ -2194,12 +2194,22 @@ impl Worker {
             .collect();
         let history: Vec<v::Job> =
             self.streaming.cold.history.iter().map(|j| crate::import::shown_job_in(loc, j)).collect();
+        let (next_active, next_history) = {
+            let s = self.state.read();
+            let mut a = s.downloads.active.clone();
+            crate::running::put_jobs(&mut a, crate::running::JobKind::Cold, active);
+            let mut h: Vec<_> = s.downloads.history.iter().filter(|j| j.id & STREAM_JOB == 0).cloned().collect();
+            h.extend(history);
+            crate::import::sort_history(&mut h);
+            (a, h)
+        };
+        let mut old = None;
         self.publish(|s| {
-            crate::running::put_jobs(&mut s.downloads.active, crate::running::JobKind::Cold, active);
-            s.downloads.history.retain(|j| j.id & STREAM_JOB == 0);
-            s.downloads.history.extend(history);
-            crate::import::sort_history(&mut s.downloads.history);
+            let oa = std::mem::replace(&mut s.downloads.active, next_active);
+            let oh = std::mem::replace(&mut s.downloads.history, next_history);
+            old = Some((oa, oh));
         });
+        drop(old);
     }
 
     // ------------------------------------------------------------ enrichment

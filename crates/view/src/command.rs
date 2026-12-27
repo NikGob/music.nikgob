@@ -20,9 +20,6 @@ pub enum Command {
     SeekBy(i64),
     /// «Таймер сна»: set, change or turn off.
     SleepTimer(SleepChoice),
-    /// «Звуковой маршрут»: build a smooth audio bridge from `start` to `end`
-    /// of `length` tracks and start playing it.
-    StartSonicRoute { start: TrackId, end: TrackId, length: u8 },
     /// «Скорость» of a track: the version it plays as from now on
     /// (remembered with the track; the playing one changes at once).
     SetTrackSpeed { track: TrackId, variant: SpeedVariant },
@@ -90,6 +87,16 @@ pub enum Command {
     PlayArtist { id: ArtistId, shuffle: bool },
     /// These tracks from the one at `start` (the user picked it).
     PlayTracks { tracks: Vec<TrackId>, start: usize, context: QueueOrigin },
+    /// Play the full library track list (with active `sort`, optional `filter`,
+    /// and offline / downloaded-only rules applied in runtime), starting from
+    /// `start` (or the beginning / random track under `shuffle`). Avoids
+    /// truncating the queue to the UI's ~200-track scroll window.
+    PlayLibraryTracks {
+        start: Option<TrackId>,
+        sort: TrackSort,
+        filter: Option<String>,
+        shuffle: bool,
+    },
     /// A whole list with no track picked («Слушать всё»): from the first,
     /// or from a random one under shuffle.
     PlayAll { tracks: Vec<TrackId>, context: QueueOrigin },
@@ -219,6 +226,10 @@ pub enum Command {
     /// Главная was scrolled near its bottom: append the next batch of endless-feed shelves.
     HomeMoreFeed,
     Search(String),
+    /// Isolated library track search for the «Add to playlist» dialog: fills
+    /// [`ViewState::playlist_search`] without touching [`ViewState::search`];
+    /// an empty query clears [`ViewState::playlist_search`].
+    SearchPlaylistTracks(String),
 
     // Tags
     /// Read the file's tags into [`ViewState::tag_editor`].
@@ -668,6 +679,14 @@ pub enum Command {
     ApproveMcpPair { id: String, scope: McpScope },
     /// «Отклонить» (or Esc) of the AI-client dialog.
     DenyMcpPair { id: String },
+    /// From the API: a destructive MCP action asks for explicit in-player user
+    /// approval; waits in [`ViewState::mcp_approvals`] until approved, denied,
+    /// or expired, and answers through [`McpApprovalAsk::reply`].
+    McpApprovalRequest(McpApprovalAsk),
+    /// User explicitly approved pending destructive MCP action `id` in the player.
+    ApproveMcpAction { id: String },
+    /// User explicitly denied (or dismissed) pending destructive MCP action `id`.
+    DenyMcpAction { id: String },
 
     // The owner's devices («Межсеть → Устройства»): `[mesh]` of
     // settings.toml and the node table kept by the runtime, the network
@@ -854,4 +873,45 @@ pub enum Command {
     /// Collects scrubbed diagnostic logs (≤ 10 MiB) and writes them to `Some(path)`,
     /// or `<log_dir>/music-nikgob-log-<timestamp>.log` when `None`.
     ExportLogsSave(Option<PathBuf>),
+
+    // Karaoke («Караоке») — session-only playback controls & stem cache
+    /// Toggles karaoke («Караоке») on or off for the current session.
+    KaraokeToggle,
+    /// Sets real-time karaoke vocal level (`0.0` = pure instrumental .. `1.0` = full vocals).
+    KaraokeSetVocal(f32),
+    /// Enables or disables vocal-solo (acapella) mode (`true` = vocals only, instrumental muted).
+    KaraokeSetSolo(bool),
+    /// Sets whether karaoke persists across tracks (`Session`) or resets on track change (`SingleTrack`).
+    KaraokeSetScope(KaraokeScope),
+    /// Explicitly turns karaoke off, restoring full vocals (`1.0`) and detaching stems.
+    KaraokeOff,
+    /// Clears unpinned entries from the stem cache (`<data_dir>/cache/stems/`).
+    KaraokeClearCache,
+    /// Pins (`true`) or unpins (`false`) the current track's karaoke stems against
+    /// LRU eviction. If `true` and stems are not cached yet, triggers separation
+    /// and saves the result with `saved = true`.
+    KaraokeSetSaved(bool),
+    /// Pre-separates and saves karaoke stems for `TrackId` in the background
+    /// (e.g. from a track's `⋮` menu) with toast feedback.
+    KaraokePrepareTrack(TrackId),
+    /// Immediately unloads any warm vocal-separation ONNX model from VRAM/RAM
+    /// and clears [`KaraokeView::loaded_model`].
+    KaraokeUnloadModel,
+    /// From the mesh service: progress or result of a [`StemOffloadJob`].
+    StemOffloadReport(Box<StemOffloadReport>),
+    /// From the local API (paired owner peer): check cache or start vocal
+    /// separation for `track` and answer with JSON status / paths.
+    ApiKaraokePrepare {
+        track: TrackId,
+        pref: StemModelPref,
+        audio_override: Option<PathBuf>,
+        reply: ApiReply,
+    },
+    /// From the local API (paired owner peer): query vocal-separation status
+    /// and cached stem paths for `track`.
+    ApiKaraokeStatus {
+        track: TrackId,
+        pref: StemModelPref,
+        reply: ApiReply,
+    },
 }

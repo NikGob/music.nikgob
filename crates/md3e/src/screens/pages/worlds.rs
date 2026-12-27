@@ -24,8 +24,8 @@
 use std::collections::HashMap;
 
 use egui::{
-    Color32, Context, CornerRadius, Id, Key, Rect, Sense, Ui, UiBuilder, epaint::text::VariationCoords, pos2,
-    text::LayoutJob, vec2,
+    Color32, Context, CornerRadius, Id, Key, Modifiers, Rect, Sense, Ui, UiBuilder,
+    epaint::text::VariationCoords, pos2, text::LayoutJob, vec2,
 };
 use nikgob_view::{Command, Route, Status, ViewState, World, WorldCard, WorldGo, WorldIcon};
 
@@ -299,7 +299,10 @@ fn stage(
         let focused_any = ui.memory(|m| m.focused()).is_some_and(|f| worlds.iter().any(|w| f == tile_id(ui, &w.key)));
         let mut keyed: Option<usize> = None;
         if focused_any {
-            let dir = ctx.input(|i| i32::from(i.key_pressed(Key::ArrowRight)) - i32::from(i.key_pressed(Key::ArrowLeft)));
+            let dir = ctx.input_mut(|i| {
+                i32::from(i.consume_key(Modifiers::NONE, Key::ArrowRight))
+                    - i32::from(i.consume_key(Modifiers::NONE, Key::ArrowLeft))
+            });
             if dir != 0 {
                 let (j, p) = step(chosen, worlds.len(), dir, per);
                 if j != chosen {

@@ -45,6 +45,7 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.system.exitProcess
 
 /**
@@ -88,6 +89,7 @@ class MediaPlaybackService : Service() {
         private const val HEALTH_CHECK_INTERVAL_MS = 30_000L
         private const val PLAYBACK_STATE_HEARTBEAT_MS = 120_000L
         private const val WAKE_LOCK_TIMEOUT_MS = 10 * 60 * 1000L
+        private val taskShutdownStarted = AtomicBoolean(false)
     }
 
     private fun JSONObject.optNonEmpty(key: String): String? =
@@ -138,6 +140,7 @@ class MediaPlaybackService : Service() {
     private var wakeLock: PowerManager.WakeLock? = null
     private var hasFocus = false
     private var focusLostTransient = false
+    private var focusRegistered = false
     @Volatile
     private var inForeground = false
     private var foregroundId = 0
@@ -295,14 +298,17 @@ class MediaPlaybackService : Service() {
             AudioManager.AUDIOFOCUS_GAIN -> {
                 hasFocus = true
                 focusLostTransient = false
+                focusRegistered = true
                 NativeBridge.onAudioFocus(NativeBridge.FOCUS_GAIN)
             }
             AudioManager.AUDIOFOCUS_LOSS -> {
                 hasFocus = false
                 focusLostTransient = false
+                focusRegistered = false
                 NativeBridge.onAudioFocus(NativeBridge.FOCUS_LOSS)
             }
             AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> {
+                hasFocus = false
                 focusLostTransient = true
                 NativeBridge.onAudioFocus(NativeBridge.FOCUS_LOSS_TRANSIENT)
             }
@@ -369,10 +375,12 @@ class MediaPlaybackService : Service() {
                         mediaButtonEvent?.getParcelableExtra(Intent.EXTRA_KEY_EVENT)
                     } ?: return super.onMediaButtonEvent(mediaButtonEvent)
 
+                    if (event.keyCode == KeyEvent.KEYCODE_HEADSETHOOK) {
+                        return super.onMediaButtonEvent(mediaButtonEvent)
+                    }
                     if (event.action != KeyEvent.ACTION_DOWN || event.repeatCount > 0) return true
                     val code = when (event.keyCode) {
-                        KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE,
-                        KeyEvent.KEYCODE_HEADSETHOOK -> NativeBridge.ACTION_TOGGLE_PLAY
+                        KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE -> NativeBridge.ACTION_TOGGLE_PLAY
                         KeyEvent.KEYCODE_MEDIA_PLAY -> NativeBridge.ACTION_PLAY
                         KeyEvent.KEYCODE_MEDIA_PAUSE -> NativeBridge.ACTION_PAUSE
                         KeyEvent.KEYCODE_MEDIA_STOP -> NativeBridge.ACTION_STOP
@@ -390,6 +398,8 @@ class MediaPlaybackService : Service() {
                             code == NativeBridge.ACTION_PREVIOUS
                         ) {
                             explicitStopRequested = false
+                            focusLostTransient = false
+                            NativeBridge.clearExplicitStop()
                             promoteForegroundForPendingAction()
                         }
                         NativeBridge.onMediaAction(code)
@@ -401,6 +411,8 @@ class MediaPlaybackService : Service() {
                 override fun onPlay() {
                     Log.i(TAG, "media-session: onPlay")
                     explicitStopRequested = false
+                    focusLostTransient = false
+                    NativeBridge.clearExplicitStop()
                     promoteForegroundForPendingAction()
                     NativeBridge.onMediaAction(NativeBridge.ACTION_PLAY)
                 }
@@ -419,6 +431,8 @@ class MediaPlaybackService : Service() {
                 override fun onSkipToNext() {
                     Log.i(TAG, "media-session: onSkipToNext")
                     explicitStopRequested = false
+                    focusLostTransient = false
+                    NativeBridge.clearExplicitStop()
                     promoteForegroundForPendingAction()
                     NativeBridge.onMediaAction(NativeBridge.ACTION_NEXT)
                 }
@@ -426,6 +440,8 @@ class MediaPlaybackService : Service() {
                 override fun onSkipToPrevious() {
                     Log.i(TAG, "media-session: onSkipToPrevious")
                     explicitStopRequested = false
+                    focusLostTransient = false
+                    NativeBridge.clearExplicitStop()
                     promoteForegroundForPendingAction()
                     NativeBridge.onMediaAction(NativeBridge.ACTION_PREVIOUS)
                 }
@@ -489,6 +505,8 @@ class MediaPlaybackService : Service() {
                     actionCode == NativeBridge.ACTION_PREVIOUS
                 ) {
                     explicitStopRequested = false
+                    focusLostTransient = false
+                    NativeBridge.clearExplicitStop()
                 }
                 NativeBridge.onMediaAction(actionCode)
             }
@@ -502,6 +520,7 @@ class MediaPlaybackService : Service() {
             return
         }
         Log.i(TAG, "media-service: explicit stop -> immediate teardown")
+        NativeBridge.markExplicitStop()
         explicitStopRequested = true
         mainHandler.removeCallbacks(pendingFgsCleanup)
         cancelHealthCheck()
@@ -519,6 +538,9 @@ class MediaPlaybackService : Service() {
         lastSnapshot = stopped
         lastSnapshotAtMs = SystemClock.elapsedRealtime()
         publishState(stopped, null)
+        if (!NativeBridge.isActivityForeground()) {
+            stopSelf()
+        }
     }
 
     fun onAppEnteredForeground() {
@@ -532,20 +554,22 @@ class MediaPlaybackService : Service() {
                 val art = snap.artKey?.let { artCache.get(it) } ?: requestArtAsync(snap)
                 publishState(snap, art, forceStartForeground = true)
             }
-            if (!hasFocus || focusLostTransient) {
-                if (requestFocus()) {
-                    setNoisyReceiver(true)
-                    acquireWakeLock()
-                } else {
-                    Log.w(TAG, "media-service: app foreground focus denied -> pausing playback")
-                    cancelHealthCheck()
-                    releaseWakeLock()
-                    setNoisyReceiver(false)
-                    NativeBridge.onMediaAction(NativeBridge.ACTION_PAUSE)
-                    return
+            if (!focusLostTransient) {
+                if (!hasFocus) {
+                    if (requestFocus()) {
+                        setNoisyReceiver(true)
+                        acquireWakeLock()
+                    } else {
+                        Log.w(TAG, "media-service: app foreground focus denied -> pausing playback")
+                        cancelHealthCheck()
+                        releaseWakeLock()
+                        setNoisyReceiver(false)
+                        NativeBridge.onMediaAction(NativeBridge.ACTION_PAUSE)
+                        return
+                    }
                 }
+                scheduleHealthCheck()
             }
-            scheduleHealthCheck()
         } else if (snap.active && !explicitStopRequested) {
             val notifPresent = isPlaybackNotificationActive(nm)
             if (!notifPresent) {
@@ -599,12 +623,14 @@ class MediaPlaybackService : Service() {
     override fun onTaskRemoved(rootIntent: Intent?) {
         // User explicitly swiped the app away from Recents: stop playback
         // cleanly and exit the process so reopening always starts fresh.
+        if (!taskShutdownStarted.compareAndSet(false, true)) return
         Log.i(TAG, "media-service: task removed -> stopping playback and exiting")
         mainHandler.removeCallbacksAndMessages(null)
         pausedDetachScheduled = false
         stopTeardownScheduled = false
         healthCheckScheduled = false
         releaseWakeLock()
+        NativeBridge.onExplicitStop()
         NativeBridge.onMediaAction(NativeBridge.ACTION_STOP)
         if (inForeground) {
             stopForegroundCompat(ServiceCompat.STOP_FOREGROUND_REMOVE)
@@ -612,9 +638,18 @@ class MediaPlaybackService : Service() {
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         nm.cancel(NOTIFICATION_ID)
         DataSyncService.stopNow(this, removeNotification = true)
-        NativeBridge.shutdownHost()
         stopSelf()
-        exitProcess(0)
+        Thread({
+            val worker = Thread({ runCatching { NativeBridge.shutdownHost() } }, "nikgob-shutdown-worker").apply {
+                isDaemon = true
+                start()
+            }
+            runCatching { worker.join(2500L) }
+            exitProcess(0)
+        }, "nikgob-shutdown").apply {
+            isDaemon = true
+            start()
+        }
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -706,13 +741,35 @@ class MediaPlaybackService : Service() {
         }
 
         if (snap.playing || snap.buffering) {
+            // Only suppress focus re-acquisition for a stale in-flight notice of
+            // the same track during a transient audio-focus pause. Any fresh
+            // transition into playing/buffering (or switching to a new track) is
+            // an explicit resume and must re-request focus, noisy receiver, and
+            // WakeLock.
+            val isStaleTransientEcho = focusLostTransient &&
+                wasPlayingOrBuffering &&
+                (snap.trackId.isEmpty() || snap.trackId == prevSnap?.trackId)
+            if (isStaleTransientEcho) {
+                Log.i(TAG, "media-service: preserving transient audio-focus pause")
+                return
+            }
+            focusLostTransient = false
             explicitStopRequested = false
+            NativeBridge.clearExplicitStop()
             cancelStopTeardown()
             cancelPausedDetach()
             val art = requestArtAsync(snap)
             // Android 15 requires foreground promotion BEFORE requesting AudioFocus
             // when starting playback outside a visible foreground Activity.
-            publishState(snap, art)
+            val fgsOk = publishState(snap, art)
+            if (!fgsOk && !NativeBridge.isActivityForeground()) {
+                Log.w(TAG, "media-service: unable to enter foreground; pausing background playback")
+                cancelHealthCheck()
+                releaseWakeLock()
+                setNoisyReceiver(false)
+                NativeBridge.onMediaAction(NativeBridge.ACTION_PAUSE)
+                return
+            }
             if (requestFocus()) {
                 setNoisyReceiver(true)
                 acquireWakeLock()
@@ -740,7 +797,7 @@ class MediaPlaybackService : Service() {
         }
     }
 
-    private fun publishState(snap: NoticeSnapshot, art: Bitmap?, forceStartForeground: Boolean = false) {
+    private fun publishState(snap: NoticeSnapshot, art: Bitmap?, forceStartForeground: Boolean = false): Boolean {
         val openActivityIntent = PendingIntent.getActivity(
             this,
             0,
@@ -786,10 +843,11 @@ class MediaPlaybackService : Service() {
             null
         }
 
+        var fgsOk = true
         if (isPlayingNow && mediaNotification != null) {
             mainHandler.removeCallbacks(pendingFgsCleanup)
             cancelPausedDetach()
-            safeStartForeground(
+            fgsOk = safeStartForeground(
                 NOTIFICATION_ID,
                 mediaNotification,
                 mediaPlaybackFgsType(),
@@ -820,6 +878,7 @@ class MediaPlaybackService : Service() {
             }
         }
         syncDataService(snap)
+        return fgsOk
     }
 
     private fun updatePlaybackState(snap: NoticeSnapshot, nowElapsedMs: Long) {
@@ -948,19 +1007,20 @@ class MediaPlaybackService : Service() {
         type: Int,
         nm: NotificationManager,
         forceStartForeground: Boolean = false,
-    ) {
+    ): Boolean {
         if (!forceStartForeground && inForeground && foregroundId == id && foregroundType == type) {
             safeNotify(nm, id, notification)
-            return
+            return true
         }
         try {
             ServiceCompat.startForeground(this, id, notification, type)
             inForeground = true
             foregroundId = id
             foregroundType = type
+            return true
         } catch (t: Throwable) {
-            Log.w(TAG, "media-service: startForeground failed (id=$id, type=$type): ${t.message}")
-            safeNotify(nm, id, notification)
+            Log.w(TAG, "media-service: startForeground failed (id=$id, type=$type)", t)
+            return false
         }
     }
 
@@ -1274,7 +1334,11 @@ class MediaPlaybackService : Service() {
         hasFocus = (res == AudioManager.AUDIOFOCUS_REQUEST_GRANTED)
         if (hasFocus) {
             focusLostTransient = false
+            focusRegistered = true
             return true
+        }
+        if (res == AudioManager.AUDIOFOCUS_REQUEST_DELAYED) {
+            focusRegistered = true
         }
         Log.w(
             TAG,
@@ -1284,8 +1348,9 @@ class MediaPlaybackService : Service() {
     }
 
     private fun abandonFocus() {
-        if (hasFocus || focusLostTransient) {
+        if (focusRegistered || hasFocus || focusLostTransient) {
             audioManager.abandonAudioFocusRequest(focusRequest)
+            focusRegistered = false
             hasFocus = false
             focusLostTransient = false
         }

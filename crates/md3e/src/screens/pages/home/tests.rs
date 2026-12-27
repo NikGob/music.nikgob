@@ -208,7 +208,7 @@ fn the_home_has_no_explanatory_lines() {
     for local_only in [false, true] {
         st.prefs.mixes_downloaded_only = local_only;
         let page = texts(&st, 1280.0);
-        assert!(page.contains("В ротации") && page.contains("Как к тебе обращаться?"), "titles stay ({local_only})");
+        assert!(page.contains("Для тебя") && page.contains("Как к тебе обращаться?"), "titles stay ({local_only})");
         for q in quiet {
             assert!(!page.contains(q), "«{q}» on the home with «Только скачанное» {local_only}");
         }
@@ -319,7 +319,7 @@ fn day_lane(n: u8, title: &str) -> LaneCard {
     LaneCard { key: nikgob_view::MixKey::Daily(n), ..lane(title) }
 }
 
-/// The day's mixes stand in «В ротации» with the others, in one row
+/// The day's mixes stand in «Для тебя» with the others, in one row
 /// at any width (what does not fit goes on sideways): there is no row of
 /// numbered mixes. Order is «Моя волна» -> «Любимые» (if anything is liked)
 /// -> frequently played user playlists -> mixes/recommendations.
@@ -336,7 +336,7 @@ fn the_mixes_are_one_row() {
     assert!(liked_playlist(&st).is_none());
     for width in [900.0, 1280.0, 1700.0] {
         let page = texts(&st, width);
-        assert!(!page.contains("Миксы дня") && page.contains("В ротации"), "{width}");
+        assert!(!page.contains("Миксы дня") && page.contains("Для тебя"), "{width}");
         assert!(page.contains("Микс дня") && page.contains("Хип-хоп микс"), "{width}");
         assert!(!page.contains("Любимые"), "{width}");
     }

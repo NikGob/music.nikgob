@@ -335,19 +335,34 @@ impl Gl {
     }
 }
 
-/// Makes `slot` the pyramid for a window of `screen` pixels (again on
-/// resize); false when it cannot be made. Always restores `fb` so callers
-/// that return early never leave an offscreen pyramid FBO bound.
+/// Bucketed pyramid base size (multiples of 64 texels = 128 window pixels) so
+/// interactive window resizing doesn't destroy and reallocate 5 FBOs + textures
+/// on every 16 px drag step; still a multiple of 8 so all levels halve cleanly.
+fn pyramid_alloc_size(screen: [u32; 2]) -> [i32; 2] {
+    let needed = base_size(screen);
+    let bucket = |v: i32| ((v + 63) / 64) * 64;
+    [bucket(needed[0]).max(8), bucket(needed[1]).max(8)]
+}
+
+/// Makes `slot` the pyramid for a window of `screen` pixels (reallocated only
+/// when the window grows past the current bucket or shrinks by >128 texels);
+/// false when it cannot be made. Always restores `fb` so callers that return
+/// early never leave an offscreen pyramid FBO bound.
 unsafe fn ensure_pyramid(gl: &glow::Context, fb: Option<glow::Framebuffer>, slot: &mut Option<Pyramid>, screen: [u32; 2]) -> bool {
-    let base = base_size(screen);
-    if slot.as_ref().is_some_and(|p| p.base != base)
-        && let Some(p) = slot.take()
-    {
+    let needed = base_size(screen);
+    let realloc = slot.as_ref().is_some_and(|p| {
+        p.base[0] < needed[0]
+            || p.base[1] < needed[1]
+            || p.base[0] > needed[0] + 128
+            || p.base[1] > needed[1] + 128
+    });
+    if realloc && let Some(p) = slot.take() {
         for l in p.levels.iter().chain(std::iter::once(&p.blurred)) {
             unsafe { free(gl, l) };
         }
     }
     if slot.is_none() {
+        let base = pyramid_alloc_size(screen);
         *slot = unsafe { pyramid(gl, base) };
         unsafe {
             gl.bind_framebuffer(glow::FRAMEBUFFER, fb);

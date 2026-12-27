@@ -656,11 +656,49 @@ impl Worker {
         }
     }
 
-    /// The services' audio caches follow [`v::Prefs::stream_cache_mb`].
+    /// The services' audio caches follow [`v::Prefs::stream_cache_mb`] as a
+    /// single global budget split fairly across active caching services
+    /// (YouTube Music and Spotify), clamped to 0 when disk headroom is low.
     pub(crate) fn apply_stream_cache(&mut self) {
-        let bytes = u64::from(self.state.read().prefs.stream_cache_mb) * 1024 * 1024;
+        let (total_mb, yt_on, sp_on) = {
+            let p = &self.state.read().prefs;
+            (
+                p.stream_cache_mb,
+                p.service_enabled(Service::Youtube),
+                p.service_enabled(Service::Spotify),
+            )
+        };
+        let total_bytes = u64::from(total_mb) * 1024 * 1024;
+        let effective_total = if total_bytes > 0 && !crate::has_disk_headroom(&self.cache_dir, 16 * 1024 * 1024) {
+            log::warn!(
+                "streams: low disk space at {}; clamping stream cache budget to 0",
+                self.cache_dir.display()
+            );
+            0
+        } else {
+            total_bytes
+        };
+        let active_cachers: usize = self
+            .streams
+            .iter()
+            .filter(|s| match s.service() {
+                Service::Youtube => yt_on,
+                Service::Spotify => sp_on,
+                _ => false,
+            })
+            .count();
+        let share = if active_cachers > 0 {
+            effective_total / active_cachers as u64
+        } else {
+            0
+        };
         for s in &self.streams {
-            s.set_cache_limit(bytes);
+            let limit = match s.service() {
+                Service::Youtube if yt_on => share,
+                Service::Spotify if sp_on => share,
+                _ => 0,
+            };
+            s.set_cache_limit(limit);
         }
         self.publish_stream_cache();
     }

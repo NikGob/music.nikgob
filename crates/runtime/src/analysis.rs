@@ -762,6 +762,15 @@ impl Shared {
         let mut pacer = Pacer::heavy(&self.stop, "sound analysis");
         let mut since_release = 0;
         while let Some((todo, kind)) = self.next() {
+            let playing = self.playing.load(Ordering::Relaxed);
+            // `bliss_audio::Song::analyze` spawns 5 internal threads at normal
+            // priority; account for multi-core load and back off further while
+            // music is actively playing so UI animations stay hitch-free.
+            let cores = match kind {
+                Kind::Bliss => if playing { 5 } else { 3 },
+                Kind::Embed | Kind::Sketch => if playing { 2 } else { 1 },
+            };
+            pacer.set_cores(cores);
             if !pacer.begin() {
                 self.done(todo.track_id, false);
                 break;

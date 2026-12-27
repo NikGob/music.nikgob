@@ -45,7 +45,6 @@ mod niche;
 mod novelty;
 mod open;
 mod picker;
-mod plus;
 mod radio;
 mod route;
 mod suggest;
@@ -74,7 +73,7 @@ use nikgob_recs::{
     Axes, Catalog, DAYLIST_LEN, DailyParams, DayPart, DiscoveryFilter, Ended, FEATURE_VERSION, Item, ModelInput, Mood,
     NewTrack, Pick, RadioParams, RadioState as Engine, Reason, Recs, SONGTYPE_RULES, ServiceSuggestions, Session, SongInput,
     SongTypes, StyleMix, TasteInput, TrackInfo, UserModel, VectorIndex, Weights, album_key, artist_key, daylist_title_in,
-    match_suggestions, song_key, stream_song_key, style_words_in,
+    match_suggestions, song_key, song_key_hash, stream_song_key, style_words_in,
 };
 use nikgob_view::{self as v, Command};
 use serde::{Deserialize, Serialize};
@@ -84,7 +83,6 @@ use crate::analysis::SoundIndex;
 use crate::quiet::lower_priority;
 use crate::import::Internal;
 
-pub(crate) use plus::PlusSave;
 pub(crate) use radio::RadioSave;
 pub(crate) use discover::{DiscoverInput, HOME_NEW_MORE};
 pub use tiles::{PreviewTile, preview_ready_tiles, preview_tile_days};
@@ -145,8 +143,11 @@ pub(crate) struct Snapshot {
     /// The model of the listener, its taste among it.
     pub model: UserModel,
     pub types: SongTypes,
-    /// The sound vectors of catalog tracks only.
-    pub index: VectorIndex<TrackId>,
+    /// The sound vectors of catalog tracks only (shared via `Arc` across
+    /// unchanged rebuilds to avoid re-cloning 50k vectors).
+    pub index: Arc<VectorIndex<TrackId>>,
+    /// `(source_index_revision, catalog_tracks_hash)` backing [`Self::index`].
+    pub index_sig: (u64, u64),
     /// Known songs and artists of the library and the dislikes (discovery
     /// and the new music of radios).
     pub filter: DiscoveryFilter,
@@ -154,9 +155,9 @@ pub(crate) struct Snapshot {
     pub artist_keys: HashMap<String, ArtistId>,
     /// [`album_key`]s of the library's releases (new releases it has).
     pub known_albums: HashSet<String>,
-    /// [`song_key`]s of every track ever played (a discovery that played
+    /// [`song_key_hash`]es of every track ever played (a discovery that played
     /// is not ignored).
-    pub played_songs: HashSet<String>,
+    pub played_songs: HashSet<u64>,
     /// Songs the services suggest that the library does not have, new
     /// indeed ([`Snapshot::is_new`]), strongest first.
     pub suggested_new: Vec<(StreamTrack, f32)>,
@@ -208,8 +209,8 @@ impl TrackProfiles {
 fn is_new(f: &DiscoveryFilter, t: &StreamTrack) -> bool {
     let key = stream_song_key(t);
     !f.known_ids.contains(&t.id)
-        && !f.known_songs.contains(&key)
-        && !f.known_songs.contains(&nikgob_recs::discover::stream_work_key(t))
+        && !f.is_known_song(&key)
+        && !f.is_known_song(&nikgob_recs::discover::stream_work_key(t))
         && !f.disliked_songs.contains(&key)
         && !t.artists.iter().any(|a| f.disliked_artists.contains(&artist_key(&a.name)))
         && t.playable
@@ -217,7 +218,7 @@ fn is_new(f: &DiscoveryFilter, t: &StreamTrack) -> bool {
 
 impl Snapshot {
     pub fn recs(&self) -> Recs<'_> {
-        Recs::new(&self.catalog, &self.model.taste, &self.index)
+        Recs::new(&self.catalog, &self.model.taste, self.index.as_ref())
             .local_only(self.local_only)
             .with_model(&self.model)
             .with_background(&self.background)
@@ -380,7 +381,6 @@ pub(crate) struct Built {
 pub(crate) enum Msg {
     Built(Box<Result<Built, String>>),
     Radio(radio::RadioMsg),
-    Plus(plus::PlusMsg),
     Discover(discover::DiscoverMsg),
     Suggest(suggest::SuggestMsg),
     Graph(graph::GraphMsg),
@@ -392,7 +392,6 @@ impl Msg {
         match self {
             Self::Built(_) => "a build came",
             Self::Radio(_) => "the radio",
-            Self::Plus(_) => "the guests",
             Self::Discover(_) => "new music",
             Self::Suggest(_) => "suggestions",
             Self::Graph(_) => "the graph",
@@ -487,8 +486,6 @@ pub(crate) struct RecsState {
     /// «Миксы для тебя» until its end.
     blends: Vec<(String, v::MixKey)>,
     pub(crate) radio: radio::RadioState,
-    /// «✦ С дополнением»: the guests of the playlist playing.
-    pub(crate) plus: plus::PlusState,
     pub(crate) discover: discover::DiscoverState,
     /// The background pass of the graph of similar music.
     pub(crate) graph: graph::GraphState,
@@ -510,6 +507,9 @@ pub(crate) struct RecsState {
     weights_unkept: bool,
     /// The skip model's features of the playing track at its start.
     skip_x: Option<(TrackId, [f32; nikgob_recs::model::G])>,
+    /// Deferred next-start lesson captured at `recs_started` and committed in
+    /// `recs_ended` only when the play is not skipped early.
+    pending_next: Option<(TrackId, [f32; nikgob_recs::model::F], Vec<[f32; nikgob_recs::model::F]>)>,
     /// The mixes of the world's page open.
     world: Option<WorldMixes>,
     /// Why a queue entry was picked, in its row's tooltip (bilingual so language switches republish without recomputing).
@@ -566,7 +566,6 @@ impl RecsState {
             row_more: 0,
             blends: Vec::new(),
             radio: radio::RadioState::default(),
-            plus: plus::PlusState::default(),
             discover: discover::DiscoverState::default(),
             graph: graph::GraphState::default(),
             niche: niche::NicheState::default(),
@@ -579,6 +578,7 @@ impl RecsState {
             weights_kept: None,
             weights_unkept: false,
             skip_x: None,
+            pending_next: None,
             world: None,
             why: HashMap::new(),
             run: crate::home_v2::Epoch::run(),

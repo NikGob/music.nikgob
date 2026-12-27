@@ -40,6 +40,8 @@ fn run_cmd(cwd: &Path, cmd: &str) -> anyhow::Result<()> {
 }
 
 fn main() {
+    println!("cargo:rerun-if-changed=build.rs");
+
     #[cfg(feature = "webui")]
     {
         let webui_dir = Path::new("webui");

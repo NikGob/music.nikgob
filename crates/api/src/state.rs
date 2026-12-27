@@ -176,12 +176,16 @@ impl PlayerState {
         }
     }
 
-    /// Scrubs owner-only markers (such as `liked`) when answering a guest.
+    /// Scrubs owner-only markers (`liked`, hardware/mesh `output`) when answering a guest (`SEC-09`).
     pub fn for_actor(mut self, actor: nikgob_view::ApiActor) -> Self {
-        if actor == nikgob_view::ApiActor::Guest
-            && let Some(t) = self.track.as_mut()
-        {
-            t.liked = false;
+        if actor == nikgob_view::ApiActor::Guest {
+            if let Some(t) = self.track.as_mut() {
+                t.liked = false;
+            }
+            self.output = OutputRef {
+                id: outputs::DEFAULT_ID.to_owned(),
+                name: outputs::DEFAULT_NAME.to_owned(),
+            };
         }
         self
     }
@@ -245,7 +249,7 @@ mod tests {
         st.player.duration = Some(Duration::from_millis(318_000));
         st.player.volume = 0.62;
         st.player.duck = Some(nikgob_view::DuckView { gain: 0.18, until_unix_ms: 1_763_300_008_000 });
-        st.queue.next = vec![nikgob_view::QueueEntry { entry: 7, track: row("All I Need", "Radiohead"), why: None, guest: false }];
+        st.queue.next = vec![nikgob_view::QueueEntry { entry: 7, track: row("All I Need", "Radiohead"), why: None }];
         st
     }
 
@@ -322,5 +326,28 @@ mod tests {
         let mut paused = st.clone();
         paused.player.status = Status::Paused;
         assert_ne!(a.change_key(), PlayerState::of(&paused, 1_763_300_000_000).change_key());
+    }
+
+    #[test]
+    fn guest_actor_scrubs_liked_and_output_identity() {
+        let mut st = fixture();
+        st.target = Some(nikgob_view::RemoteTarget {
+            node_id: "secret-mesh-node".into(),
+            name: "Living Room Pi".into(),
+            kind: nikgob_view::MeshKind::Pi,
+            link: nikgob_view::RemoteLink::Live,
+            volume: 1.0,
+            muted: false,
+            how: nikgob_view::RemoteHow::Attached,
+        });
+        let owner = PlayerState::of(&st, 100);
+        assert!(owner.track.as_ref().unwrap().liked);
+        assert_eq!(owner.output.id, "node:secret-mesh-node");
+        assert_eq!(owner.output.name, "Living Room Pi");
+
+        let guest = owner.for_actor(nikgob_view::ApiActor::Guest);
+        assert!(!guest.track.as_ref().unwrap().liked);
+        assert_eq!(guest.output.id, outputs::DEFAULT_ID);
+        assert_eq!(guest.output.name, outputs::DEFAULT_NAME);
     }
 }

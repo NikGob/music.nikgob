@@ -680,6 +680,15 @@ fn recs_patches(before: &Prefs, p: &Prefs) -> Vec<PrefPatch> {
     if p.sound_device != before.sound_device {
         out.push(PrefPatch::SoundDevice(p.sound_device));
     }
+    if p.karaoke_model != before.karaoke_model {
+        out.push(PrefPatch::KaraokeModel(p.karaoke_model));
+    }
+    if p.karaoke_cache_mb != before.karaoke_cache_mb {
+        out.push(PrefPatch::KaraokeCacheMb(p.karaoke_cache_mb));
+    }
+    if p.karaoke_show_button != before.karaoke_show_button {
+        out.push(PrefPatch::KaraokeShowButton(p.karaoke_show_button));
+    }
     out
 }
 

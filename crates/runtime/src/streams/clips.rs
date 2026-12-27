@@ -489,12 +489,11 @@ pub(crate) fn after_wait(waits: bool, status: nikgob_view::Status) -> AfterWait 
 
 impl Worker {
     /// The app picked the queue entry `e` (a radio, the wave, autoplay, a
-    /// mix of the home, a guest of «✦ С дополнением»), not the user.
+    /// mix of the home), not the user.
     fn app_queued(&mut self, e: Entry) -> bool {
         matches!(self.play_context, EventContext::HomeSection | EventContext::Radio)
             || self.autoplay_owns(e.id)
             || self.radio_origin(e.id).is_some()
-            || self.recs.plus.guests().contains(&e.id)
     }
 
     /// The video `e` would play when it is a clip the app queued whose song

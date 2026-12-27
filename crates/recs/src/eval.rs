@@ -72,7 +72,7 @@ use crate::pick::{Item, Recs};
 use crate::radio::{RadioParams, RadioSeed, RadioState};
 use crate::session::{Ended, Session, Verdict};
 use crate::songtype::{SongTypes, Voice};
-use crate::taste::{Catalog, DAY_MS, DayPart, EARLY_SKIP_MS, HOUR_MS, Play, SESSION_GAP_MS, TasteInput, TrackInfo};
+use crate::taste::{Catalog, DAY_MS, DayPart, HOUR_MS, Play, SESSION_GAP_MS, TasteInput, TrackInfo};
 
 pub mod synthetic;
 
@@ -210,6 +210,15 @@ pub struct Dataset {
     /// scale and its 256 values.
     #[serde(default)]
     pub embeddings: Vec<(TrackId, f32, Vec<i8>)>,
+    /// Each catalog track's 40-byte [`crate::sketch::SoundSketch`] (crest,
+    /// edges, 400-style summary), preserving style similarity in offline eval.
+    #[serde(default)]
+    pub sketches: Vec<(TrackId, Vec<u8>)>,
+    /// Neural sound-model vectors (`(stream_song_key, scale, 256×i8)`) for
+    /// entries in [`Self::new`], preserving neural preview matching & skip
+    /// repulsion without breaking [`DNew`] struct initializers.
+    #[serde(default)]
+    pub new_embeddings: Vec<(String, f32, Vec<i8>)>,
 }
 
 /// A [`Dataset`] as the engine takes it.
@@ -222,6 +231,8 @@ pub struct Parts {
     pub truth: HashMap<TrackId, f32>,
     /// [`Dataset::new`].
     pub new: Vec<DNew>,
+    /// Neural sound-model vectors for [`Self::new`], keyed by [`crate::stream_song_key`].
+    pub new_embeddings: HashMap<String, crate::embedding::Compact>,
 }
 
 impl Dataset {
@@ -272,6 +283,8 @@ impl Dataset {
             truth: Vec::new(),
             new: Vec::new(),
             embeddings: index.iter().filter_map(|(id, _)| index.embedding(id).map(|c| (id, c.scale, c.q.to_vec()))).collect(),
+            sketches: index.iter().filter_map(|(id, _)| index.sketch(id).map(|s| (id, s.to_bytes().to_vec()))).collect(),
+            new_embeddings: Vec::new(),
         }
     }
 
@@ -295,6 +308,17 @@ impl Dataset {
         for (id, scale, q) in &self.embeddings {
             if let Ok(q) = <[i8; crate::embedding::COMPACT_DIM]>::try_from(q.as_slice()) {
                 index.set_embedding(*id, crate::embedding::Compact { scale: *scale, q });
+            }
+        }
+        for (id, bytes) in &self.sketches {
+            if let Some(sketch) = crate::sketch::SoundSketch::from_bytes(bytes) {
+                index.set_sketch(*id, sketch);
+            }
+        }
+        let mut new_embeddings: HashMap<String, crate::embedding::Compact> = HashMap::new();
+        for (key, scale, q) in &self.new_embeddings {
+            if let Ok(q) = <[i8; crate::embedding::COMPACT_DIM]>::try_from(q.as_slice()) {
+                new_embeddings.insert(key.clone(), crate::embedding::Compact { scale: *scale, q });
             }
         }
         let edge = |e: &DEdge<TrackId>| Edge { from: e.0, to: e.1, rank: e.2, of: e.3, source: e.4 };
@@ -329,6 +353,7 @@ impl Dataset {
             },
             truth: self.truth.iter().copied().collect(),
             new: self.new.clone(),
+            new_embeddings,
         }
     }
 }
@@ -344,11 +369,27 @@ impl Parts {
     /// added by then.
     pub fn before(&self, t: UnixMs) -> TasteInput {
         let liked_later: HashSet<TrackId> = self.input.like_times.iter().filter(|(_, at)| *at >= t).map(|(id, _)| *id).collect();
+        let mut earliest_pl: HashMap<TrackId, UnixMs> = HashMap::new();
+        for &(id, at) in &self.input.playlist_entries {
+            earliest_pl.entry(id).and_modify(|x| *x = (*x).min(at)).or_insert(at);
+        }
+        let playlists: Vec<Vec<TrackId>> = self
+            .input
+            .playlists
+            .iter()
+            .map(|list| {
+                list.iter()
+                    .copied()
+                    .filter(|id| earliest_pl.get(id).is_none_or(|&at| at < t))
+                    .collect()
+            })
+            .collect();
         TasteInput {
             events: self.input.events.iter().filter(|p| p.ts < t).copied().collect(),
             likes: self.input.likes.iter().filter(|id| !liked_later.contains(id)).copied().collect(),
             like_times: self.input.like_times.iter().filter(|(_, at)| *at < t).copied().collect(),
             playlist_entries: self.input.playlist_entries.iter().filter(|(_, at)| *at < t).copied().collect(),
+            playlists,
             suggested_tracks: Vec::new(),
             suggested_artists: Vec::new(),
             ..self.input.clone()
@@ -455,7 +496,7 @@ pub struct WaveStats {
 }
 
 /// How sessions of «Моя волна» did ([`wave_session`]).
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct WaveSessionStats {
     pub sessions: usize,
     /// The share of new music played at «Знакомое», «Баланс», «Больше
@@ -533,7 +574,7 @@ struct Starts {
 }
 
 impl Starts {
-    fn of(events: &[Play]) -> Self {
+    fn of(catalog: &Catalog, events: &[Play]) -> Self {
         let mut sorted: Vec<&Play> = events.iter().filter(|p| p.origin != Some(EventOrigin::Import)).collect();
         sorted.sort_by_key(|p| (p.ts, p.kind == EventType::Start));
         let mut list: Vec<(UnixMs, TrackId, Ended, usize)> = Vec::new();
@@ -554,7 +595,7 @@ impl Starts {
                 }
                 EventType::Complete | EventType::Skip => {
                     if let Some(k) = open.remove(&p.track) {
-                        list[k].2 = ended_of(p);
+                        list[k].2 = ended_of(catalog, p);
                         ends[k] = p.ts;
                     }
                 }
@@ -572,18 +613,14 @@ impl Starts {
     }
 }
 
-fn ended_of(p: &Play) -> Ended {
-    match p.kind {
-        EventType::Complete => Ended::Complete,
-        _ if p.end_reason == Some(EndReason::AppClosed) => Ended::Open,
-        _ if p.position_ms.is_some_and(|x| x < EARLY_SKIP_MS) => Ended::Early,
-        _ => Ended::Late,
-    }
+fn ended_of(catalog: &Catalog, p: &Play) -> Ended {
+    let dur = catalog.get(p.track).and_then(|t| t.duration_ms);
+    crate::session::play_ended(p.kind, p.end_reason, p.position_ms, dur)
 }
 
 /// The session going on just before `t`, of the history's events (its
 /// starts and how each ended).
-fn session_before(events: &[Play], t: UnixMs) -> Session {
+fn session_before(catalog: &Catalog, events: &[Play], t: UnixMs) -> Session {
     let mut sorted: Vec<&Play> = events.iter().filter(|p| p.ts < t && p.origin != Some(EventOrigin::Import)).collect();
     sorted.sort_by_key(|p| (p.ts, p.kind == EventType::Start));
     // Back to the start of the session.
@@ -600,8 +637,11 @@ fn session_before(events: &[Play], t: UnixMs) -> Session {
             (EventType::Start, _) => {
                 s.start(p.track, p.ts, p.context, p.origin);
             }
-            (EventType::Complete | EventType::Skip, Some(at)) => s.end_at(p.track, ended_of(p), at, None, None),
-            (EventType::Complete | EventType::Skip, None) => s.end(p.track, ended_of(p)),
+            (EventType::Complete | EventType::Skip, Some(at)) => {
+                let dur = catalog.get(p.track).and_then(|t| t.duration_ms);
+                s.end_at(p.track, ended_of(catalog, p), at, dur, None);
+            }
+            (EventType::Complete | EventType::Skip, None) => s.end(p.track, ended_of(catalog, p)),
             (EventType::Seek, Some(to)) => s.seek(p.track, None, to),
             (EventType::Like, _) => s.like(p.track),
             _ => {}
@@ -867,10 +907,12 @@ pub fn new_candidates(parts: &Parts, model: &UserModel) -> Vec<NewCandidate> {
         .new
         .iter()
         .map(|d| {
+            let key = crate::stream_song_key(&d.track);
+            let embedding = parts.new_embeddings.get(&key).copied();
             let v: Option<Vector> = d.vector.as_ref().and_then(|v| <[f32; DIM]>::try_from(v.as_slice()).ok());
             let near: Vec<usize> = d.near.iter().filter_map(|t| model.position(*t)).collect();
             let voice = match v.as_ref() {
-                Some(v) => mix_new::voice_near(model, &parts.index, v, None),
+                Some(v) => mix_new::voice_near(model, &parts.index, v, embedding.as_ref()),
                 None => mix_new::voice_of(model, &near),
             };
             NewCandidate {
@@ -881,7 +923,7 @@ pub fn new_candidates(parts: &Parts, model: &UserModel) -> Vec<NewCandidate> {
                 near,
                 weight: d.weight,
                 vector: v,
-                embedding: None,
+                embedding,
                 artist_tracks: d.artist.map(|a| model.of_artist(a).iter().map(|&i| i as usize).collect()).unwrap_or_default(),
             }
         })
@@ -922,7 +964,7 @@ pub fn open_pool(parts: &Parts, model: &UserModel) -> Vec<OpenCandidate> {
 /// Evaluates the engine on `parts` (see the module docs).
 pub fn evaluate(name: &str, parts: &Parts, opts: &Options) -> Report {
     let events = &parts.input.events;
-    let starts = Starts::of(events);
+    let starts = Starts::of(&parts.catalog, events);
     let mut report = Report { name: name.to_owned(), tracks: parts.catalog.len(), events: events.len(), starts: starts.list.len(), ..Report::default() };
     let (Some(first), Some(last)) = (starts.list.first().map(|s| s.0), starts.list.last().map(|s| s.0)) else {
         return report;
@@ -943,7 +985,7 @@ pub fn evaluate(name: &str, parts: &Parts, opts: &Options) -> Report {
     let homes = home_mixes(parts, &cached, &suits, 1);
     report.mixes_ms = t0.elapsed().as_secs_f32() * 1e3;
     let t0 = Instant::now();
-    let _ = autoplay(parts, &cached, &suits, session_before(events, last + 1), opts.autoplay_len);
+    let _ = autoplay(parts, &cached, &suits, session_before(&parts.catalog, events, last + 1), opts.autoplay_len);
     report.autoplay_ms = t0.elapsed().as_secs_f32() * 1e3;
     let t0 = Instant::now();
     let graph = crate::graph::SimGraph::build(&parts.catalog, &parts.graph);
@@ -1012,7 +1054,7 @@ pub fn evaluate(name: &str, parts: &Parts, opts: &Options) -> Report {
         x += step;
         let (t, next, _, sess) = starts.list[k];
         let model = parts.model_at(t);
-        let session = session_before(events, t);
+        let session = session_before(&parts.catalog, events, t);
         if session.is_empty() {
             continue;
         }
@@ -1127,7 +1169,7 @@ pub fn evaluate(name: &str, parts: &Parts, opts: &Options) -> Report {
             let session = Session::default();
             calm.add(&wave(parts, &model, &suits, &pool, &WaveFilter { novelty: USER_NEW_SHARE, character: Character::Calm, ..WaveFilter::default() }, &session, WAVE_LEN));
             any.add(&wave(parts, &model, &suits, &pool, &WaveFilter { novelty: USER_NEW_SHARE, ..WaveFilter::default() }, &session, WAVE_LEN));
-            sessions.add(&wave_session(parts, &model, &suits, &pool, &session_before(events, t)));
+            sessions.add(&wave_session(parts, &model, &suits, &pool, &session_before(&parts.catalog, events, t)));
         }
     }
     report.mixes = mixes.stats(n);

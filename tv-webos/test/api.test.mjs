@@ -1,9 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
 import api from '../js/api.js';
 
-const {Api, origin, stateOf} = api;
+const {Api, origin, stateOf, sha256, solvePow} = api;
 const state = {status:'playing',track:{id:'a'},rate:1,position_ms:42};
 const guest = {actor:'guest',preset:'full',rights:['media','player','read']};
 function mock(...answers) {
@@ -19,10 +20,25 @@ function mock(...answers) {
 
 test('host parsing, default port, IPv6 and invalid inputs', () => {
   assert.equal(origin(' pc.local '),'http://pc.local:47210');
+  assert.equal(origin('192.168.1.2'),'http://192.168.1.2:47210');
+  assert.equal(origin('[::1]'),'http://[::1]:47210');
+  assert.equal(origin('https://music.example.com'),'https://music.example.com');
+  assert.equal(origin('https://music.example.com/'),'https://music.example.com');
   assert.equal(origin('https://[::1]:8012/'),'https://[::1]:8012');
+  assert.equal(origin('http://host'),'http://host');
   assert.equal(origin('http://host:80'),'http://host');
+  assert.equal(origin('http://192.168.1.2:47210'),'http://192.168.1.2:47210');
   for(const s of ['file:///x','http://user@pc','a/b','pc?name=2','pc:70000',''])
     assert.throws(() => origin(s), {code:'address'});
+});
+
+test('pure JavaScript SHA-256 and pairing PoW match Node crypto', () => {
+  const body = '{"device":"TV"}';
+  assert.equal(sha256(body), createHash('sha256').update(body).digest('hex'));
+  const header = solvePow(body, 0, 1700000000);
+  const nonce = header.split(':')[3];
+  const bodyHash = createHash('sha256').update(body).digest('hex');
+  assert.equal(createHash('sha256').update(`nikgob-pow:v1:1700000000:0:${bodyHash}:${nonce}`).digest('hex').length, 64);
 });
 
 test('Guest verification precedes state, bearer headers stay out of REST URLs', async () => {
@@ -196,10 +212,14 @@ test('Quick Connect pairing helpers start, poll, format code and build TV URL', 
   assert.equal(started.code, '482917');
   assert.equal(calls[0].method, 'POST');
   assert.equal(calls[0].url, 'https://relay.test/api/tv-pair/start');
+  assert.match(calls[0].headers['X-Share-PoW'], /^v1:\d+:16:[0-9a-z]+$/);
   assert.deepEqual(JSON.parse(calls[0].body), { device: 'LG OLED' });
 
   const p1 = await pollPairing('pid_123', 'sec_456', req, undefined, 'https://relay.test');
   assert.equal(p1.status, 'pending');
+  assert.equal(calls[1].method, 'POST');
+  assert.equal(calls[1].url, 'https://relay.test/api/tv-pair/poll');
+  assert.deepEqual(JSON.parse(calls[1].body), { pair_id: 'pid_123', poll_secret: 'sec_456' });
   const p2 = await pollPairing('pid_123', 'sec_456', req, undefined, 'https://relay.test');
   assert.equal(p2.status, 'approved');
   assert.equal(p2.host, 'http://192.168.1.10:47210');

@@ -2,7 +2,7 @@
 //! dials, the incoming connections, and the tunnel (a child of the service
 //! module: it reads the ring and the state as they are there).
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -63,6 +63,39 @@ impl Drop for PairPeerGuard {
     fn drop(&mut self) {
         self.sh.pair_peers.lock().remove(&self.peer);
     }
+}
+
+struct HandshakeIpGuard {
+    sh: Arc<Shared>,
+    ip: IpAddr,
+}
+
+impl Drop for HandshakeIpGuard {
+    fn drop(&mut self) {
+        let mut map = self.sh.handshake_ips.lock();
+        if let Some(count) = map.get_mut(&self.ip) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                map.remove(&self.ip);
+            }
+        }
+    }
+}
+
+fn try_acquire_handshake_ip(sh: &Arc<Shared>, ip: IpAddr) -> Option<HandshakeIpGuard> {
+    let ip = ip.to_canonical();
+    let mut map = sh.handshake_ips.lock();
+    let count = map.entry(ip).or_insert(0);
+    if *count >= MAX_HANDSHAKES_PER_IP {
+        return None;
+    }
+    *count += 1;
+    Some(HandshakeIpGuard { sh: sh.clone(), ip })
+}
+
+fn migration_time_ok(issued_ms: i64, now: i64) -> bool {
+    issued_ms <= now.saturating_add(MAX_CLOCK_SKEW_MS)
+        && now.saturating_sub(issued_ms) <= crate::ring::MIGRATION_TTL_MS
 }
 
 impl Shared {
@@ -216,8 +249,8 @@ impl Shared {
             return false;
         }
         let now = now_ms();
-        if issued_ms > now || now.saturating_sub(issued_ms) > crate::ring::MIGRATION_TTL_MS {
-            log::warn!("mesh: rejected expired ring migration from {}", peer.fmt_short());
+        if !migration_time_ok(issued_ms, now) {
+            log::warn!("mesh: rejected expired or future ring migration from {}", peer.fmt_short());
             return false;
         }
         let target = match Ring::received(to_ring, &self.key.public(), cert.clone(), members, revoked) {
@@ -1022,8 +1055,12 @@ impl Shared {
             return;
         };
         drop(permit);
-        let n = self.track_http(&peer, &conn, first.scope);
-        let slots = self.stream_slots(&peer);
+        let Some(n) = self.track_http(&peer, &conn, first.scope) else {
+            log::debug!("mesh: too many HTTP tunnel connections from {}", peer.fmt_short());
+            conn.close(VarInt::from_u32(4), b"too many http conns");
+            return;
+        };
+        let slots = self.stream_slots(&peer, first.scope);
         loop {
             // A place among the device's running requests first: past
             // [`MAX_STREAMS`] its next stream waits (QUIC holds it back).
@@ -1100,10 +1137,26 @@ pub(super) async fn accept_loop(sh: Arc<Shared>, node: Arc<Node>) {
             IncomingAddr::Ip(a) => Some(a),
             _ => None,
         };
+        let ip_guard = match from {
+            Some(addr) => match try_acquire_handshake_ip(&sh, addr.ip()) {
+                Some(g) => Some(g),
+                None => {
+                    log::debug!("mesh: per-IP handshake cap reached for {}; turning away", addr.ip());
+                    drop(permit);
+                    drop(incoming);
+                    continue;
+                }
+            },
+            None => None,
+        };
         let (sh, node) = (sh.clone(), node.clone());
         tokio::spawn(async move {
+            let _ip_guard = ip_guard;
             match tokio::time::timeout(HANDSHAKE, incoming).await {
-                Ok(Ok(conn)) => sh.incoming(node, conn, permit, from).await,
+                Ok(Ok(conn)) => {
+                    drop(_ip_guard);
+                    sh.incoming(node, conn, permit, from).await;
+                }
                 Ok(Err(e)) => log::debug!("mesh: an incoming connection failed: {e}"),
                 Err(_) => log::debug!("mesh: an incoming connection timed out"),
             }
@@ -1266,6 +1319,16 @@ mod heartbeat_tests {
         assert_eq!(heartbeat_for_version("0.2.4-dev"), HEARTBEAT);
         assert_eq!(heartbeat_for_version("0.3.0"), HEARTBEAT);
         assert_eq!(heartbeat_for_version("1.0.0"), HEARTBEAT);
+    }
+
+    #[test]
+    fn migration_accepts_minor_forward_clock_skew_and_rejects_excessive_future_or_expired() {
+        let now = 1_700_000_000_000i64;
+        assert!(migration_time_ok(now, now));
+        assert!(migration_time_ok(now + 15_000, now), "15 s forward NTP skew allowed");
+        assert!(migration_time_ok(now + MAX_CLOCK_SKEW_MS, now));
+        assert!(!migration_time_ok(now + MAX_CLOCK_SKEW_MS + 1, now), "past skew tolerance rejected");
+        assert!(!migration_time_ok(now - crate::ring::MIGRATION_TTL_MS - 1, now), "expired rejected");
     }
 }
 

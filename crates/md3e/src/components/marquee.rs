@@ -390,10 +390,11 @@ pub fn paint_clipped_moving(
         paint_copy(at.x - dx + span);
     }
     // While holding still at the start of the loop, sleep until motion resumes;
-    // while gliding, paint at full native display refresh rate for silky motion.
+    // while gliding, cap passive background wake cadence to 60 Hz (sub-pixel smooth
+    // via `afloat` without forcing 144-240 Hz full-window redraws on idle screens).
     match loop_hold_remaining(t, span) {
         Some(rem) if rem > 0.016 => ctx.request_repaint_after(Duration::from_secs_f64(rem)),
-        _ => ctx.request_repaint(),
+        _ => ctx.request_repaint_after(Duration::from_millis(16)),
     }
     max_w
 }

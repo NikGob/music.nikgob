@@ -4,6 +4,10 @@
     <string name="channel_playback_desc">Управление воспроизведением и обложка на экране блокировки</string>
     <string name="channel_sync_name">Синхронизация библиотеки</string>
     <string name="channel_sync_desc">Фоновая загрузка треков с твоих устройств</string>
+    <string name="channel_updates_name">Обновления приложения</string>
+    <string name="channel_updates_desc">Требуется подтверждение установки обновления</string>
+    <string name="update_confirm_title">Подтвердите обновление приложения</string>
+    <string name="update_confirm_text">Нажмите, чтобы завершить установку скачанного обновления</string>
     <string name="sync_title">Синхронизация библиотеки</string>
     <string name="action_prev">Назад</string>
     <string name="action_play">Играть</string>

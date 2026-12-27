@@ -7,16 +7,16 @@
 # Cargo.toml and runs makepkg there.
 
 pkgname=music.nikgob
-pkgver=0.2.5
+pkgver=0.2.7
 pkgrel=1
 pkgdesc='Desktop music player: a local library with streaming services, lyrics and recommendations'
 arch=('x86_64')
 url='https://github.com/NikGob/music.nikgob'
 license=('LicenseRef-PolyForm-Strict-1.0.0')
 # Linked (readelf): GTK, WebKitGTK and their stack for the sign-in window
-# and the file dialogs, ALSA under cpal, OpenSSL under native-tls. Loaded
-# with dlopen at run time and so invisible to ldd and namcap: libwayland,
-# libxkbcommon and the X11 libraries (winit), libGL and libEGL (glutin).
+# and the file dialogs, ALSA under cpal. Loaded with dlopen at run time and
+# so invisible to ldd and namcap: libwayland, libxkbcommon and the X11
+# libraries (winit), libGL and libEGL (glutin).
 depends=(
   'alsa-lib'
   'gdk-pixbuf2'
@@ -32,7 +32,6 @@ depends=(
   'libxi'
   'libxkbcommon'
   'libxrandr'
-  'openssl'
   'wayland'
   'webkit2gtk-4.1'
 )

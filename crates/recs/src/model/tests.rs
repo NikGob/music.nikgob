@@ -820,3 +820,43 @@ fn a_days_import_counts_only_what_had_come() {
     let later = UserModel::build(&cat, &TasteInput::default(), ModelInput { index: &idx, types: None, weights: None, graph: None }, day + 20 * HOUR_MS);
     assert_eq!(later.arrival_at(0), 0.0, "once the day brought an import, none of it");
 }
+
+/// Early-skipped (<30 s) manual starts never teach positive next-start weights
+/// in `UserModel::build` or `replay`: rapid manual browsing/leafing over
+/// skipped tracks cannot flip `skip_push` or `aff_long` negative.
+#[test]
+fn early_skipped_manual_starts_do_not_teach_next_model() {
+    let cat = Catalog::new((0..20u128).map(|i| info(i, &[(i / 2) as u32], Some(i / 4)).with_duration(Some(200_000))));
+    let mut idx = VectorIndex::new();
+    for i in 0..20u128 {
+        idx.insert(tid(i), line((i as f32) * 0.25));
+    }
+    let mut base_events = Vec::new();
+    let mut ts = T0 - 20 * DAY_MS;
+    for day in 0..10 {
+        let mut t = ts + day * DAY_MS;
+        for track in 0..4u128 {
+            base_events.extend(played(track, t, EventOrigin::Manual, EventContext::Album, None, None));
+            t += 220_000;
+        }
+    }
+    let clean = UserModel::build(&cat, &TasteInput { events: base_events.clone(), ..TasteInput::default() }, input(&idx), T0);
+    assert!(clean.weights.next.seen >= 25, "completed transitions teach: {}", clean.weights.next.seen);
+
+    // Add 80 early-skipped manual starts browsing consecutive tracks near
+    // just-skipped sounds: `next.seen` and `next.w` must stay immune to them.
+    let mut with_skips = base_events;
+    ts = T0 - 5 * DAY_MS;
+    for sess in 0..8 {
+        let mut t = ts + sess * 10 * HOUR_MS;
+        for k in 0..10u128 {
+            let track = 10 + k;
+            with_skips.extend(played(track, t, EventOrigin::Manual, EventContext::Library, Some(6_000), Some(EndReason::UserNext)));
+            t += 15_000;
+        }
+    }
+    let noisy = UserModel::build(&cat, &TasteInput { events: with_skips, ..TasteInput::default() }, input(&idx), T0);
+    assert_eq!(noisy.weights.next.seen, clean.weights.next.seen, "early-skipped starts must not increment next.seen");
+    assert!(noisy.weights.next.w[F_SKIP_PUSH] > 0.0, "skip_push must stay positive: {}", noisy.weights.next.w[F_SKIP_PUSH]);
+    assert!(noisy.weights.next.w[F_AFF_LONG] > 0.0, "aff_long must stay positive: {}", noisy.weights.next.w[F_AFF_LONG]);
+}

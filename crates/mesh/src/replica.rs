@@ -994,6 +994,16 @@ pub(crate) async fn run(sh: Arc<Shared>) {
     let me = sh.key.public().to_string();
     let ctl = Arc::new(Ctl::new(RATE));
     let mut st = Puller { saved: load_saved(&sh), ..Puller::default() };
+    {
+        let lib_dir = sh.rt.state().prefs.library_dir.clone();
+        let storing = st.saved.as_ref().is_some_and(|a| a.profile.stores());
+        let _ = tokio::task::spawn_blocking(move || {
+            let empty = HashSet::new();
+            let keep = (!storing).then_some(&empty);
+            io::sweep_stale_parts(&lib_dir, keep, io::PART_STALE);
+        })
+        .await;
+    }
     let mut tasks: JoinSet<Done> = JoinSet::new();
     turn(&sh, &lib, &me, &ctl, &mut st, &mut tasks).await;
     loop {
@@ -1115,8 +1125,17 @@ async fn turn(sh: &Arc<Shared>, lib: &Library, me: &str, ctl: &Arc<Ctl>, st: &mu
     let keeps = assigned.as_ref().filter(|a| a.profile.stores() && a.profile.format().ready());
     let Some(a) = keeps.filter(|_| running && !dirs.library.as_os_str().is_empty()).cloned() else {
         ctl.stop.store(true, Ordering::Relaxed);
-        if st.plan_for.is_some() || !st.queue.is_empty() {
+        let dropped = st.plan_for.is_some() || !st.queue.is_empty();
+        if dropped {
             drop_plan(st, ctl);
+        }
+        if dropped && tasks.is_empty() && !dirs.library.as_os_str().is_empty() {
+            let lib_dir = dirs.library.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                let empty = HashSet::new();
+                io::sweep_stale_parts(&lib_dir, Some(&empty), Duration::ZERO);
+            })
+            .await;
         }
         show(sh, st, ctl, tasks, false);
         return;
@@ -1128,6 +1147,14 @@ async fn turn(sh: &Arc<Shared>, lib: &Library, me: &str, ctl: &Arc<Ctl>, st: &mu
     if plan_changed {
         log::info!("replica: the profile, pins, or format mode changed; planned again");
         drop_plan(st, ctl);
+        if tasks.is_empty() {
+            let lib_dir = dirs.library.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                let empty = HashSet::new();
+                io::sweep_stale_parts(&lib_dir, Some(&empty), Duration::ZERO);
+            })
+            .await;
+        }
     }
     let here = sh.replica.paused.lock().clone();
     let paused = paused_by(&here, &owner_presences(sh), me) || net_paused;
@@ -1331,5 +1358,37 @@ mod tuning_tests {
         let older_b = Assigned { updated_ms: ts - 1, ..b.clone() };
         assert!(!should_adopt(Some(&a), &older_b));
         assert!(should_adopt(Some(&older_b), &a));
+    }
+
+    #[test]
+    fn sweep_stale_parts_cleans_opus_orphans_aged_and_dropped_plan_parts() {
+        let lib = tempfile::tempdir().unwrap();
+        let dir = lib.path().join(".musiclib").join("replica");
+        std::fs::create_dir_all(&dir).unwrap();
+        let tok1 = "a".repeat(32);
+        let tok2 = "b".repeat(32);
+        let tok3 = "c".repeat(32);
+
+        let opus = dir.join(format!("t-1.{tok1}.opus.part"));
+        let orphan_meta = dir.join(format!("t-2.{tok2}.meta"));
+        let active_part = dir.join(format!("t-3.{tok3}.part"));
+        let active_meta = dir.join(format!("t-3.{tok3}.meta"));
+        std::fs::write(&opus, b"partial-opus").unwrap();
+        std::fs::write(&orphan_meta, b"hash\nflac").unwrap();
+        std::fs::write(&active_part, b"audio-bytes").unwrap();
+        std::fs::write(&active_meta, b"hash\nflac").unwrap();
+
+        // Startup sweep with PART_STALE removes .opus.part and orphan .meta, keeps fresh active .part/.meta.
+        io::sweep_stale_parts(lib.path(), None, io::PART_STALE);
+        assert!(!opus.exists());
+        assert!(!orphan_meta.exists());
+        assert!(active_part.exists());
+        assert!(active_meta.exists());
+
+        // Plan change sweep with empty keep set removes unneeded active parts too.
+        let empty = HashSet::new();
+        io::sweep_stale_parts(lib.path(), Some(&empty), Duration::ZERO);
+        assert!(!active_part.exists());
+        assert!(!active_meta.exists());
     }
 }

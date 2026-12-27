@@ -15,7 +15,12 @@ function fixture(...data) {
 }
 test('normalizes LAN origins and explicit ports',()=>{
   assert.equal(origin(' 192.168.1.1/ '),'http://192.168.1.1:47210')
-  assert.equal(origin('https://Example.local'),'https://example.local:47210')
+  assert.equal(origin('10.0.0.1'),'http://10.0.0.1:47210')
+  assert.equal(origin('[::1]'),'http://[::1]:47210')
+  assert.equal(origin('https://Example.local'),'https://example.local')
+  assert.equal(origin('https://music.example.com/'),'https://music.example.com')
+  assert.equal(origin('https://music.example.com:8443'),'https://music.example.com:8443')
+  assert.equal(origin('http://host'),'http://host')
   assert.equal(origin('http://localhost:80/'),'http://localhost')
   assert.equal(origin('[::1]:8443'),'http://[::1]:8443')
   for (const bad of ['','ftp://pc','a b','pc?x','user@pc','pc/api','pc#foo','pc:99999']) assert.throws(()=>origin(bad),{code:'address'})
@@ -30,13 +35,13 @@ test('guest with media can stream, only allowlisted media and events carry token
   assert.equal(calls[0].credentials,'omit')
   assert.equal(calls[0].redirect,'error')
   assert.equal(api.audio('a/b'),'http://10.0.0.1:47210/v1/media/tracks/a%2Fb/audio?token=a%2Bb%2F%3F')
-  assert.ok(api.cover({cover:'/v1/media/albums/A_B-1/cover'}).endsWith('/cover?token=a%2Bb%2F%3F'))
+  assert.equal(api.cover({cover:'/v1/media/albums/A_B-1/cover'}),'http://10.0.0.1:47210/v1/media/albums/A_B-1/cover')
   for (const cover of ['//example.org','/v1/media/albums/../cover','/v1/media/albums/a/cover?x']) assert.equal(api.cover({cover}),'')
   await assert.rejects(api.command('toggle'),{code:'needPlayer'})
 })
 test('read-only without media reports required rights and control-only cannot stream',async()=>{
-  await assert.rejects(fixture({rights:['read']}).api.connect(),{code:'needMedia'})
-  const {api}=fixture({rights:['read','player']},state)
+  await assert.rejects(fixture({actor:'guest',rights:['read']}).api.connect(),{code:'needMedia'})
+  const {api}=fixture({actor:'guest',rights:['read','player']},state)
   await api.connect()
   assert.throws(()=>api.audio('abc'),{code:'needMedia'})
   await assert.rejects(api.command('volume',{volume:.4}),{code:'needPlayer'})
@@ -74,25 +79,52 @@ test('tracks, album search, playlist pagination, queue and timed lyrics',async()
   await assert.rejects(api.detail('album','b'),{code:'invalid'})
   await assert.rejects(api.search('','track'),{code:'invalid'})
 })
-test('SSE named events, malformed payloads, clock and cleanup',()=>{
+test('SSE named events, malformed payloads, clock and cleanup',async()=>{
   for (const data of ['bad','{}','null']) assert.equal(eventState({type:'state',data}),null)
   assert.equal(eventState({type:'zone',data:JSON.stringify(state)}),null)
   assert.throws(()=>stateOf({...state,status:'idle'}),{code:'invalid'})
   assert.equal(clock(state,100),1100)
   assert.equal(clock(state,3000),3000)
   assert.equal(clock({...state,rate:0},3000),800)
-  let source,received
-  class Source {
-    constructor(url) {source=this; this.url=url}
-    addEventListener(name,fn){this[name]=fn}
-    close(){this.closed=true}
-  }
-  const close=fixture().api.subscribe(s=>received=s,()=>{},Source)
-  assert.ok(source.url.endsWith('events?token=a%2Bb%2F%3F'))
-  source.state({type:'state',target:source,data:JSON.stringify(state)})
+  let received,options
+  const api = new Api('10.0.0.1','a+b/?',async (url,request)=>{
+    options={url,request}
+    const stream = new ReadableStream({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode('event: state\r\ndata: '+JSON.stringify(state).slice(0,40)))
+        controller.enqueue(new TextEncoder().encode(JSON.stringify(state).slice(40)+'\n\n'))
+      }
+    })
+    return new Response(stream,{headers:{'Content-Type':'text/event-stream'}})
+  })
+  const close=api.subscribe(s=>received=s,()=>{})
+  for (let i=0; !options && i<20; i++) await new Promise(resolve=>setTimeout(resolve,1))
+  assert.equal(options.url,'http://10.0.0.1:47210/v1/events')
+  assert.equal(options.request.headers.Authorization,'Bearer a+b/?')
+  assert.equal(options.request.headers.Accept,'text/event-stream')
+  for (let i=0; !received && i<20; i++) await new Promise(resolve=>setTimeout(resolve,1))
   assert.deepEqual(received,state)
   close()
-  assert.ok(source.closed)
+})
+
+test('guest-only tokens are enforced and cover fetch uses a header',async()=>{
+  for (const info of [{actor:'owner',rights:['read','media']},{actor:'agent',rights:['read','media']},
+    {actor:'guest',rights:['read','media','library']}]) {
+    const {api}=fixture(info,state)
+    await assert.rejects(api.connect(),{code:'guestOnly'})
+    assert.equal(api.actor,null)
+    assert.deepEqual(api.rights,[])
+  }
+  let request
+  const {api}=fixture({actor:'guest',rights:['read','media']},state,new Blob(['image']))
+  await api.connect()
+  api.request = async (url,options) => { request={url,options}; return new Response(new Blob(['image'])) }
+  const blob=await api.fetchCover({cover:'/v1/media/albums/ab-1/cover'})
+  assert.ok(blob instanceof Blob)
+  assert.equal(request.url,'http://10.0.0.1:47210/v1/media/albums/ab-1/cover')
+  assert.equal(request.options.headers.Authorization,'Bearer a+b/?')
+  assert.equal(request.options.credentials,'omit')
+  assert.equal(request.url.includes('?token='),false)
 })
 test('offline host, auth rejection and invalid JSON are distinct',async()=>{
   for (const [request,code] of [[async()=>{throw Error()},'network'],

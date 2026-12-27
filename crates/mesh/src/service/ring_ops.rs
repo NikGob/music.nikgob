@@ -197,6 +197,7 @@ impl Shared {
             streams: Mutex::new(HashMap::new()),
             pair_sem: Arc::new(Semaphore::new(MAX_PAIR_CONNS)),
             pair_peers: Mutex::new(HashSet::new()),
+            handshake_ips: Mutex::new(HashMap::new()),
             library: ctx.library,
             heads_at: AtomicU64::new(u64::MAX),
             refreshing_heads: tokio::sync::Mutex::new(()),
@@ -242,24 +243,39 @@ impl Shared {
         });
     }
 
-    pub(super) fn track_http(&self, peer: &PublicKey, conn: &Connection, scope: MeshScope) -> u64 {
+    pub(super) fn track_http(&self, peer: &PublicKey, conn: &Connection, scope: MeshScope) -> Option<u64> {
         let mut g = self.http_in.lock();
+        let cap = if scope == MeshScope::Owner {
+            MAX_HTTP_CONNS_PER_OWNER
+        } else {
+            MAX_HTTP_CONNS_PER_GUEST
+        };
+        let active = g.1.iter().filter(|h| &h.peer == peer).count();
+        if active >= cap {
+            return None;
+        }
         g.0 += 1;
         let n = g.0;
         g.1.push(HttpIn { n, peer: *peer, conn: conn.clone(), scope });
-        n
+        Some(n)
     }
 
     pub(super) fn untrack_http(&self, n: u64) {
         self.http_in.lock().1.retain(|h| h.n != n);
     }
 
-    pub(super) fn stream_slots(&self, peer: &PublicKey) -> Arc<Semaphore> {
-        self.streams
-            .lock()
-            .entry(*peer)
-            .or_insert_with(|| Arc::new(Semaphore::new(MAX_STREAMS)))
-            .clone()
+    pub(super) fn stream_slots(&self, peer: &PublicKey, scope: MeshScope) -> Arc<Semaphore> {
+        let limit = if scope == MeshScope::Owner { MAX_STREAMS } else { MAX_GUEST_STREAMS };
+        let mut map = self.streams.lock();
+        match map.entry(*peer) {
+            std::collections::hash_map::Entry::Occupied(mut e) => {
+                if e.get().0 != scope {
+                    e.insert((scope, Arc::new(Semaphore::new(limit))));
+                }
+                e.get().1.clone()
+            }
+            std::collections::hash_map::Entry::Vacant(e) => e.insert((scope, Arc::new(Semaphore::new(limit)))).1.clone(),
+        }
     }
 
     /// The code and Join-Me ticket files of a headless instance, as the state is.

@@ -331,4 +331,14 @@ impl UserModel {
         let scored = cands.iter().map(|&c| self.features(m, c)).collect();
         step(next, self.features(m, target), scored);
     }
+
+    /// Captures a deferred next-start training lesson `(target_features,
+    /// top_candidate_features)` at `m` under `next`, so callers can commit it
+    /// via `next.observe(&target, &cands)` only after the play completes or
+    /// survives past [`crate::session::REJECTED_SHARE`] (never on early skips).
+    pub fn prepare_next_lesson(&self, next: &Model, m: &Moment, target: usize) -> ([f32; F], Vec<[f32; F]>) {
+        let cands = self.candidates(m, &|c| c != target);
+        let scored = cands.iter().map(|&c| self.features(m, c)).collect();
+        (self.features(m, target), super::replay::top_candidates(next, scored))
+    }
 }

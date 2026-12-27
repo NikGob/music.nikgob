@@ -55,7 +55,7 @@ desktop = [
 [dependencies]
 nikgob-core.workspace = true
 nikgob-view.workspace = true
-nikgob-md3e.workspace = true
+nikgob-md3e = { path = "../md3e", default-features = false }
 nikgob-motion.workspace = true
 nikgob-shapes.workspace = true
 egui.workspace = true
@@ -66,10 +66,10 @@ serde = { version = "1", features = ["derive"] }
 # Shared phone host (PC `nikgob-phone` + Android).
 eframe = { workspace = true, optional = true }
 serde_json = { version = "1", optional = true }
-reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "http2"], optional = true }
+reqwest = { workspace = true, optional = true }
 # Install ring as the process-default rustls crypto provider for reqwest 0.13 (`rustls-no-provider`).
 rustls = { workspace = true, optional = true }
-tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"], optional = true }
+tokio = { workspace = true, optional = true }
 # PC `nikgob-phone` only.
 env_logger = { workspace = true, optional = true }
 directories = { version = "6", optional = true }

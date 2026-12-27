@@ -15,11 +15,17 @@ use crate::Worker;
 use crate::import::Internal;
 
 /// The indexer from settings.toml, if configured.
+#[cfg(feature = "downloads")]
 pub(crate) fn indexer_from(path: Option<&std::path::Path>) -> Option<Arc<dyn Indexer>> {
     let settings = nikgob_core::settings::Settings::load(path?).ok()?;
     nikgob_indexer_prowlarr::Prowlarr::from_settings(&settings)
         .map(|p| Arc::new(p) as Arc<dyn Indexer>)
         .ok()
+}
+
+#[cfg(not(feature = "downloads"))]
+pub(crate) fn indexer_from(_path: Option<&std::path::Path>) -> Option<Arc<dyn Indexer>> {
+    None
 }
 
 /// The download sources that need no setup (khinsider, the free FLAC
@@ -265,9 +271,17 @@ impl Worker {
         } else {
             api_key
         };
-        nikgob_indexer_prowlarr::Prowlarr::new(&nikgob_core::settings::ProwlarrSettings { url, api_key })
-            .map(|p| Arc::new(p) as Arc<dyn Indexer>)
-            .map_err(|_| s.prowlarr_bad_address)
+        #[cfg(feature = "downloads")]
+        {
+            nikgob_indexer_prowlarr::Prowlarr::new(&nikgob_core::settings::ProwlarrSettings { url, api_key })
+                .map(|p| Arc::new(p) as Arc<dyn Indexer>)
+                .map_err(|_| s.prowlarr_bad_address)
+        }
+        #[cfg(not(feature = "downloads"))]
+        {
+            let _ = (url, api_key);
+            Err(s.prowlarr_bad_address)
+        }
     }
 
     pub(crate) fn indexer_checked(&mut self, r: Result<usize, nikgob_core::indexer::IndexerError>) {

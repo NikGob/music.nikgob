@@ -585,7 +585,6 @@ pub enum RemoteCommand {
     StartRadio { seed: RemoteSeed },
     PlayWave { preset: Option<MixKey> },
     PlayBlend { profiles: Vec<u32> },
-    StartSonicRoute { start: TrackId, end: TrackId, length: u8 },
     OtherVibe,
 }
 
@@ -659,9 +658,6 @@ impl RemoteCommand {
             },
             Command::PlayWave { preset } => Self::PlayWave { preset: *preset },
             Command::PlayBlend { profiles } => Self::PlayBlend { profiles: profiles.clone() },
-            Command::StartSonicRoute { start, end, length } => {
-                Self::StartSonicRoute { start: *start, end: *end, length: *length }
-            }
             Command::OtherVibe => Self::OtherVibe,
             _ => return None,
         })
@@ -729,7 +725,6 @@ impl RemoteCommand {
             },
             Self::PlayWave { preset } => Command::PlayWave { preset },
             Self::PlayBlend { profiles } => Command::PlayBlend { profiles },
-            Self::StartSonicRoute { start, end, length } => Command::StartSonicRoute { start, end, length },
             Self::OtherVibe => Command::OtherVibe,
         }
     }
@@ -1000,7 +995,7 @@ mod tests {
         st.player.current = Some(row.clone());
         st.player.rate = 1.0;
         st.queue.current_entry = Some(3);
-        st.queue.next = vec![crate::QueueEntry { entry: 4, track: row.clone(), why: None, guest: false }];
+        st.queue.next = vec![crate::QueueEntry { entry: 4, track: row.clone(), why: None }];
         let a = ZoneState::of(&st, 1_000);
         let b = ZoneState::of(&st, 5_000);
         assert_eq!(a.change_key(), b.change_key());
@@ -1048,7 +1043,7 @@ mod tests {
     }
 
     #[test]
-    fn volume_boost_sleep_ramp_and_sonic_route_round_trip() {
+    fn volume_boost_and_sleep_ramp_round_trip() {
         let mut st = ViewState::default();
         st.player.volume = 1.65;
         st.prefs.volume_boost = crate::VolumeBoost::Off;
@@ -1058,12 +1053,9 @@ mod tests {
         st.prefs.volume_boost = crate::VolumeBoost::Boost200;
         assert_eq!(ZoneState::of(&st, 1_000).volume, 1.65);
 
-        let a = TrackId::new();
-        let b = TrackId::new();
         for cmd in [
             Command::SetVolume(1.5),
             Command::SleepTimer(SleepChoice::RampMinutes(30)),
-            Command::StartSonicRoute { start: a, end: b, length: 10 },
         ] {
             let rc = RemoteCommand::of(&cmd).unwrap_or_else(|| panic!("{cmd:?} must forward"));
             let back: RemoteCommand = serde_json::from_str(&serde_json::to_string(&rc).unwrap()).unwrap();
@@ -1071,6 +1063,18 @@ mod tests {
         }
         assert_eq!(RemoteCommand::SetVolume { volume: 3.0 }.command(), Command::SetVolume(2.0));
         assert_eq!(RemoteCommand::SetVolume { volume: f32::NAN }.command(), Command::SetVolume(0.0));
+
+        // Mesh peers carrying an obsolete/unknown `QueueOrigin` still decode cleanly.
+        let snap: ZoneSnapshot = serde_json::from_value(serde_json::json!({
+            "origin": { "RemovedOrigin": { "from": "A", "to": "B" } }
+        }))
+        .unwrap();
+        assert_eq!(snap.origin, Some(QueueOrigin::None));
+        let zst: ZoneState = serde_json::from_value(serde_json::json!({
+            "origin": { "RemovedOrigin": { "from": "A", "to": "B" } }
+        }))
+        .unwrap();
+        assert_eq!(zst.origin, Some(QueueOrigin::None));
     }
 
     #[test]
@@ -1082,7 +1086,7 @@ mod tests {
         st.player.rate = 1.0;
         st.player.volume = 0.7;
         st.queue.current_entry = Some(9);
-        st.queue.next = vec![crate::QueueEntry { entry: 10, track: remote_row, why: None, guest: false }];
+        st.queue.next = vec![crate::QueueEntry { entry: 10, track: remote_row, why: None }];
         st.target = Some(RemoteTarget {
             node_id: "pi".into(),
             name: "Pi".into(),

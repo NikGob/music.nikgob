@@ -84,6 +84,7 @@ mod scan {
         ("enclosed", '\u{24b6}', "symbol"),
         ("symbols", '\u{2605}', "symbol"),
         ("suits", '\u{2661}', "symbol"),
+        ("emoji", '\u{1f600}', "emoji"),
     ];
     const SCAN_DEPTH: usize = 4;
     const MAX_FACES: u32 = 64;
@@ -390,7 +391,7 @@ mod tests {
 
     #[test]
     fn the_same_faces_as_fastframe() {
-        let ours = faces();
+        let ours: Vec<&Face> = faces().iter().filter(|f| f.name != "fallback-emoji").collect();
         let theirs = fastframe_fonts::system::fallbacks();
         assert_eq!(ours.len(), theirs.len());
         for (a, b) in ours.iter().zip(theirs) {

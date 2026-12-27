@@ -101,12 +101,18 @@ impl VisualizerTap {
     /// `false` (and leaves `out` unspecified) when fewer than `SNAPSHOT_LEN`
     /// samples were heard or the writer lapped the copy.
     pub fn snapshot(&self, out: &mut [f32; SNAPSHOT_LEN]) -> bool {
+        self.snapshot_with_end(out).is_some()
+    }
+
+    /// Like [`Self::snapshot`], also returning the exclusive sample index
+    /// (`end`) of the newest heard sample copied into `out[SNAPSHOT_LEN - 1]`.
+    pub(crate) fn snapshot_with_end(&self, out: &mut [f32; SNAPSHOT_LEN]) -> Option<u64> {
         for _ in 0..4 {
             let written = self.written.load(Ordering::Acquire);
             let delay = u64::from(self.delay.load(Ordering::Relaxed));
             let end = written.saturating_sub(delay);
             if (end as usize) < SNAPSHOT_LEN {
-                return false;
+                return None;
             }
             let start = end - SNAPSHOT_LEN as u64;
             for (i, slot) in out.iter_mut().enumerate() {
@@ -118,10 +124,59 @@ impl VisualizerTap {
             let after = self.written.load(Ordering::Relaxed);
             // Samples older than `after - RING_LEN` may have been overwritten.
             if after - start <= RING_LEN as u64 {
-                return true;
+                return Some(end);
             }
         }
-        false
+        None
+    }
+
+    /// Copies only the newly heard samples since `from` (up to `out.len()`, or
+    /// `prime_len` on the initial call when `from == 0`) into `out[..n]`.
+    /// Returns `Some((end, n))` when new heard samples were copied cleanly
+    /// without the writer lapping the range, or `None` when fewer than
+    /// [`SNAPSHOT_LEN`] samples were heard overall or no new samples arrived.
+    pub(crate) fn read_new(
+        &self,
+        from: u64,
+        prime_len: usize,
+        out: &mut [f32],
+    ) -> Option<(u64, usize)> {
+        if out.is_empty() {
+            return None;
+        }
+        for _ in 0..4 {
+            let written = self.written.load(Ordering::Acquire);
+            let delay = u64::from(self.delay.load(Ordering::Relaxed));
+            let end = written.saturating_sub(delay);
+            if (end as usize) < SNAPSHOT_LEN || end <= from {
+                return None;
+            }
+            let max_len = if from == 0 {
+                prime_len.min(out.len())
+            } else {
+                out.len()
+            };
+            let start = if from == 0 {
+                end.saturating_sub(max_len as u64)
+            } else {
+                from.max(end.saturating_sub(max_len as u64))
+            };
+            let n = (end - start) as usize;
+            if n == 0 {
+                return None;
+            }
+            for (i, slot) in out[..n].iter_mut().enumerate() {
+                *slot = f32::from_bits(
+                    self.samples[(start as usize + i) & MASK].load(Ordering::Relaxed),
+                );
+            }
+            std::sync::atomic::fence(Ordering::Acquire);
+            let after = self.written.load(Ordering::Relaxed);
+            if after - start <= RING_LEN as u64 {
+                return Some((end, n));
+            }
+        }
+        None
     }
 }
 

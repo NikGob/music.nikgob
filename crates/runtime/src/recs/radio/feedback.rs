@@ -42,11 +42,22 @@ impl Worker {
         let Some(run) = self.recs.radio.run.as_mut() else { return };
         let stepping_through_visited = self.queue.upcoming().first().is_some_and(|e| run.visited.contains(&e.id));
         if rejected && !stepping_through_visited {
-            // Keep the #1 upcoming track so pressing Next always plays the track
-            // visibly sitting at the top of «Далее» (no disappearing/jumping
-            // queue), while re-picking the remaining tail behind it to adapt
-            // immediately to the skip streak.
-            let keep = 1usize;
+            // Waves consult `Bandit::keep_next` (keep = 1 on first skip of a
+            // held cluster to preserve the visible #1 «Далее» preview, 0 on
+            // 2nd+ consecutive skip or cluster switch); other radios preserve
+            // the visible #1 upcoming track while re-picking the tail behind it.
+            let keep = if let Some(bandit) = run.state.wave_bandit() {
+                let next_item = self
+                    .queue
+                    .upcoming()
+                    .iter()
+                    .find(|e| !run.visited.contains(&e.id))
+                    .filter(|e| run.added.contains(&e.id))
+                    .map(|e| run.streams.get(&e.track).map_or(Item::Track(e.track), |r| Item::Stream(r.clone())));
+                usize::from(bandit.keep_next(next_item.as_ref()))
+            } else {
+                1usize
+            };
             log::info!("radio «{}»: a skip ({streak} running), the tail past {keep} is picked again", run.title.title_in(v::Locale::Ru));
             run.redo = Some(run.redo.map_or(keep, |k| k.min(keep)));
         }

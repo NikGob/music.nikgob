@@ -87,6 +87,8 @@ struct Feed {
     client: Client,
     /// The token the stream was opened with.
     token: String,
+    /// True only for in-process paired mesh/connect callers (`Extension<Paired>`).
+    paired: bool,
     changes: watch::Receiver<u64>,
     closing: watch::Receiver<bool>,
     known: Coalescer,
@@ -124,7 +126,7 @@ async fn next_event(mut f: Feed) -> Option<(Result<Event, Infallible>, Feed)> {
             // What changed meanwhile is in the state read now.
             f.changes.borrow_and_update();
         }
-        if !f.client.0.token_works(&f.token) {
+        if !f.paired && !f.client.0.token_works(&f.token) {
             return None;
         }
         let (name, data, revision) = if f.zone {
@@ -169,6 +171,7 @@ pub async fn events(
     State(sh): State<Arc<Shared>>,
     Extension(closing): Extension<Closing>,
     Extension(caller): Extension<Caller>,
+    paired: Option<Extension<crate::Paired>>,
     RawQuery(raw): RawQuery,
 ) -> Response {
     let zone = query_value(raw.as_deref(), "zone").is_some_and(|v| v == "1" || v == "true");
@@ -182,6 +185,7 @@ pub async fn events(
     }
     let feed = Feed {
         token: caller.token_id,
+        paired: paired.is_some(),
         changes: sh.wake.subscribe(),
         client: Client(sh),
         closing: closing.0,

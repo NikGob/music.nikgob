@@ -51,6 +51,16 @@ pub(crate) fn lower_priority() {
     }
 }
 
+/// Restores the calling thread to normal OS scheduling priority (for
+/// foreground user-initiated work on a normally low-priority worker thread).
+pub(crate) fn restore_normal_priority() {
+    if let Ok(normal) = thread_priority::ThreadPriorityValue::try_from(50u8)
+        && let Err(e) = thread_priority::set_current_thread_priority(thread_priority::ThreadPriority::Crossplatform(normal))
+    {
+        log::debug!("thread priority: {e:?}");
+    }
+}
+
 /// Sleeps `d` unless `stop` is set; false when it was.
 fn sleep_unless(stop: &AtomicBool, d: Duration) -> bool {
     let until = Instant::now() + d;
@@ -256,6 +266,38 @@ impl Heavy {
         self.take(&mut s, who)
     }
 
+    /// Foreground variant for user-requested GPU/CPU jobs (such as manual
+    /// karaoke vocal separation): waits only while another heavy job is
+    /// actively running (never behind a background cooldown rest), holds the
+    /// turn so background passes do not overlap with it, and releases with
+    /// zero cooldown rest. Returns `None` if `cancelled()` becomes true.
+    pub(crate) fn acquire_foreground(
+        &self,
+        who: &'static str,
+        mut cancelled: impl FnMut() -> bool,
+    ) -> Option<HeavyTurn<'_>> {
+        let mut s = self.state.lock();
+        let mut logged = false;
+        loop {
+            if cancelled() {
+                return None;
+            }
+            if s.holder.is_none() {
+                s.holder = Some(who);
+                return Some(HeavyTurn {
+                    heavy: self,
+                    since: Instant::now(),
+                    rest: Some(Duration::ZERO),
+                });
+            }
+            if let (Some(other), false) = (s.holder, logged) {
+                log::debug!("quiet: foreground {who} waits for {other}");
+                logged = true;
+            }
+            self.wake.wait_for(&mut s, STEP);
+        }
+    }
+
     /// Waits for the turn; `None` when `stop` was set meanwhile.
     pub(crate) fn acquire(&self, who: &'static str, stop: &AtomicBool) -> Option<HeavyTurn<'_>> {
         let mut s = self.state.lock();
@@ -327,6 +369,12 @@ impl<'a> Pacer<'a> {
 
     pub(crate) fn with(gate: Option<&'a Gate>, stop: &'a AtomicBool, cores: usize, slice: Duration) -> Self {
         Self { gate, heavy: None, turn: None, stop, cores, slice, since: Instant::now() }
+    }
+
+    /// Adjusts the core-count accounting used to scale rest duration between
+    /// work units (e.g., multi-threaded `bliss` passes vs single-core passes).
+    pub(crate) fn set_cores(&mut self, cores: usize) {
+        self.cores = cores.max(1);
     }
 
     pub(crate) fn stopped(&self) -> bool {

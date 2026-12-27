@@ -51,21 +51,35 @@ pub struct ChildArgs {
     pub watch_stdin: bool,
 }
 
-/// `None` when this is not a `--khinsider-page` run.
+/// Only allows HTTPS URLs whose host is strictly `downloads.khinsider.com`
+/// (no userinfo, non-default port, control characters, or whitespace).
+pub fn is_allowed_khinsider_url(url: &str) -> bool {
+    if url.is_empty() || url.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return false;
+    }
+    let Some(rest) = url.strip_prefix("https://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    authority.eq_ignore_ascii_case("downloads.khinsider.com")
+}
+
+/// `None` when this is not a `--khinsider-page` run. Requires `FLAG` strictly
+/// at `args[1]` so crafted protocol URLs (`--open-url ...`) can never activate
+/// the hidden webview child mode.
 pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> Option<Result<ChildArgs, String>> {
     let mut it = args.into_iter().skip(1);
-    let mut url = None;
+    let first = it.next()?;
+    if first.to_str() != Some(FLAG) {
+        return None;
+    }
+    let url = it.next().and_then(|s| s.into_string().ok());
     let mut out = None;
     let mut profile = None;
     let mut timeout = PAGE_TIMEOUT;
     let mut watch_stdin = false;
-    let mut child = false;
     while let Some(a) = it.next() {
         match a.to_str() {
-            Some(flag) if flag == FLAG => {
-                child = true;
-                url = it.next().and_then(|s| s.into_string().ok());
-            }
             Some("--out") => out = it.next().map(PathBuf::from),
             Some("--profile") => profile = it.next().map(PathBuf::from),
             Some("--timeout") => match it.next().and_then(|s| s.to_str()?.parse::<u64>().ok()) {
@@ -76,11 +90,8 @@ pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> Option<Result<Chi
             _ => {}
         }
     }
-    if !child {
-        return None;
-    }
-    let Some(url) = url.filter(|u| u.starts_with("https://")) else {
-        return Some(Err("--khinsider-page needs an https URL".into()));
+    let Some(url) = url.filter(|u| is_allowed_khinsider_url(u)) else {
+        return Some(Err("--khinsider-page needs an https://downloads.khinsider.com URL".into()));
     };
     let Some(out) = out.filter(|o| !o.as_os_str().is_empty()) else {
         return Some(Err("--khinsider-page needs --out".into()));
@@ -248,6 +259,26 @@ mod tests {
         assert_eq!(parsed.profile, PathBuf::from("prof"));
         assert_eq!(parsed.timeout, PAGE_TIMEOUT);
         assert!(parse_args(["nikgob", "--other"].into_iter().map(OsString::from)).is_none());
+        // Flag must be strictly at args[1] (never accepted after --open-url or other args).
+        assert!(
+            parse_args(
+                ["nikgob", "--open-url", "nikgob://x", FLAG, "https://downloads.khinsider.com/a", "--out", "p.html"]
+                    .into_iter()
+                    .map(OsString::from)
+            )
+            .is_none()
+        );
+        // Host must be strictly downloads.khinsider.com over HTTPS.
+        for bad in [
+            "https://evil.example/search",
+            "https://downloads.khinsider.com.evil.example/search",
+            "https://downloads.khinsider.com@evil.example/search",
+            "https://downloads.khinsider.com:8443/search",
+            "http://downloads.khinsider.com/search",
+        ] {
+            let err = parse_args(["nikgob", FLAG, bad, "--out", "p.html"].into_iter().map(OsString::from));
+            assert!(matches!(err, Some(Err(_))), "expected rejection for {bad}");
+        }
         assert!(!title_cleared("Checking your browser"));
         assert!(title_cleared("Search - KHInsider"));
         assert!(html_is_check("<title>Just a moment...</title>"));

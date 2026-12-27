@@ -8,7 +8,7 @@ use crate::taste::{DAY_MS, HOUR_MS, Play, W_LIKE, W_START_ONLY};
 
 /// Bumped when a feature changes meaning: cached weights of another
 /// version are learnt again from the history.
-pub const FEATURE_VERSION: u32 = 6;
+pub const FEATURE_VERSION: u32 = 7;
 
 pub const H_LONG_MS: i64 = 45 * DAY_MS;
 pub const H_HOT_MS: i64 = 2 * DAY_MS;
@@ -105,6 +105,7 @@ pub const FEATURES: [&str; 22] = [
     "sess_co", "is_prev", "album_first",
 ];
 pub const F: usize = FEATURES.len();
+pub const F_AFF_LONG: usize = 0;
 pub const F_SOUND: usize = 3;
 pub const F_SKIP_PUSH: usize = 4;
 pub const F_NEXT_ALBUM: usize = 5;
@@ -113,7 +114,9 @@ pub const F_SAME_WORLD: usize = 7;
 pub const F_COOC: usize = 9;
 /// The track played in the session already.
 pub const F_IN_SESSION: usize = 10;
+pub const F_RECENT3H: usize = 11;
 pub const F_SAME_LANE: usize = 13;
+pub const F_INTERLUDE: usize = 15;
 /// The collective graph from the session ([`crate::graph`]), the personal
 /// graph, the prior of the library.
 pub const F_GRAPH: usize = 16;

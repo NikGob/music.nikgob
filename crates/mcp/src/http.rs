@@ -26,7 +26,7 @@ pub struct AutoPair {
     /// Explicit client name override (`--client` / `NIKGOB_MCP_CLIENT`).
     /// When `None`, `initialize.clientInfo.name` is used, else `"MCP Client"`.
     pub client_name: Option<String>,
-    /// Requested scope sent to `POST /v1/mcp/pair` (`"guest"` by default, or `"owner"`).
+    /// Requested scope sent to `POST /v1/mcp/pair` (`"guest"` by default, `"control"`, or `"owner"`).
     pub requested_scope: String,
     /// Where approved tokens are cached on disk (`None`: session memory only).
     pub store_path: Option<PathBuf>,

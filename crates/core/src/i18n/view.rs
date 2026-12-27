@@ -162,7 +162,7 @@ pub static RU: ViewStrings = ViewStrings {
     menu_ban: "Не рекомендовать исполнителя",
     home_shortcuts: "Быстрый доступ",
     home_daily: "Миксы дня",
-    home_mixes: "В ротации",
+    home_mixes: "Для тебя",
     home_listen_again: "Слушать снова",
     home_of_day: "Плитки дня",
     home_from_library: "Из библиотеки",

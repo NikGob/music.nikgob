@@ -14,7 +14,6 @@ mod graph;
 mod inbox_torrent;
 mod lyrics;
 mod next_once;
-mod plus;
 mod prefs_save;
 mod rate_limits;
 mod real_home;

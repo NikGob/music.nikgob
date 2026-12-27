@@ -106,7 +106,8 @@ impl Worker {
     }
 
     /// A start, `origin` its chooser: the session goes on, and a start the
-    /// user chose teaches the model of the next start.
+    /// user chose stages a deferred next-start lesson committed in
+    /// [`Self::recs_ended`] only if the track is not skipped early.
     pub(crate) fn recs_started(
         &mut self,
         track: TrackId,
@@ -120,6 +121,7 @@ impl Worker {
             r.session = Session::default();
         }
         r.skip_x = None;
+        r.pending_next = None;
         if let Some(snap) = r.snap.clone()
             && let Some(i) = snap.model.position(track)
         {
@@ -127,9 +129,9 @@ impl Worker {
             let m = model.moment(&r.session, now);
             r.skip_x = Some((track, model.skip_features(&m, i, ctx)));
             if m.prev.is_some() && nikgob_recs::model::teaches(Some(origin), ctx) {
-                let w = r.weights.get_or_insert(model.weights);
-                model.teach_next(&mut w.next, &m, i);
-                self.recs_keep_weights();
+                let w = r.weights.as_ref().unwrap_or(&model.weights);
+                let (target, cands) = model.prepare_next_lesson(&w.next, &m, i);
+                r.pending_next = Some((track, target, cands));
             }
         }
         if self.recs.skip_x.is_none()
@@ -141,7 +143,8 @@ impl Worker {
     }
 
     /// How a start ended (not by closing the app), where, and its length
-    /// when known: the session and the skip model learn it.
+    /// when known: the session, the skip model, and (when listened past early
+    /// skip / rejection share) the deferred next-start model learn from it.
     pub(crate) fn recs_ended(&mut self, track: TrackId, complete: bool, position_ms: u32, duration_ms: Option<u32>) {
         let track = self.recs_song_of(track);
         // A short track's outro is no early skip.
@@ -149,14 +152,40 @@ impl Worker {
         self.new_ended(track, ended);
         let r = &mut self.recs;
         r.session.end_at(track, ended, position_ms, duration_ms, None);
-        let Some((t, x)) = r.skip_x.take() else { return };
+        let skip_x = r.skip_x.take();
+        let pending_next = r.pending_next.take();
         let Some(snap) = r.snap.clone() else { return };
+        let mut updated = false;
+        // Commit deferred next-start training only when the play was actually
+        // listened to: completed, or late-skipped past `REJECTED_SHARE` (or
+        // past 30 s when duration is unknown) — never on early skips.
+        if let Some((pt, target, cands)) = pending_next
+            && pt == track
+            && ended != Ended::Early
+        {
+            let kept = match (ended, duration_ms) {
+                (Ended::Complete, _) => true,
+                (Ended::Late, Some(d)) if d > 0 => position_ms as f32 >= nikgob_recs::session::REJECTED_SHARE * d as f32,
+                (Ended::Late, _) => true,
+                _ => false,
+            };
+            if kept {
+                r.weights.get_or_insert(snap.model.weights).next.observe(&target, &cands);
+                updated = true;
+            }
+        }
         // What it teaches the skip model («not now» of a loved track:
         // nothing, it was the mood).
-        let lesson = r.session.last_of(track).and_then(|p| Session::skip_lesson(p, &snap.model));
-        let Some(skipped) = lesson.filter(|_| t == track) else { return };
-        r.weights.get_or_insert(snap.model.weights).skip.observe(&x, skipped);
-        self.recs_keep_weights();
+        if let Some((t, x)) = skip_x
+            && t == track
+            && let Some(skipped) = r.session.last_of(track).and_then(|p| Session::skip_lesson(p, &snap.model))
+        {
+            r.weights.get_or_insert(snap.model.weights).skip.observe(&x, skipped);
+            updated = true;
+        }
+        if updated {
+            self.recs_keep_weights();
+        }
     }
 
     /// The bar of the playing `track` was dragged from `from_ms` to
@@ -304,6 +333,7 @@ impl Worker {
         let input = BuildInput {
             lib: self.lib.clone(),
             index: self.analysis.index().clone(),
+            prev_index: self.recs.snap.as_ref().map(|s| (s.index_sig, Arc::clone(&s.index))),
             day,
             locale: prefs.resolved_locale(),
             epoch: self.home_epoch(),
@@ -355,7 +385,6 @@ impl Worker {
         match m {
             Msg::Built(b) => self.recs_built(*b),
             Msg::Radio(m) => self.radio_msg(m),
-            Msg::Plus(m) => self.plus_msg(m),
             Msg::Discover(m) => self.discover_msg(m),
             Msg::Suggest(m) => self.suggest_msg(m),
             Msg::Graph(m) => self.graph_msg(m),
@@ -407,7 +436,6 @@ impl Worker {
             self.turn.lap("pending mix");
         }
         self.radio_snapshot_ready();
-        self.plus_ready();
         self.turn.lap("radio");
         if rerank {
             self.discover_rerank();

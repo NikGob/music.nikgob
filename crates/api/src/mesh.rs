@@ -3,7 +3,7 @@
 
 use std::collections::HashSet;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use axum::Extension;
 use axum::body::Bytes;
@@ -23,7 +23,6 @@ use nikgob_view::{
 
 use crate::Shared;
 use crate::auth::Caller;
-use crate::confirm::{PlanAnswer, args_hash, plan_hash};
 use crate::discover::services_of;
 use crate::error::{ApiError, Json, body, query_value};
 use crate::library::{LIKED_ID, blocking, db};
@@ -616,8 +615,10 @@ pub struct MeshPinsBody {
     /// Removes playlist ids from the current pinned list.
     #[serde(default)]
     pub remove_playlist_ids: Vec<String>,
-    /// Confirmation token required when the resulting pins exceed the limit.
+    /// Confirmation token required when the resulting pins exceed the limit (CLI/headless).
     pub confirm_token: Option<String>,
+    /// In-player approval id required when the resulting pins exceed the limit (AI agents).
+    pub approval_id: Option<String>,
 }
 
 fn parse_pin_playlist(raw: &str) -> Result<Option<PlaylistId>, ApiError> {
@@ -754,32 +755,35 @@ pub async fn set_pins(
         });
         let args = serde_json::to_value(MeshPinsBody {
             confirm_token: None,
+            approval_id: None,
             ..b.clone()
         })
         .unwrap_or_default();
-        let args_h = args_hash("POST /v1/mesh/pins", &args);
-        let plan_h = plan_hash(&plan_val);
         let affected = pins.playlists.len() + usize::from(pins.liked);
-        match b.confirm_token.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
-            None => {
-                let tok = sh.confirms.issue(&caller.token_id, &args_h, &plan_h, Instant::now())?;
-                return Ok(Json(Destructive::Plan(PlanAnswer::new(
-                    "mesh_pin_items",
-                    affected,
-                    plan_val,
-                    true,
-                    tok,
-                ))));
-            }
-            Some(token) => {
-                let was = sh.confirms.take(token, &caller.token_id, &args_h, Instant::now())?;
-                if was != plan_h {
-                    let fresh_tok = sh.confirms.issue(&caller.token_id, &args_h, &plan_h, Instant::now())?;
-                    let mut fresh = PlanAnswer::new("mesh_pin_items", affected, plan_val, true, fresh_tok);
-                    fresh.status = "plan_changed".to_owned();
-                    return Err(ApiError::plan_changed(serde_json::to_value(fresh).unwrap_or_default()));
-                }
-            }
+        let preview: Vec<String> = playlist_summaries
+            .iter()
+            .take(5)
+            .filter_map(|v| v.get("name").and_then(Value::as_str).map(str::to_owned))
+            .collect();
+        let summary = format!("Pin {affected} items ({track_count} tracks) on «{}»", node.name);
+        let plan = crate::mutate::Plan {
+            action: "mesh_pin_items",
+            summary,
+            items_preview: preview,
+            affected,
+            plan: plan_val,
+            reversible: true,
+        };
+        if let Some(answer) = crate::mutate::destructive_gate(
+            &sh,
+            &caller,
+            "POST /v1/mesh/pins",
+            &args,
+            b.confirm_token.as_deref(),
+            b.approval_id.as_deref(),
+            plan,
+        )? {
+            return Ok(Json(answer));
         }
     }
 

@@ -89,6 +89,9 @@ pub struct VectorIndex<K> {
     /// [`Self::calibration`] once measured; any change of the rows or of
     /// their model vectors forgets it.
     calibrated: std::sync::OnceLock<f32>,
+    /// Monotonically incremented on every mutation so snapshot builders can
+    /// reuse a shared `Arc<VectorIndex<K>>` without re-cloning.
+    revision: u64,
 }
 
 impl<K: Copy + Eq + Hash> Default for VectorIndex<K> {
@@ -143,6 +146,92 @@ impl<K: Copy + Eq + Hash> VectorIndex<K> {
             sketch: Vec::new(),
             sketch_count: 0,
             calibrated: std::sync::OnceLock::new(),
+            revision: 0,
+        }
+    }
+
+    /// Monotonic mutation counter incremented on every insert, update, removal,
+    /// embedding change, or sketch change.
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    /// Clones only the rows for which `keep(key)` returns `true`, allocating
+    /// exact capacities (no Vec doubling waste) and recomputing running sums.
+    pub fn clone_filtered(&self, mut keep: impl FnMut(K) -> bool) -> Self {
+        let mut kept = Vec::new();
+        let mut has_emb = false;
+        let mut has_sketch = false;
+        for (i, &k) in self.keys.iter().enumerate() {
+            if keep(k) {
+                kept.push(i);
+                if self.emb_scale.get(i).is_some_and(|&s| s > 0.0) {
+                    has_emb = true;
+                }
+                if self.sketch.get(i).is_some_and(|s| !s.is_empty()) {
+                    has_sketch = true;
+                }
+            }
+        }
+        let n = kept.len();
+        let mut keys = Vec::with_capacity(n);
+        let mut data = Vec::with_capacity(n * DIM);
+        let mut pos = HashMap::with_capacity(n);
+        let mut sum = [0.0f64; DIM];
+        let mut sum_sq = [0.0f64; DIM];
+        let mut emb = if has_emb { Vec::with_capacity(n * COMPACT_DIM) } else { Vec::new() };
+        let mut emb_scale = if has_emb { Vec::with_capacity(n) } else { Vec::new() };
+        let mut emb_sum = if has_emb { vec![0.0f64; COMPACT_DIM] } else { Vec::new() };
+        let mut emb_count = 0usize;
+        let mut sketch = if has_sketch { Vec::with_capacity(n) } else { Vec::new() };
+        let mut sketch_count = 0usize;
+        for (new_i, &old_i) in kept.iter().enumerate() {
+            let k = self.keys[old_i];
+            pos.insert(k, new_i);
+            keys.push(k);
+            let row = self.row(old_i);
+            data.extend_from_slice(row);
+            for d in 0..DIM {
+                let x = f64::from(row[d]);
+                sum[d] += x;
+                sum_sq[d] += x * x;
+            }
+            if has_emb {
+                if let Some(c) = self.emb_row(old_i) {
+                    emb.extend_from_slice(&c.q);
+                    emb_scale.push(c.scale);
+                    emb_count += 1;
+                    for (s, v) in emb_sum.iter_mut().zip(c.values()) {
+                        *s += f64::from(v);
+                    }
+                } else {
+                    emb.extend_from_slice(&[0; COMPACT_DIM]);
+                    emb_scale.push(0.0);
+                }
+            }
+            if has_sketch {
+                let sk = self.sketch.get(old_i).cloned().unwrap_or_default();
+                if !sk.is_empty() {
+                    sketch_count += 1;
+                }
+                sketch.push(sk);
+            }
+        }
+        Self {
+            keys,
+            data,
+            pos,
+            sum,
+            sum_sq,
+            weights: self.weights,
+            emb,
+            emb_scale,
+            emb_count,
+            emb_sum,
+            sketch,
+            sketch_count,
+            calibrated: std::sync::OnceLock::new(),
+            revision: self.revision,
         }
     }
 
@@ -206,6 +295,7 @@ impl<K: Copy + Eq + Hash> VectorIndex<K> {
             }
         }
         self.account(&vector, 1.0);
+        self.revision = self.revision.wrapping_add(1);
         true
     }
 
@@ -243,6 +333,7 @@ impl<K: Copy + Eq + Hash> VectorIndex<K> {
             self.sum = [0.0; DIM];
             self.sum_sq = [0.0; DIM];
         }
+        self.revision = self.revision.wrapping_add(1);
         Some(old)
     }
 
@@ -393,6 +484,7 @@ impl<K: Copy + Eq + Hash> VectorIndex<K> {
         self.account_emb(&c, 1.0);
         self.emb_scale[i] = c.scale;
         self.emb[i * COMPACT_DIM..(i + 1) * COMPACT_DIM].copy_from_slice(&c.q);
+        self.revision = self.revision.wrapping_add(1);
         true
     }
 
@@ -406,6 +498,7 @@ impl<K: Copy + Eq + Hash> VectorIndex<K> {
         if self.emb_count == 0 {
             self.emb_sum.iter_mut().for_each(|s| *s = 0.0);
         }
+        self.revision = self.revision.wrapping_add(1);
         Some(old)
     }
 
@@ -428,6 +521,7 @@ impl<K: Copy + Eq + Hash> VectorIndex<K> {
             if self.sketch.get(i).is_some_and(|x| !x.is_empty()) {
                 self.sketch[i] = s;
                 self.sketch_count -= 1;
+                self.revision = self.revision.wrapping_add(1);
             }
             return false;
         }
@@ -438,6 +532,7 @@ impl<K: Copy + Eq + Hash> VectorIndex<K> {
             self.sketch_count += 1;
         }
         self.sketch[i] = s;
+        self.revision = self.revision.wrapping_add(1);
         true
     }
 
@@ -448,6 +543,7 @@ impl<K: Copy + Eq + Hash> VectorIndex<K> {
         self.emb_scale = Vec::new();
         self.emb_sum = Vec::new();
         self.emb_count = 0;
+        self.revision = self.revision.wrapping_add(1);
     }
 
     /// The model's vectors take part in distances.
@@ -1222,5 +1318,32 @@ mod tests {
         // A large niche is sampled.
         let all: Vec<u32> = (0..80).collect();
         assert!(idx.niche_probe(&all).unwrap().members.len() <= NICHE_SAMPLE);
+    }
+
+    #[test]
+    fn revision_and_clone_filtered_stay_consistent() {
+        let mut rng = Rng(11);
+        let mut idx = VectorIndex::new();
+        assert_eq!(idx.revision(), 0);
+        let dir = direction(&mut rng);
+        for k in 0..20u32 {
+            assert!(idx.insert(k, random(&mut rng)));
+            if k % 2 == 0 {
+                assert!(idx.set_embedding(k, compact_near(&mut rng, &dir, 0.2)));
+            }
+        }
+        let r1 = idx.revision();
+        assert!(r1 > 0);
+        let sub = idx.clone_filtered(|k| k < 10);
+        assert_eq!(sub.len(), 10);
+        assert_eq!(sub.embedded_len(), 5);
+        assert_eq!(sub.revision(), r1);
+        for k in 0..10u32 {
+            assert_eq!(sub.get(k), idx.get(k));
+            assert_eq!(sub.embedding(k), idx.embedding(k));
+        }
+        assert!(sub.get(15).is_none());
+        assert!(idx.remove(15).is_some());
+        assert!(idx.revision() > r1);
     }
 }

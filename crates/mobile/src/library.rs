@@ -12,7 +12,7 @@ use nikgob_core::i18n::{Locale, common, locale, mobile, mobile_in};
 use nikgob_md3e::components::paint::{self, Radii};
 use nikgob_md3e::components::{BottomSheet, Button, ConnectedGroup, FilterChip, IconButton, Size, Style, TextInputDialog, TextInputResult, anim};
 use nikgob_md3e::{Icon, Theme, TypeRole};
-use nikgob_view::{Command, LIKED_PLAYLIST, LibraryTab, PlaylistCard, PrefPatch, QueueOrigin, ReleaseSort, Route, TrackSort, ViewState};
+use nikgob_view::{Command, LIKED_PLAYLIST, LibraryTab, PlaylistCard, PrefPatch, ReleaseSort, Route, TrackSort, ViewState};
 
 use crate::parts::{self, PageOut, Picture};
 use crate::rows::{self, Look};
@@ -21,8 +21,16 @@ use crate::{PageFrame, text};
 const TRACK_SORTS: [TrackSort; 5] = [TrackSort::Artist, TrackSort::Title, TrackSort::Album, TrackSort::Added, TrackSort::Duration];
 const RELEASE_SORTS: [ReleaseSort; 4] = [ReleaseSort::Artist, ReleaseSort::Title, ReleaseSort::Year, ReleaseSort::Added];
 
+/// Visible library playlists with «Любимые» (`LIKED_PLAYLIST`) always pinned first.
 fn visible_playlists(state: &ViewState) -> Vec<&PlaylistCard> {
-    state.library.playlists.iter().filter(|p| p.id == LIKED_PLAYLIST || !p.pinned || p.track_count > 0).collect()
+    let mut playlists: Vec<&PlaylistCard> = state
+        .library
+        .playlists
+        .iter()
+        .filter(|p| p.id == LIKED_PLAYLIST || !p.pinned || p.track_count > 0)
+        .collect();
+    playlists.sort_by_key(|p| p.id != LIKED_PLAYLIST);
+    playlists
 }
 
 fn allow_web_prefetch(state: &ViewState) -> bool {
@@ -474,8 +482,12 @@ impl Library {
                 out.push(if look.playing {
                     Command::TogglePlay
                 } else {
-                    let ids: Vec<nikgob_view::TrackId> = lib.tracks.iter().map(|t| t.id).collect();
-                    Command::PlayTracks { tracks: ids, start: i - lib.tracks_offset, context: QueueOrigin::Library }
+                    Command::PlayLibraryTracks {
+                        start: Some(t.id),
+                        sort: lib.track_sort,
+                        filter: None,
+                        shuffle: false,
+                    }
                 });
             }
             if o.play_next {
@@ -588,5 +600,33 @@ mod tests {
         ];
         let ids: Vec<_> = visible_playlists(&state).into_iter().map(|p| p.id).collect();
         assert_eq!(ids, [LIKED_PLAYLIST, user, populated]);
+    }
+
+    #[test]
+    fn liked_playlist_is_always_pinned_first_even_when_others_precede_it() {
+        let mut state = ViewState::default();
+        let card = |id, pinned, track_count| PlaylistCard {
+            id,
+            name: String::new(),
+            cover: None,
+            covers: Vec::new(),
+            track_count,
+            pinned,
+            cover_mode: Default::default(),
+            service: None,
+        };
+        let first_user = nikgob_view::PlaylistId::new();
+        let populated_pin = nikgob_view::PlaylistId::new();
+        let empty_pin = nikgob_view::PlaylistId::new();
+        let later_user = nikgob_view::PlaylistId::new();
+        state.library.playlists = vec![
+            card(first_user, false, 12),
+            card(populated_pin, true, 4),
+            card(empty_pin, true, 0),
+            card(LIKED_PLAYLIST, true, 0),
+            card(later_user, false, 3),
+        ];
+        let ids: Vec<_> = visible_playlists(&state).into_iter().map(|p| p.id).collect();
+        assert_eq!(ids, [LIKED_PLAYLIST, first_user, populated_pin, later_user]);
     }
 }

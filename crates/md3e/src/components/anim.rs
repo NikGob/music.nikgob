@@ -64,6 +64,55 @@ pub fn fraction(ctx: &Context, id: Id, target: f32, spring: Spring) -> f32 {
     drive(ctx, id, target, spring, 0.001)
 }
 
+fn drive_from_rest(ctx: &Context, id: Id, rest: f32, target: f32, spring: Spring, threshold: f32) -> f32 {
+    let at_rest = (target - rest).abs() <= threshold;
+    if at_rest && ctx.data(|d| d.get_temp::<Animated<f32>>(id).is_none()) {
+        return rest;
+    }
+    let spring = effective(ctx, spring);
+    let t = now(ctx);
+    let (value, settled) = ctx.data_mut(|d| {
+        let (value, settled) = {
+            let a = d.get_temp_mut_or_insert_with(id, || {
+                Animated::new(rest, spring).with_threshold(threshold)
+            });
+            if a.spring() != spring {
+                a.animate_to(target, spring, t);
+            } else {
+                a.set_target(target, t);
+            }
+            let (value, settled) = a.value_and_settled(t);
+            if settled && !at_rest {
+                a.snap(value);
+            }
+            (value, settled)
+        };
+        if settled && at_rest {
+            d.remove::<Animated<f32>>(id);
+        }
+        (value, settled)
+    });
+    if !settled {
+        ctx.request_repaint();
+    }
+    value
+}
+
+/// Like [`f32`], but widgets sitting at `rest` keep zero state in egui's
+/// temp map until they actually animate away from `rest` (eliminating
+/// per-card/per-row allocations while scrolling large lists and grids).
+pub fn f32_from_rest(ctx: &Context, id: Id, rest: f32, target: f32, spring: Spring) -> f32 {
+    if !target.is_finite() {
+        return target;
+    }
+    drive_from_rest(ctx, id, rest, target, spring, 0.01)
+}
+
+/// Like [`fraction`], keeping zero temp-map state while settled at `rest`.
+pub fn fraction_from_rest(ctx: &Context, id: Id, rest: f32, target: f32, spring: Spring) -> f32 {
+    drive_from_rest(ctx, id, rest, target, spring, 0.001)
+}
+
 /// A colour following `target`. Interpolates unmultiplied sRGB channels;
 /// colour springs are effects springs, so there is no overshoot to clamp.
 pub fn color(ctx: &Context, id: Id, target: Color32, spring: Spring) -> Color32 {

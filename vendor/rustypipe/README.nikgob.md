@@ -24,6 +24,9 @@ Copy of rustypipe 0.11.4 from crates.io (GPL-3.0, ThetaDev) with local patches:
      blocks returned by YouTube Music's updated main search layout (in addition to `showingResultsForRenderer`),
      strip the localized track/video type prefix on two-/three-part mixed search subtitles, and inherit the
      top artist card's `ArtistId` for artist-card sub-tracks that omit the artist in their subtitle.
+4. `Cargo.toml` and `src/client/mod.rs`:
+   - Replace `localzone 0.3.1` with `iana-time-zone 0.1` (eliminates duplicate `windows 0.54` stack).
+   - Upgrade `reqwest` from `0.12` to `0.13` (`rustls-no-provider`) to unify HTTP/TLS across the workspace.
 
 Wired in through `[patch.crates-io]` in the workspace Cargo.toml. Drop this copy once upstream
 releases a fix.

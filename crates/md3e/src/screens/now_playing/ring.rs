@@ -5,7 +5,7 @@
 use std::f32::consts::TAU;
 use std::sync::OnceLock;
 
-use egui::{Color32, Mesh, Pos2, Rect, Shape, Stroke, Ui, pos2, vec2};
+use egui::{Color32, Mesh, Pos2, Rect, Shape, Ui, pos2, vec2};
 use nikgob_view::{CoverShape, RingStyle};
 
 use crate::{
@@ -109,6 +109,7 @@ pub(super) struct RingInput<'a> {
 }
 
 const DOT_SIDES: usize = 16;
+const CAP_STEPS: usize = 8;
 
 fn dot_unit_circle() -> &'static [(f32, f32); DOT_SIDES] {
     static UNIT: OnceLock<[(f32, f32); DOT_SIDES]> = OnceLock::new();
@@ -118,6 +119,70 @@ fn dot_unit_circle() -> &'static [(f32, f32); DOT_SIDES] {
             (a.cos(), a.sin())
         })
     })
+}
+
+fn cap_unit_half() -> &'static [(f32, f32); CAP_STEPS + 1] {
+    static HALF: OnceLock<[(f32, f32); CAP_STEPS + 1]> = OnceLock::new();
+    HALF.get_or_init(|| {
+        std::array::from_fn(|i| {
+            let a = -std::f32::consts::FRAC_PI_2 + std::f32::consts::PI * i as f32 / CAP_STEPS as f32;
+            (a.cos(), a.sin())
+        })
+    })
+}
+
+/// Appends a single anti-aliased rounded capsule (`a`..`b` of half-width `radius`)
+/// to a batched [`Mesh`] with zero internal overdraw between bar body and endcaps.
+fn push_aa_capsule(mesh: &mut Mesh, a: Pos2, b: Pos2, radius: f32, color: Color32, half_feather: f32) {
+    if color.a() == 0 || radius <= 0.0 {
+        return;
+    }
+    let delta = b - a;
+    let len_sq = delta.length_sq();
+    if len_sq <= 0.25 {
+        push_aa_dot(mesh, a, radius, color, half_feather);
+        return;
+    }
+    let ax = delta / len_sq.sqrt();
+    let perp = vec2(-ax.y, ax.x);
+    let r_in = (radius - half_feather).max(0.0);
+    let r_out = radius + half_feather;
+    let inner_color = if radius < half_feather && half_feather > 0.0 {
+        color.gamma_multiply((radius / half_feather).clamp(0.0, 1.0))
+    } else {
+        color
+    };
+    let half = cap_unit_half();
+    let m = (half.len() * 2) as u32;
+    let base = mesh.vertices.len() as u32;
+    let mid = pos2((a.x + b.x) * 0.5, (a.y + b.y) * 0.5);
+    mesh.colored_vertex(mid, inner_color);
+    // Inner contour: semicircle around `b` (+ax), then semicircle around `a` (-ax).
+    for &(c, s) in half {
+        let d = ax * c + perp * s;
+        mesh.colored_vertex(b + d * r_in, inner_color);
+    }
+    for &(c, s) in half {
+        let d = ax * (-c) + perp * (-s);
+        mesh.colored_vertex(a + d * r_in, inner_color);
+    }
+    // Outer transparent anti-aliased fringe matching the inner contour order.
+    for &(c, s) in half {
+        let d = ax * c + perp * s;
+        mesh.colored_vertex(b + d * r_out, Color32::TRANSPARENT);
+    }
+    for &(c, s) in half {
+        let d = ax * (-c) + perp * (-s);
+        mesh.colored_vertex(a + d * r_out, Color32::TRANSPARENT);
+    }
+    let inner_start = base + 1;
+    let outer_start = inner_start + m;
+    for i in 0..m {
+        let j = (i + 1) % m;
+        mesh.add_triangle(base, inner_start + i, inner_start + j);
+        mesh.add_triangle(inner_start + i, inner_start + j, outer_start + j);
+        mesh.add_triangle(inner_start + i, outer_start + j, outer_start + i);
+    }
 }
 
 /// Appends an anti-aliased disc (solid core + 1 physical pixel transparent fringe)
@@ -195,7 +260,8 @@ pub(super) fn ring(ui: &Ui, outline: &Outline, input: &RingInput<'_>) {
                     push_aa_dot(&mut mesh, center + d * r, dot, s.primary.gamma_multiply(alpha), half_feather);
                 }
             } else {
-                let path = circle_path(&outline.radii(), circle, gap);
+                let radii = outline.radii_array();
+                let path = circle_path(&radii, circle, gap);
                 let pts: Vec<Pos2> = (0..BINS).map(|i| center + dir(i as f32 * TAU / BINS as f32) * path[i]).collect();
                 let mut acc = Vec::with_capacity(BINS + 1);
                 let mut total = 0.0;
@@ -235,7 +301,7 @@ pub(super) fn ring(ui: &Ui, outline: &Outline, input: &RingInput<'_>) {
             // The outline pushed out by a gap, then dots spaced evenly along
             // its length (not by angle: a square's corners would thin out),
             // sliding along it as the ring turns.
-            let radii = outline.radii();
+            let radii = outline.radii_array();
             let gap = (RING_REACH_GAP - 4.0 * (1.0 - input.shown)) * sc;
             let pts: Vec<Pos2> = (0..BINS)
                 .map(|i| center + dir(i as f32 * TAU / BINS as f32) * (radii[i] + gap))
@@ -284,32 +350,32 @@ pub(super) fn ring(ui: &Ui, outline: &Outline, input: &RingInput<'_>) {
         RingStyle::Bars => {
             // caelestia's cover visualiser: bars on fixed angles (they do not
             // turn with the ring), each starting a gap off the turning
-            // outline, so their base breathes with it. In silence they are
-            // round dots; with the music they grow over all the room around
-            // the cover.
-            let radii = outline.radii();
+            // outline, so their base breathes with it. Batched into one
+            // anti-aliased capsule mesh instead of 144 separate shapes.
+            let radii = outline.radii_array();
             let n = BAR_COUNT;
             let gap = (RING_REACH_BAR_GAP - 2.0 * (1.0 - input.shown)) * sc;
             let r_mid = outline.rect.width() * 0.5 + gap;
             let width = (TAU * r_mid / n as f32 - 3.0).clamp(2.5, RING_REACH_BAR_W);
+            let half_w = width * 0.5;
             let room = (input.room - gap - width).max(4.0);
             let color = s.primary.gamma_multiply(input.alpha);
-            let stroke = Stroke::new(width, color);
-            let mut shapes = Vec::with_capacity(n * 3);
+            let ring_pts = (CAP_STEPS + 1) * 2;
+            let mut mesh = Mesh::default();
+            mesh.reserve_vertices(n * (1 + 2 * ring_pts));
+            mesh.reserve_triangles(n * 3 * ring_pts);
             for i in 0..n {
                 let theta = i as f32 / n as f32 * TAU;
                 let bin = (i * BINS / n) % BINS;
                 let value = input.bars.get(i).copied().unwrap_or(0.0).clamp(0.01, 1.0);
                 let d = dir(theta);
-                let a = center + d * (radii[bin] + gap + width * 0.5);
+                let a = center + d * (radii[bin] + gap + half_w);
                 let b = a + d * value * room;
-                if value * room > 0.5 {
-                    shapes.push(Shape::line_segment([a, b], stroke));
-                    shapes.push(Shape::circle_filled(b, width * 0.5, color));
-                }
-                shapes.push(Shape::circle_filled(a, width * 0.5, color));
+                push_aa_capsule(&mut mesh, a, b, half_w, color, half_feather);
             }
-            painter.extend(shapes);
+            if !mesh.is_empty() {
+                painter.add(Shape::mesh(mesh));
+            }
         }
     }
 }

@@ -13,8 +13,8 @@ pub const EXAMPLE: &str = include_str!("../../../packaging/linux/nikgobd.toml");
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
-    /// The library database, prefs, session, settings, the lock and the
-    /// crash log. Default: `$XDG_DATA_HOME/nikgobd`.
+    /// The library database, prefs, session, settings, the lock and `logs/crash.log`.
+    /// Default: `$XDG_DATA_HOME/nikgobd`.
     pub data_dir: Option<PathBuf>,
     /// The music: this machine's own copy (`Music/` of the player), not a
     /// folder the desktop app uses. Default: `<data_dir>/Music`.
@@ -245,7 +245,7 @@ impl Paths {
             db: data.join("library.sqlite"),
             prefs: data.join("prefs.json"),
             settings: data.join("settings.toml"),
-            crash_log: data.join("crash.log"),
+            crash_log: data.join("logs").join("crash.log"),
             lock: data.join("nikgobd.lock"),
             data,
         }
@@ -298,6 +298,7 @@ mod tests {
         assert_eq!(paths.library_dir, PathBuf::from("/d").join("Music"));
         assert_eq!(paths.db, PathBuf::from("/d").join("library.sqlite"));
         assert_eq!(paths.prefs, PathBuf::from("/d").join("prefs.json"));
+        assert_eq!(paths.crash_log, PathBuf::from("/d").join("logs").join("crash.log"));
         assert_eq!(paths.lock, PathBuf::from("/d").join("nikgobd.lock"));
         assert_eq!(paths.masters_dir, None);
     }

@@ -27,8 +27,128 @@ const BAND_ATTACK: f32 = 0.030;
 const BAND_RELEASE: f32 = 0.180;
 const BASS_ATTACK: f32 = 0.025;
 const BASS_RELEASE: f32 = 0.200;
+/// Hold the last measured targets briefly across frames where no new audio
+/// callback arrived yet (120–240 Hz displays poll faster than 5–10 ms audio
+/// blocks), then release smoothly to zero once playback truly pauses/stalls.
+const STALE_HOLD_S: f32 = 0.032;
+/// Samples used to prime the time-domain bass filter on the very first call.
+const BASS_PRIME_LEN: usize = 2048;
+/// Exponential mean-square integration time constant for phase-invariant RMS.
+const BASS_ENV_TAU_S: f64 = 0.025;
 
-/// FFT-based analyzer over the last 4096 mono samples.
+#[derive(Clone, Copy, Default)]
+struct BassBiquad {
+    b0: f64,
+    b1: f64,
+    b2: f64,
+    a1: f64,
+    a2: f64,
+    z1: f64,
+    z2: f64,
+}
+
+impl BassBiquad {
+    fn hpf(fs: f64, fc: f64, q: f64) -> Self {
+        let w0 = std::f64::consts::TAU * (fc / fs).clamp(1e-5, 0.45);
+        let c = w0.cos();
+        let a = w0.sin() / (2.0 * q);
+        let a0 = 1.0 + a;
+        Self {
+            b0: (1.0 + c) * 0.5 / a0,
+            b1: -(1.0 + c) / a0,
+            b2: (1.0 + c) * 0.5 / a0,
+            a1: -2.0 * c / a0,
+            a2: (1.0 - a) / a0,
+            z1: 0.0,
+            z2: 0.0,
+        }
+    }
+
+    fn lpf(fs: f64, fc: f64, q: f64) -> Self {
+        let w0 = std::f64::consts::TAU * (fc / fs).clamp(1e-5, 0.45);
+        let c = w0.cos();
+        let a = w0.sin() / (2.0 * q);
+        let a0 = 1.0 + a;
+        Self {
+            b0: (1.0 - c) * 0.5 / a0,
+            b1: (1.0 - c) / a0,
+            b2: (1.0 - c) * 0.5 / a0,
+            a1: -2.0 * c / a0,
+            a2: (1.0 - a) / a0,
+            z1: 0.0,
+            z2: 0.0,
+        }
+    }
+
+    #[inline]
+    fn tick(&mut self, x: f64) -> f64 {
+        let y = self.b0 * x + self.z1;
+        self.z1 = self.b1 * x - self.a1 * y + self.z2;
+        self.z2 = self.b2 * x - self.a2 * y;
+        y
+    }
+
+    #[inline]
+    fn settle(&mut self) {
+        if self.z1.abs() < 1e-18 {
+            self.z1 = 0.0;
+        }
+        if self.z2.abs() < 1e-18 {
+            self.z2 = 0.0;
+        }
+    }
+}
+
+/// Time-domain 20–150 Hz Butterworth bandpass + phase-invariant RMS envelope.
+/// Runs directly over newly arrived mono samples without any FFT.
+#[derive(Default)]
+struct BassFilter {
+    rate: u32,
+    hp: BassBiquad,
+    lp1: BassBiquad,
+    lp2: BassBiquad,
+    env_alpha: f64,
+    mean_sq: f64,
+}
+
+impl BassFilter {
+    fn ensure_rate(&mut self, rate: u32) {
+        let rate = rate.max(8_000);
+        if self.rate == rate {
+            return;
+        }
+        let fs = f64::from(rate);
+        // 2nd-order Butterworth HPF at 20 Hz + 4th-order Butterworth LPF at 150 Hz.
+        self.hp = BassBiquad::hpf(fs, f64::from(BASS_LOW_HZ), std::f64::consts::FRAC_1_SQRT_2);
+        self.lp1 = BassBiquad::lpf(fs, f64::from(BASS_HIGH_HZ), 0.541_196_100_146_197);
+        self.lp2 = BassBiquad::lpf(fs, f64::from(BASS_HIGH_HZ), 1.306_562_964_876_376_6);
+        self.env_alpha = 1.0 - (-1.0 / (BASS_ENV_TAU_S * fs)).exp();
+        self.mean_sq = 0.0;
+        self.rate = rate;
+    }
+
+    fn process(&mut self, samples: &[f32], rate: u32) -> f32 {
+        self.ensure_rate(rate);
+        let alpha = self.env_alpha;
+        let mut ms = self.mean_sq;
+        for &s in samples {
+            let x = f64::from(s);
+            let y = self.lp2.tick(self.lp1.tick(self.hp.tick(x)));
+            ms += alpha * (y * y - ms);
+        }
+        self.hp.settle();
+        self.lp1.settle();
+        self.lp2.settle();
+        if ms < 1e-18 || !ms.is_finite() {
+            ms = 0.0;
+        }
+        self.mean_sq = ms;
+        let rms = ms.sqrt() as f32;
+        ((db(rms) - BASS_FLOOR_DB) / (BASS_CEIL_DB - BASS_FLOOR_DB)).clamp(0.0, 1.0)
+    }
+}
+
+/// FFT-based spectrum and time-domain bass analyzer over [`VisualizerTap`].
 pub struct Analyzer {
     tap: Arc<VisualizerTap>,
     fft: Arc<dyn RealToComplex<f32>>,
@@ -43,6 +163,10 @@ pub struct Analyzer {
     edges_rate: u32,
     bands: Vec<f32>,
     targets: Vec<f32>,
+    bass_filter: BassFilter,
+    bass_pos: u64,
+    last_bass_target: f32,
+    stale_s: f32,
     bass: f32,
     last_written: u64,
     last_update: Option<Instant>,
@@ -80,6 +204,10 @@ impl Analyzer {
             edges_rate: 0,
             bands: vec![0.0; bands],
             targets: vec![0.0; bands],
+            bass_filter: BassFilter::default(),
+            bass_pos: 0,
+            last_bass_target: 0.0,
+            stale_s: 0.0,
             bass: 0.0,
             last_written: 0,
             last_update: None,
@@ -124,8 +252,9 @@ impl Analyzer {
         self.update_with_dt(dt);
     }
 
-    /// Analyzes only the 20–150 Hz bass energy, skipping the 64-band spectrum
-    /// pass and per-band smoothing. Leaves [`Self::bands`] untouched.
+    /// Analyzes only the 20–150 Hz bass energy using a time-domain Butterworth
+    /// bandpass + RMS estimator over newly arrived samples (zero FFT, skipping
+    /// the 4096-sample copy and 64-band pass). Leaves [`Self::bands`] untouched.
     pub fn update_bass_only(&mut self) {
         let now = Instant::now();
         let dt = self
@@ -140,14 +269,26 @@ impl Analyzer {
         let dt = dt.as_secs_f32().clamp(0.001, 0.25);
         let rate = self.tap.sample_rate();
         let written = self.tap.written();
-        let fresh = written != self.last_written && self.tap.snapshot(&mut self.samples);
+        let fresh = written != self.last_written;
         self.last_written = written;
 
-        let mut bass_target = 0.0;
-        if fresh && self.run_fft() {
-            bass_target = bass_from_spectrum(&self.spectrum, rate);
+        let got = fresh
+            .then(|| {
+                self.tap
+                    .read_new(self.bass_pos, BASS_PRIME_LEN, &mut self.samples[..])
+            })
+            .flatten();
+        if let Some((end, n)) = got {
+            self.bass_pos = end;
+            self.last_bass_target = self.bass_filter.process(&self.samples[..n], rate);
+            self.stale_s = 0.0;
+        } else {
+            self.stale_s += dt;
+            if self.stale_s > STALE_HOLD_S {
+                self.last_bass_target = 0.0;
+            }
         }
-        self.bass = smooth(self.bass, bass_target, dt, BASS_ATTACK, BASS_RELEASE);
+        self.bass = smooth(self.bass, self.last_bass_target, dt, BASS_ATTACK, BASS_RELEASE);
     }
 
     /// Like [`update`](Self::update) with an explicit time step (tests,
@@ -156,12 +297,17 @@ impl Analyzer {
         let dt = dt.as_secs_f32().clamp(0.001, 0.25);
         let rate = self.tap.sample_rate();
         let written = self.tap.written();
-        let fresh = written != self.last_written && self.tap.snapshot(&mut self.samples);
+        let fresh = written != self.last_written;
         self.last_written = written;
 
-        self.targets.fill(0.0);
-        let mut bass_target = 0.0;
-        if fresh {
+        let end = if fresh {
+            self.tap.snapshot_with_end(&mut self.samples)
+        } else {
+            None
+        };
+        if let Some(end) = end {
+            self.stale_s = 0.0;
+            self.targets.fill(0.0);
             if self.edges_rate != rate {
                 self.rebuild_edges(rate);
             }
@@ -176,7 +322,22 @@ impl Analyzer {
                     let peak = peak_sq.sqrt() * k;
                     *target = ((db(peak) + BAND_RANGE_DB) / BAND_RANGE_DB).clamp(0.0, 1.0);
                 }
-                bass_target = bass_from_spectrum(&self.spectrum, rate);
+            }
+            if end > self.bass_pos {
+                let n = if self.bass_pos == 0 {
+                    BASS_PRIME_LEN.min(SNAPSHOT_LEN)
+                } else {
+                    (end - self.bass_pos).min(SNAPSHOT_LEN as u64) as usize
+                };
+                self.bass_pos = end;
+                self.last_bass_target =
+                    self.bass_filter.process(&self.samples[SNAPSHOT_LEN - n..], rate);
+            }
+        } else {
+            self.stale_s += dt;
+            if self.stale_s > STALE_HOLD_S {
+                self.targets.fill(0.0);
+                self.last_bass_target = 0.0;
             }
         }
         let attack_alpha = 1.0 - (-dt / BAND_ATTACK).exp();
@@ -185,7 +346,7 @@ impl Analyzer {
             let alpha = if t > *v { attack_alpha } else { release_alpha };
             *v = (*v + (t - *v) * alpha).clamp(0.0, 1.0);
         }
-        self.bass = smooth(self.bass, bass_target, dt, BASS_ATTACK, BASS_RELEASE);
+        self.bass = smooth(self.bass, self.last_bass_target, dt, BASS_ATTACK, BASS_RELEASE);
     }
 
     fn run_fft(&mut self) -> bool {
@@ -218,23 +379,6 @@ impl Analyzer {
             .collect();
         self.edges_rate = rate;
     }
-}
-
-fn bass_from_spectrum(spectrum: &[Complex<f32>], rate: u32) -> f32 {
-    let bin_hz = rate as f32 / SNAPSHOT_LEN as f32;
-    let lo = ((BASS_LOW_HZ / bin_hz).ceil() as usize).max(1);
-    let hi = ((BASS_HIGH_HZ / bin_hz).floor() as usize).min(spectrum.len() - 1);
-    if lo > hi {
-        return 0.0;
-    }
-    // A full-scale sine under a Hann window peaks at N/4.
-    let k = 4.0 / SNAPSHOT_LEN as f32;
-    let power_scale = 0.5 * k * k;
-    let power: f32 = spectrum[lo..=hi]
-        .iter()
-        .map(|c| c.norm_sqr() * power_scale)
-        .sum();
-    ((db(power.sqrt()) - BASS_FLOOR_DB) / (BASS_CEIL_DB - BASS_FLOOR_DB)).clamp(0.0, 1.0)
 }
 
 fn db(amplitude: f32) -> f32 {
@@ -380,5 +524,34 @@ mod tests {
             bass_only.update_bass_only_with_dt(Duration::from_millis(16));
             assert!((full.bass_energy() - bass_only.bass_energy()).abs() < 1e-5);
         }
+    }
+
+    #[test]
+    fn high_refresh_frames_between_audio_callbacks_do_not_dip_toward_zero() {
+        let tap = Arc::new(VisualizerTap::new());
+        tap.set_sample_rate(48_000);
+        feed_sine(&tap, 60.0, 0.5, 0, 8192);
+        let mut a = Analyzer::new(Arc::clone(&tap));
+        let mut pos = 8192;
+        let mut acc_us = 0u64;
+        let frame_dt = Duration::from_micros(4_167); // ~240 Hz display
+        let mut min_bass = f32::MAX;
+        let mut max_bass = 0.0f32;
+        for f in 0..180 {
+            acc_us += 4_167;
+            if acc_us >= 10_000 {
+                acc_us -= 10_000;
+                feed_sine(&tap, 60.0, 0.5, pos, 480); // 10 ms WASAPI callback
+                pos += 480;
+            }
+            a.update_bass_only_with_dt(frame_dt);
+            if f >= 80 {
+                let b = a.bass_energy();
+                min_bass = min_bass.min(b);
+                max_bass = max_bass.max(b);
+            }
+        }
+        assert!(min_bass > 0.85, "bass dipped on high-refresh monitor: min={min_bass} max={max_bass}");
+        assert!(max_bass - min_bass < 0.03, "bass oscillated: min={min_bass} max={max_bass}");
     }
 }

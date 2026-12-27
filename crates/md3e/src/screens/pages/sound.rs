@@ -100,6 +100,7 @@ fn open_at(ctx: &Context, tab: Tab, track: Option<(TrackId, String)>, from: Opti
     let from = up.map_or(from, |s| s.from);
     let panel = Panel { open: true, tab, track, asked: None, sent_at: f64::MIN, from };
     ctx.data_mut(|d| d.insert_temp(key(), panel));
+    ctx.request_repaint();
 }
 
 /// The key of a tab (S, E): opens the panel on it for the playing track,
@@ -119,6 +120,7 @@ pub(crate) fn toggle(ctx: &Context, tab: Tab, state: &ViewState) {
         panel.tab = tab;
     }
     ctx.data_mut(|d| d.insert_temp(key(), panel));
+    ctx.request_repaint();
 }
 
 /// True while the panel's window is up.
@@ -135,6 +137,7 @@ pub(crate) fn close(ctx: &Context) -> bool {
     }
     p.open = false;
     ctx.data_mut(|d| d.insert_temp(key(), p));
+    ctx.request_repaint();
     true
 }
 

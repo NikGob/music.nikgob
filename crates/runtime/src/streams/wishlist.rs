@@ -128,7 +128,7 @@ pub(crate) enum WishMsg {
         item: WishlistId,
         offer: Box<Offer>,
         payload: TorrentPayload,
-        result: Result<nikgob_torrent::TorrentMeta, String>,
+        result: Result<crate::torrents::TorrentMeta, String>,
     },
     Saved {
         item: WishlistId,

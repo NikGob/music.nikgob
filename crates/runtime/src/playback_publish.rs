@@ -11,6 +11,7 @@ impl Worker {
             self.playing = Some(e);
             self.tried.clear();
             let taken = handed.filter(|(req, ..)| req.id == e.id).or_else(|| self.request_skipping(e, &[]));
+            let had_stems = taken.as_ref().is_some_and(|(req, ..)| req.stems.is_some());
             self.playing_fx = taken
                 .as_ref()
                 .map_or((nikgob_view::SpeedVariant::Normal, false), |(req, ..)| (req.speed, req.keep_timbre));
@@ -18,10 +19,12 @@ impl Worker {
             self.playing_duration = taken.as_ref().and_then(|(req, ..)| req.duration);
             self.playing_source = taken.map(|(_, source, kind)| (source, kind));
             self.position = at_pos.unwrap_or(Duration::ZERO);
+            self.karaoke.set_live_pos(self.position);
             self.position_at = Instant::now();
             self.rate = self.speed;
             let kind = self.playing_source.map(|(_, k)| k).filter(|k| !k.is_local());
             self.record_start(e, kind);
+            self.karaoke_on_track_changed(e, had_stems);
             self.preload_next();
             self.publish_now_playing();
             self.discord_update();
@@ -98,6 +101,7 @@ impl Worker {
                         self.status = Status::Playing;
                     }
                     self.position = self.start_position_for(id);
+                    self.karaoke.set_live_pos(self.position);
                     self.position_at = Instant::now();
                     self.rate = self.speed;
                     // Wake UI immediately before running post-buffering metadata/preload work.
@@ -131,6 +135,7 @@ impl Worker {
                         self.heard_tick();
                         self.status = Status::Playing;
                         self.position = self.start_position_for(to);
+                        self.karaoke.set_live_pos(self.position);
                         self.position_at = Instant::now();
                         self.rate = self.speed;
                         self.publish_transport();
@@ -202,6 +207,7 @@ impl Worker {
                     self.heard_tick();
                     self.status = Status::Playing;
                     self.position = position;
+                    self.karaoke.set_live_pos(position);
                     self.position_at = Instant::now();
                     self.rate = self.speed;
                     self.publish_transport();
@@ -220,6 +226,7 @@ impl Worker {
                     self.reported = Some((id, position));
                     if self.status != Status::Playing {
                         self.position = position;
+                        self.karaoke.set_live_pos(position);
                         self.position_at = Instant::now();
                         self.rate = 0.0;
                         return;
@@ -233,6 +240,7 @@ impl Worker {
                     let ours = self.position_at_instant(now);
                     // Where the sound is now (a stalled one stands still).
                     let heard = if stalled { position } else { position + late.mul_f64(self.speed) };
+                    self.karaoke.set_live_pos(heard);
                     match follow_at(ours, heard, stalled, self.rate, self.speed) {
                         Follow::Keep => {}
                         Follow::Snap => {
@@ -422,7 +430,9 @@ impl Worker {
                     let skip = self.tried.clone();
                     if let Some((req, again, kind)) = self.request_skipping(e, &skip).filter(|(_, s, _)| *s == source) {
                         log::info!("{}: SoundCloud has it only with DRM, playing it through SoundCloud's player", e.track);
+                        let had_stems = req.stems.is_some();
                         self.play_request(e, req, again, kind);
+                        self.karaoke_on_track_changed(e, had_stems);
                         self.seek_to_failover(e);
                         return;
                     }
@@ -442,7 +452,9 @@ impl Worker {
                     let skip = self.tried.clone();
                     if let Some((req, again, kind)) = self.request_skipping(e, &skip).filter(|(_, s, _)| *s == source) {
                         log::info!("{}: YouTube refused the stream midway, opening it again", e.track);
+                        let had_stems = req.stems.is_some();
                         self.play_request(e, req, again, kind);
+                        self.karaoke_on_track_changed(e, had_stems);
                         self.seek_to_failover(e);
                         return;
                     }
@@ -465,8 +477,10 @@ impl Worker {
                     let skip = self.tried.clone();
                     if let Some((req, again, other)) = self.request_skipping(e, &skip) {
                         log::info!("{}: {kind} asks to wait; its {other} copy plays", e.track);
+                        let had_stems = req.stems.is_some();
                         self.playing_source = None;
                         self.play_request(e, req, again, other);
+                        self.karaoke_on_track_changed(e, had_stems);
                         self.position = Duration::ZERO;
                         self.position_at = Instant::now();
                         self.rate = if self.status == Status::Playing { self.speed } else { 0.0 };
@@ -513,14 +527,10 @@ impl Worker {
                     .and_then(|e| self.lib.get_track(e.track).ok().flatten())
                     .map(|t| t.title);
                 let why = playing.and_then(|e| self.streaming.failures.remove(&e.track));
-                // A guest of «✦ С дополнением» is passed over without a word.
-                let guest = playing.is_some_and(|e| self.plus_failed(e.id));
-                if !guest {
-                    let (msg, action) = playback_error_toast(self.locale(), title, why);
-                    match action {
-                        Some((label, link)) => self.toast_open(nikgob_view::ToastKind::Error, msg, label, link),
-                        None => self.toast_err(msg, None),
-                    }
+                let (msg, action) = playback_error_toast(self.locale(), title, why);
+                match action {
+                    Some((label, link)) => self.toast_open(nikgob_view::ToastKind::Error, msg, label, link),
+                    None => self.toast_err(msg, None),
                 }
                 if playing.is_some() {
                     match self.queue.skip_forward() {
@@ -546,8 +556,6 @@ impl Worker {
     }
 
     fn publish_player_with(&mut self, update: impl FnOnce(&mut nikgob_view::ViewState)) {
-        // «✦ С дополнением»: a guest for a place that came near.
-        self.plus_top_up();
         // A radio picks more when its queue runs low.
         self.radio_top_up();
         // The view shows another device's zone: this one is the parked view.
@@ -578,8 +586,6 @@ impl Worker {
         let loc = self.locale();
         let why = &self.recs.why;
         let current_why = current_entry.and_then(|e| why.get(&e)).map(|w| w.get(loc).clone());
-        let guests = self.recs.plus.guests();
-        let current_guest = current_entry.is_some_and(|e| guests.contains(&e));
         let res = &mut self.res;
         let mut rows = |list: &[Entry]| -> Vec<nikgob_view::QueueEntry> {
             list.iter()
@@ -588,19 +594,23 @@ impl Worker {
                         entry: e.id,
                         track: res.track_in(r, loc),
                         why: why.get(&e.id).map(|w| w.get(loc).clone()),
-                        guest: guests.contains(&e.id),
                     })
                 })
                 .collect()
         };
         let next = rows(&upcoming);
         let prev = rows(&history);
+        let mut old_next = Vec::new();
+        let mut old_prev = Vec::new();
+        let mut old_quality = None;
+        let mut old_why = None;
+        let mut old_radio = None;
         self.publish(|s| {
             update(s);
             let p = &mut s.player;
             p.status = status;
             p.audio_service = audio_service;
-            p.audio_quality = audio_quality;
+            old_quality = std::mem::replace(&mut p.audio_quality, audio_quality);
             p.soloist = soloist;
             p.position = position;
             p.at = now;
@@ -611,13 +621,18 @@ impl Worker {
             p.shuffle = shuffle;
             p.repeat = repeat;
             p.set_context(origin, page, loc);
-            s.queue.next = next;
-            s.queue.prev = prev;
+            old_next = std::mem::replace(&mut s.queue.next, next);
+            old_prev = std::mem::replace(&mut s.queue.prev, prev);
             s.queue.current_entry = current_entry;
-            s.queue.current_why = current_why;
-            s.queue.current_guest = current_guest;
-            s.queue.radio = radio;
+            old_why = std::mem::replace(&mut s.queue.current_why, current_why);
+            old_radio = std::mem::replace(&mut s.queue.radio, radio);
         });
+        drop(old_quality);
+        drop(old_why);
+        drop(old_radio);
+        if !old_next.is_empty() || !old_prev.is_empty() {
+            self.drop_off_loop((old_next, old_prev));
+        }
     }
 
     /// The id of what the queue was started from (see

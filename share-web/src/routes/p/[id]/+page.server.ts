@@ -12,7 +12,7 @@ export const load: PageServerLoad = async ({ params, url, fetch, locals }) => {
 
 	// First check isolated ephemeral `shared_playlists` collection (renders directly at /p/<id>,
 	// never claiming global `/playlist/<slug>` namespace).
-	const plRes = await fetchPlaylistPage(fetch, params.id, { view: true, from });
+	const plRes = await fetchPlaylistPage(fetch, params.id, { view: true, from, clientIp: locals.clientIp });
 	if (plRes.data) {
 		return plRes.data;
 	}
@@ -21,7 +21,7 @@ export const load: PageServerLoad = async ({ params, url, fetch, locals }) => {
 	}
 
 	// Fallback for legacy cards stored in `cards`.
-	const cardRes = await fetchCardPage(fetch, params.id, { view: true, from });
+	const cardRes = await fetchCardPage(fetch, params.id, { view: true, from, clientIp: locals.clientIp });
 	if (!cardRes.data) {
 		throwForApiStatus(cardRes.status, t.errorPlaylistNotFound, locals.locale);
 	}

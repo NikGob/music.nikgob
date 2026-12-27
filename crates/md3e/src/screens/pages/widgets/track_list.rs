@@ -223,7 +223,7 @@ fn render_tracks<'a>(
         Some(o.response)
     };
     let mut versions_toggle = None;
-    let rects: Vec<Rect> = if discs || versions_at.is_some() {
+    let rects = if discs || versions_at.is_some() {
         let mut rects = Vec::with_capacity(if opts.reorder { n } else { 0 });
         for j in 0..n {
             let disc = disc_of(j);
@@ -269,10 +269,10 @@ fn render_tracks<'a>(
                 rects.push(r.rect);
             }
         }
-        rects
+        RowGeom::Measured(rects)
     } else {
         let row_h = if two_line { crate::components::list::TWO_LINE } else { crate::components::list::ONE_LINE };
-        virtual_rows_pinned(ui, (id, "rows"), n, row_h, pinned, opts.reorder, |ui, j| {
+        virtual_rows_pinned(ui, (id, "rows"), n, row_h, pinned, |ui, j| {
             row(ui, j, &mut nav);
         })
     };
@@ -642,13 +642,35 @@ fn playlist_track_pick(
     }
 }
 
-/// Drag-reorder feedback and the final move: an insertion line follows the
-/// pointer; releasing the handle emits [`Command::MoveInPlaylist`].
+/// Count centers strictly above the pointer. Correct for rounding at a
+/// center when a long scrolled list puts its first row far off-screen.
+fn reorder_slot(rows: &RowGeom, pointer_y: f32) -> Option<(usize, f32)> {
+    let count = rows.len();
+    if count == 0 {
+        return None;
+    }
+    let slot = match rows {
+        RowGeom::Measured(rects) => rects.partition_point(|r| r.center().y < pointer_y),
+        RowGeom::Uniform { first, step, .. } => {
+            let estimate = (((pointer_y - first.center().y) / step).ceil() as usize).min(count);
+            if estimate > 0 && rows.rect(estimate - 1).center().y >= pointer_y {
+                estimate - 1
+            } else if estimate < count && rows.rect(estimate).center().y < pointer_y {
+                estimate + 1
+            } else {
+                estimate
+            }
+        }
+    };
+    let y = if slot == 0 { rows.rect(0).top() } else { rows.rect(slot - 1).bottom() };
+    Some((slot, y))
+}
+
 fn reorder(
     ui: &Ui,
     playlist: PlaylistId,
     track: TrackId,
-    rows: &[Rect],
+    rows: &RowGeom,
     from: usize,
     live: bool,
     out: &mut Vec<Command>,
@@ -660,19 +682,20 @@ fn reorder(
         return;
     };
     // Insertion slot in the original order, then its index after removal.
-    let slot = rows.iter().take_while(|r| r.center().y < pointer.y).count();
-    let to = if slot > from { slot - 1 } else { slot }.min(rows.len().saturating_sub(1));
+    let Some((slot, line_y)) = reorder_slot(rows, pointer.y) else {
+        return;
+    };
+    let count = rows.len();
+    let from = from.min(count - 1);
+    let to = if slot > from { slot - 1 } else { slot };
     if live {
         crate::set_control_drag(ctx);
         ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
         if to != from {
-            let y = match slot {
-                0 => rows[0].top(),
-                n => rows[n - 1].bottom(),
-            };
+            let first = rows.rect(0);
             let line = Rect::from_min_max(
-                pos2(rows[0].left() + 16.0, y - 1.5),
-                pos2(rows[0].right() - 16.0, y + 1.5),
+                pos2(first.left() + 16.0, line_y - 1.5),
+                pos2(first.right() - 16.0, line_y + 1.5),
             );
             let line_col = crate::glass::surface::row(&theme, false).map_or(s.primary, |r| r.active_fg);
             paint::container(ui.painter(), line, Radii::all(1.5), line_col, Stroke::NONE);
@@ -732,3 +755,21 @@ fn play_from(from: &PlayFrom, tracks: &[TrackRow], i: usize) -> Command {
     }
 }
 
+#[cfg(test)]
+mod reorder_tests {
+    use super::*;
+
+    #[test]
+    fn uniform_reorder_geometry_matches_measured_rows() {
+        let first = Rect::from_min_size(pos2(10.0, 20.0), vec2(300.0, 72.0));
+        for count in [0, 1, 4] {
+            let measured = RowGeom::Measured((0..count)
+                .map(|i| Rect::from_min_size(pos2(10.0, 20.0 + i as f32 * 76.0), vec2(300.0, 72.0)))
+                .collect());
+            let uniform = RowGeom::Uniform { first, step: 76.0, count };
+            for y in [-100.0, 20.0, 56.0, 56.01, 96.0, 132.0, 172.0, 284.0, 284.01, 400.0] {
+                assert_eq!(reorder_slot(&uniform, y), reorder_slot(&measured, y));
+            }
+        }
+    }
+}

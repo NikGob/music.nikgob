@@ -277,9 +277,10 @@ pub fn show_on(
             // row for the button) and this computer plays: another
             // device's pill stands under the progress bar then.
             let output = (chrome.np_slot != NpSlot::None && state.target.is_none() && super::output::available(state)).then_some(Act::Output);
+            let karaoke = state.karaoke.available.then_some(Act::Karaoke);
             // Built only while the menu shows.
             let rows = || {
-                let top: Vec<Act> = lyrics.into_iter().chain(output).chain([Act::Visualizer, Act::SleepMenu, Act::SonicRoute]).collect();
+                let top: Vec<Act> = lyrics.into_iter().chain(output).chain(karaoke).chain([Act::Visualizer, Act::SleepMenu]).collect();
                 Chrome::player_rows(&ctx, t, state, &top, true, true)
             };
             chrome.track_menu(&more, "np-more", rows, t, state, Where::Np, out);
@@ -293,6 +294,9 @@ pub fn show_on(
             (s.secondary_container, s.on_secondary_container)
         };
         super::sleep_ui::chip(ui, state, "np-sleep", sleep_bg, sleep_fg, class == crate::tokens::SizeClass::Compact, out);
+        if stage.live && chrome.np_slot != NpSlot::Lyrics {
+            super::karaoke_ui::bar_chip(ui, state, "np-karaoke", sleep_bg, sleep_fg, class == crate::tokens::SizeClass::Compact);
+        }
         // Q and L work with the buttons hidden (Settings → Вид).
         let buttons = state.prefs.player_buttons;
         let on_glass = theme.glass.is_some();
@@ -542,7 +546,11 @@ pub fn show_on(
     }
     let shape_clicked = cover_resp.clicked() && on_shape(cover_resp.interact_pointer_pos());
     let corner_clicked = cover_resp.clicked() && !shape_clicked;
-    if playing && !theme.reduced_motion {
+    let fast_motion = prefs.cover_spin
+        || prefs.cover_pulse
+        || ring_k > 0.01
+        || prefs.bg_shapes != nikgob_view::BgShapes::Off;
+    if playing && !theme.reduced_motion && fast_motion {
         stage.repaint(&ctx);
     }
 
@@ -1340,13 +1348,19 @@ fn info(
                     // «Artist · Album» in one line: the album gives way
                     // first, the artists keep at least the first one's name.
                     let sub_role = if sub_h > SUB_H { TypeRole::TitleLarge } else { TypeRole::TitleMedium };
-                    let format = sub_role.style().text_format(s.on_surface_variant);
+                    let sub_style = sub_role.style();
+                    let format = sub_style.text_format(s.on_surface_variant);
                     let width_of = |text: &str| {
-                        ui.painter()
-                            .layout_job(egui::text::LayoutJob::single_section(text.to_owned(), format.clone()))
-                            .size()
-                            .x
-                            .ceil()
+                        crate::typography::layout_one_line(
+                            ui.painter(),
+                            text,
+                            sub_style,
+                            s.on_surface_variant,
+                            None,
+                        )
+                        .size()
+                        .x
+                        .ceil()
                             + 1.0
                     };
                     let first = t.artists.0.first().map_or(t.artist.as_str(), |c| c.name.as_str());

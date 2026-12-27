@@ -79,9 +79,9 @@ use crate::profiles::{
     shares,
 };
 use crate::regions::Regions;
-use crate::session::{Ended, Familiarity, Session, TrackLookup};
+use crate::session::{Ended, Familiarity, Session, TrackLookup, play_ended};
 use crate::songtype::{SongLane, SongType, SongTypes};
-use crate::taste::{Catalog, DAY_MS, DayPart, EARLY_SKIP_MS, Play, SESSION_GAP_MS, Taste, TasteInput};
+use crate::taste::{Catalog, DAY_MS, DayPart, Play, SESSION_GAP_MS, Taste, TasteInput};
 
 mod features;
 mod history;
@@ -243,6 +243,9 @@ pub struct UserModel {
     profile_top: Vec<f32>,
     /// How the user listens: the background sessions, if any.
     pub listening: Listening,
+    /// Per-track behavioral background suitability (cold-start acoustic prior
+    /// when the user has no passive sessions yet).
+    background: crate::background::BehavioralBackground,
     pub weights: Weights,
     /// The median distance between tracks.
     scale: f32,
@@ -296,6 +299,8 @@ pub struct UserModel {
     /// beside it (a speaker's session never runs into the computer's).
     walk: Session,
     pending: HashMap<usize, [f32; G]>,
+    /// Open starts awaiting a non-early-skipped outcome before teaching `weights.next`.
+    pending_next: HashMap<(usize, PlayDevice), ([f32; F], Vec<[f32; F]>)>,
     streak: u32,
     last_event: Option<UnixMs>,
     walk_device: PlayDevice,
@@ -534,12 +539,7 @@ impl UserModel {
                     s.end = Some(p.ts);
                     s.end_weight = w;
                     s.attention = p.attention;
-                    s.ended = match p.kind {
-                        EventType::Complete => Ended::Complete,
-                        _ if p.end_reason == Some(EndReason::AppClosed) => Ended::Open,
-                        _ if p.position_ms.is_some_and(|x| x < EARLY_SKIP_MS) => Ended::Early,
-                        _ => Ended::Late,
-                    };
+                    s.ended = play_ended(p.kind, p.end_reason, p.position_ms, s.pos.and_then(|i| self.duration[i]));
                 }
                 EventType::Seek => {
                     if let Some(&k) = open.get(&(p.track, p.device)) {
@@ -766,6 +766,43 @@ impl UserModel {
             let near = crate::dislike::near_dislikes(&self.emb, &disliked, self.scale);
             self.taste.set_near_dislikes(near);
         }
+        // Behavioral-first «на фон»: learns which tracks the user actually
+        // listens to smoothly in passive sessions (including sung tracks),
+        // falling back to acoustic/wordless signals only on cold start.
+        let (energy, steadiness): (Vec<Option<f32>>, Vec<Option<f32>>) = (0..n)
+            .map(|i| match self.axes_at(i) {
+                Some(a) => (Some(a.energy), Some(a.steadiness)),
+                None => (None, None),
+            })
+            .unzip();
+        let bg_plays: Vec<crate::background::BackgroundPlay> = starts
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| !s.import && !s.room)
+            .filter_map(|(k, s)| {
+                let pos = s.pos?;
+                Some(crate::background::BackgroundPlay {
+                    pos,
+                    decay: halve(1.0, s.ts, now, H_MASS_MS),
+                    p_bg: p_bg[k],
+                    ended: s.ended,
+                    touches: s.touches,
+                })
+            })
+            .collect();
+        self.background = crate::background::BehavioralBackground::build(&crate::background::BehavioralInput {
+            len: n,
+            types: &self.types,
+            emb: &self.emb,
+            energy: &energy,
+            steadiness: &steadiness,
+            artist: &self.artist,
+            profile_of: &self.profile_of,
+            profile_bg: &self.profile_bg,
+            scale: self.scale,
+            has_background: self.listening.has_background,
+            plays: &bg_plays,
+        });
     }
 
     /// When each track was last heard and how much of its like counts now
@@ -1058,6 +1095,7 @@ impl UserModel {
             profile_bg: Vec::new(),
             profile_top: Vec::new(),
             listening: Listening::default(),
+            background: crate::background::BehavioralBackground::default(),
             weights: Weights::default(),
             scale,
             norm,
@@ -1078,6 +1116,7 @@ impl UserModel {
             time: TimeModel::default(),
             walk: Session::default(),
             pending: HashMap::new(),
+            pending_next: HashMap::new(),
             streak: 0,
             last_event: None,
             walk_device: PlayDevice::Personal,
@@ -1095,6 +1134,29 @@ impl UserModel {
     /// How cold the history is: 1 with none, towards 0 as it grows.
     pub fn cold(&self) -> f32 {
         self.cold
+    }
+
+    /// Behavioral background suitability score (`0..=1`) of the track at `i`
+    /// ([`crate::background::BehavioralBackground`]).
+    pub fn background_score_at(&self, i: usize) -> f32 {
+        self.background.score_at(i)
+    }
+
+    /// Whether the track at `i` suits «на фон» behaviorally (or acoustically on
+    /// cold start when the user has no passive sessions yet).
+    pub fn suits_background_at(&self, i: usize) -> bool {
+        self.background.suits_at(i)
+    }
+
+    /// Whether the user has enough passive listening evidence for behavioral
+    /// «на фон» mode to lead over the static cold-start fallback.
+    pub fn has_behavioral_background(&self) -> bool {
+        self.background.has_behavior()
+    }
+
+    /// The settled behavioral background model.
+    pub fn background(&self) -> &crate::background::BehavioralBackground {
+        &self.background
     }
 
     /// What the library's prior gives the track at `i` while the history

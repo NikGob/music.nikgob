@@ -2,6 +2,7 @@
 //! playing song's timed text), the queue, a summary of the library, the
 //! playlists and one playlist. Every token may read them.
 
+use nikgob_core::settings::ApiActor;
 use serde_json::{Value, json};
 
 use crate::backend::{ApiRequest, Backend, encode};
@@ -16,8 +17,29 @@ pub const PLAYLIST_PREFIX: &str = "music://playlist/";
 
 const JSON_TYPE: &str = "application/json";
 
+/// Whether `uri` is accessible to `actor` (`SEC-09`: Guests never see owner
+/// summary/stats or Liked Songs).
+pub fn allowed_for(uri: &str, actor: Option<ApiActor>) -> bool {
+    if actor == Some(ApiActor::Guest) {
+        if uri == SUMMARY {
+            return false;
+        }
+        if let Some(id) = uri.strip_prefix(PLAYLIST_PREFIX)
+            && id.eq_ignore_ascii_case("liked")
+        {
+            return false;
+        }
+    }
+    true
+}
+
 /// The `resources/list` entries.
 pub fn list() -> Vec<Value> {
+    list_for(None)
+}
+
+/// The `resources/list` entries visible to `actor`.
+pub fn list_for(actor: Option<ApiActor>) -> Vec<Value> {
     [
         (NOW_PLAYING, "now-playing", "What is playing now, its position, and the synced lyrics of the playing song."),
         (QUEUE, "queue", "The play queue: the current track and what follows."),
@@ -25,17 +47,28 @@ pub fn list() -> Vec<Value> {
         (PLAYLISTS, "playlists", "The user's playlists with their ids and track counts."),
     ]
     .iter()
+    .filter(|(uri, _, _)| allowed_for(uri, actor))
     .map(|(uri, name, description)| json!({"uri": uri, "name": name, "title": name, "description": description, "mimeType": JSON_TYPE}))
     .collect()
 }
 
 /// The `resources/templates/list` entries.
 pub fn templates() -> Vec<Value> {
+    templates_for(None)
+}
+
+/// The `resources/templates/list` entries visible to `actor`.
+pub fn templates_for(actor: Option<ApiActor>) -> Vec<Value> {
+    let description = if actor == Some(ApiActor::Guest) {
+        "One playlist with its tracks."
+    } else {
+        "One playlist with its tracks (`liked` is Liked Songs)."
+    };
     vec![json!({
         "uriTemplate": "music://playlist/{id}",
         "name": "playlist",
         "title": "playlist",
-        "description": "One playlist with its tracks (`liked` is Liked Songs).",
+        "description": description,
         "mimeType": JSON_TYPE,
     })]
 }

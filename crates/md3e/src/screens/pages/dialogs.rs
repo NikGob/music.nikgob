@@ -68,8 +68,119 @@ fn start(
 
 /// Called every frame: hands the commands of the dialogs that were closed
 /// since the last one to `out`, and remembers the context to repaint.
+#[cfg(all(
+    not(target_os = "android"),
+    not(target_os = "linux"),
+    not(target_os = "macos")
+))]
+mod desktop_pick {
+    use std::sync::atomic::AtomicBool;
+    use std::sync::{Mutex, OnceLock};
+
+    pub static BUSY: AtomicBool = AtomicBool::new(false);
+    pub static PICKED: Mutex<Vec<(egui::Id, std::path::PathBuf)>> = Mutex::new(Vec::new());
+    pub static CTX: OnceLock<egui::Context> = OnceLock::new();
+}
+
 #[cfg(not(target_os = "linux"))]
-pub fn drain(_ctx: &egui::Context, _out: &mut Vec<Command>) {}
+pub fn drain(ctx: &egui::Context, _out: &mut Vec<Command>) {
+    #[cfg(any(target_os = "android", target_os = "macos"))]
+    let _ = ctx;
+    #[cfg(all(not(target_os = "android"), not(target_os = "macos")))]
+    {
+        let _ = desktop_pick::CTX.get_or_init(|| ctx.clone());
+        let picked = std::mem::take(
+            &mut *desktop_pick::PICKED
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        let any = !picked.is_empty();
+        for (key, path) in picked {
+            ctx.data_mut(|d| d.insert_temp(key, path));
+        }
+        if any {
+            ctx.request_repaint();
+        }
+    }
+}
+
+/// Starts a single-file picker without blocking the egui frame.
+pub fn pick_file_into(
+    ctx: &egui::Context,
+    key: egui::Id,
+    build: impl FnOnce(rfd::FileDialog) -> rfd::FileDialog + Send + 'static,
+) {
+    #[cfg(target_os = "android")]
+    {
+        let _ = (ctx, key, build);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(path) = build(rfd::FileDialog::new()).pick_file() {
+            ctx.data_mut(|d| d.insert_temp(key, path));
+            ctx.request_repaint();
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use std::sync::atomic::Ordering;
+        if linux::BUSY.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let ctx_for_thread = linux::CTX.get().cloned().or_else(|| Some(ctx.clone()));
+        let spawned = std::thread::Builder::new()
+            .name("file-dialog".into())
+            .spawn(move || {
+                let path = build(rfd::FileDialog::new()).pick_file();
+                if let Some(path) = path {
+                    linux::PICKED
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .push((key, path));
+                }
+                linux::BUSY.store(false, Ordering::Release);
+                if let Some(ctx) = ctx_for_thread {
+                    ctx.request_repaint();
+                }
+            });
+        if spawned.is_err() {
+            linux::BUSY.store(false, Ordering::Release);
+        }
+    }
+    #[cfg(all(
+        not(target_os = "android"),
+        not(target_os = "linux"),
+        not(target_os = "macos")
+    ))]
+    {
+        use std::sync::atomic::Ordering;
+        if desktop_pick::BUSY.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let ctx_for_thread = ctx.clone();
+        let spawned = std::thread::Builder::new()
+            .name("file-dialog".into())
+            .spawn(move || {
+                let path = build(rfd::FileDialog::new()).pick_file();
+                if let Some(path) = path {
+                    desktop_pick::PICKED
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .push((key, path));
+                }
+                desktop_pick::BUSY.store(false, Ordering::Release);
+                ctx_for_thread.request_repaint();
+            });
+        if spawned.is_err() {
+            desktop_pick::BUSY.store(false, Ordering::Release);
+        }
+    }
+}
+
+/// Returns a completed file pick for the requested key.
+pub fn take_picked_file(ctx: &egui::Context, key: egui::Id) -> Option<PathBuf> {
+    ctx.data_mut(|d| d.remove_temp::<PathBuf>(key))
+}
 
 #[cfg(target_os = "linux")]
 mod linux {
@@ -79,6 +190,7 @@ mod linux {
     pub static BUSY: AtomicBool = AtomicBool::new(false);
     pub static CTX: OnceLock<egui::Context> = OnceLock::new();
     pub static DONE: Mutex<Vec<Box<dyn FnOnce() -> nikgob_view::Command + Send>>> = Mutex::new(Vec::new());
+    pub static PICKED: Mutex<Vec<(egui::Id, std::path::PathBuf)>> = Mutex::new(Vec::new());
 }
 
 #[cfg(target_os = "linux")]
@@ -122,5 +234,14 @@ pub fn drain(ctx: &egui::Context, out: &mut Vec<Command>) {
 
     linux::CTX.get_or_init(|| ctx.clone());
     let done = std::mem::take(&mut *linux::DONE.lock().unwrap_or_else(PoisonError::into_inner));
+    let had_done = !done.is_empty();
     out.extend(done.into_iter().map(|f| f()));
+    let picked = std::mem::take(&mut *linux::PICKED.lock().unwrap_or_else(PoisonError::into_inner));
+    let had_picked = !picked.is_empty();
+    for (key, path) in picked {
+        ctx.data_mut(|d| d.insert_temp(key, path));
+    }
+    if had_done || had_picked {
+        ctx.request_repaint();
+    }
 }

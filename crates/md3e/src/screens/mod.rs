@@ -13,6 +13,7 @@ mod common;
 mod find_song;
 mod fullscreen;
 mod info_window;
+pub mod karaoke_ui;
 mod layout;
 mod liquid;
 mod liquid_player;
@@ -26,20 +27,19 @@ mod pane;
 pub mod phone;
 mod player_bar;
 mod shell;
-mod sleep_ui;
 mod sidebar;
-mod sonic_route;
+mod sleep_ui;
 mod sound_quality;
 pub(crate) mod stage;
 #[cfg(any(feature = "dev", test))]
 pub mod sweep;
 mod tag_editor;
+#[cfg(test)]
+mod tests;
 mod theme;
 pub mod tv_pair_dialog;
 mod visualizer;
 mod zoom;
-#[cfg(test)]
-mod tests;
 
 pub mod now_playing;
 pub use pages::brand;
@@ -355,7 +355,9 @@ impl Md3eUi {
 
     /// Where the user was before (the mouse's back button).
     pub fn history_back(&mut self, ctx: &Context, out: &mut Vec<Command>) -> bool {
-        let Some(prev) = self.past.pop() else { return false };
+        let Some(prev) = self.past.pop() else {
+            return false;
+        };
         self.future.push(self.place());
         self.arrive(ctx, prev, -1.0, out);
         true
@@ -363,7 +365,9 @@ impl Md3eUi {
 
     /// Back again to where history-back came from.
     pub fn history_forward(&mut self, ctx: &Context, out: &mut Vec<Command>) -> bool {
-        let Some(next) = self.future.pop() else { return false };
+        let Some(next) = self.future.pop() else {
+            return false;
+        };
         self.past.push(self.place());
         self.arrive(ctx, next, 1.0, out);
         true
@@ -433,6 +437,7 @@ impl Md3eUi {
         let spring = anim::effective(ctx, Theme::get(ctx).motion.default_spatial.without_bounce());
         self.nav_anim.snap(1.0);
         self.nav_anim.animate_to(0.0, spring, t);
+        ctx.request_repaint();
     }
 
     /// The queue lives on Now Playing (the main window has no queue pane):
@@ -441,9 +446,11 @@ impl Md3eUi {
     fn toggle_queue(&mut self, ctx: &Context, now_playing_open: bool, out: &mut Vec<Command>) {
         if now_playing_open && self.chrome.np_slot == NpSlot::Queue {
             self.chrome.np_slot = NpSlot::None;
+            ctx.request_repaint();
             return;
         }
         self.show_queue(ctx, out);
+        ctx.request_repaint();
     }
 
     /// Now Playing on the queue: a compact window's own page (Settings, an
@@ -478,6 +485,48 @@ impl Md3eUi {
         let spring = anim::effective(ctx, np_spring(self.np_motion));
         self.np_anim
             .animate_to(if open { 1.0 } else { 0.0 }, spring, anim::now(ctx));
+        ctx.request_repaint();
+    }
+
+    /// Configures headless benchmark defaults (no native fullscreen commands,
+    /// deterministic synthetic audio levels when requested).
+    #[cfg(feature = "perf-bench")]
+    pub fn bench_configure(&mut self, synthetic_levels: bool) {
+        self.fullscreen_allowed = false;
+        self.synthetic_levels = synthetic_levels;
+    }
+
+    /// Switches the Library page tab directly for benchmark scenarios.
+    #[cfg(feature = "perf-bench")]
+    pub fn bench_set_library_tab(&mut self, tab: nikgob_view::LibraryTab) {
+        self.pages.library_tab = tab;
+    }
+
+    /// Opens Now Playing directly at `slot` (`open_immediately` snaps the
+    /// container-transform spring to `1.0`).
+    #[cfg(feature = "perf-bench")]
+    pub fn bench_set_np_slot(&mut self, ctx: &Context, slot: NpSlot, open_immediately: bool) {
+        self.pane = None;
+        self.set_now_playing(ctx, true);
+        if open_immediately {
+            self.np_anim.snap(1.0);
+            self.np_reached_full = true;
+        }
+        self.chrome.np_loaded = true;
+        self.chrome.np_slot = slot;
+        self.chrome.np_saved = Some(slot);
+    }
+
+    /// Triggers a random-shape reroll morph on the Now Playing cover.
+    #[cfg(feature = "perf-bench")]
+    pub fn bench_trigger_shape_morph(&self, ctx: &Context) {
+        now_playing::reroll_shape(ctx);
+    }
+
+    /// Opens the anchored Karaoke popover at `anchor` for benchmark scenarios.
+    #[cfg(feature = "perf-bench")]
+    pub fn bench_open_karaoke_popover(&self, ctx: &Context, anchor: Rect) {
+        karaoke_ui::open_popover_for_bench(ctx, anchor);
     }
 
     /// Recomputes and animates the colour scheme from the current cover.
@@ -668,7 +717,6 @@ impl Md3eUi {
         crate::scroll_wheel::set_tuning(ctx, crate::scroll_wheel::ScrollTuning::from_prefs(&state.prefs));
         crate::scroll_wheel::begin_frame(ctx, chrome_wheeled);
         crate::update_scroll_hover(ctx);
-        self.shortcuts(ctx, state, out);
         let theme = Theme::get(ctx);
         let s = theme.scheme;
         // Now Playing open all the way hides the shell under its opaque
@@ -691,12 +739,14 @@ impl Md3eUi {
         // Shown again only if the page lays out and asks for it.
         self.stage.visible = false;
         self.pages.wants_bass = false;
+        let mut first_run_shown = false;
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(s.surface))
             .show(root, |ui| {
                 let full = ui.max_rect();
                 // The first run takes the whole window, before the shell.
                 if pages::first_run::shown(state, &mut self.pages) {
+                    first_run_shown = true;
                     self.content_rect = full;
                     pages::first_run::show(ui, full, state, &mut self.pages, out);
                     return;
@@ -897,6 +947,26 @@ impl Md3eUi {
             64.0 + 16.0 + 16.0
         };
         let snack = np_spot.unwrap_or((overlay_area, snack_bottom));
+        // Top-down Escape pre-check for topmost overlays so visual Z-order
+        // stays bottom-to-top (MCP dialogs always paint above lower dialogs)
+        // while Escape strictly dismisses the topmost open overlay first.
+        let mut top_overlay_dismissed = false;
+        if artist_links::chooser_is_open(ctx)
+            && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
+        {
+            artist_links::close_chooser(ctx);
+            top_overlay_dismissed = true;
+        } else if mcp_pair_dialog::is_open(ctx)
+            && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
+        {
+            mcp_pair_dialog::close(ctx, out);
+            top_overlay_dismissed = true;
+        } else if karaoke_ui::is_popover_open(ctx)
+            && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
+        {
+            karaoke_ui::close_popover(ctx);
+            top_overlay_dismissed = true;
+        }
         self.pages.overlays(ctx, state, overlay_area, snack, out);
         // The devices' window and dialogs over any page (the output
         // popover's «Добавить»), unless a page of the devices drew them.
@@ -904,6 +974,7 @@ impl Md3eUi {
         self.chrome.overlays(ctx, state, out);
         self.find_song.show(ctx, state, out);
         lyrics_ui::overlays(ctx, state, out);
+        karaoke_ui::overlays(ctx, state, out);
         self.mcp_pair.show(ctx, state, out);
         // «К исполнителю» of a track with several artists: which one.
         if let Some(route) = artist_links::chooser(ctx) {
@@ -926,6 +997,10 @@ impl Md3eUi {
             Some(lyrics_ui::Request::Page) => self.pages.pending_nav = Some(Route::Lyrics),
             None => {}
         }
+        if karaoke_ui::take_settings_request(ctx) {
+            self.pages
+                .open_setting_group(pages::SettingId::KaraokeModel);
+        }
         if let Some((seq, route)) = &state.open_route
             && *seq != self.opened_route
         {
@@ -946,6 +1021,21 @@ impl Md3eUi {
             self.search_preview_open = false;
             self.navigate(ctx, route, out);
             ctx.request_repaint();
+        }
+
+        let shortcuts_blocked = first_run_shown
+            || top_overlay_dismissed
+            || mcp_pair_dialog::is_open(ctx)
+            || crate::components::Menu::shown_lately(ctx)
+            || crate::components::dialog::modal_shown_lately(ctx)
+            || self.pages.has_modal_overlay(ctx)
+            || karaoke_ui::is_popover_open(ctx)
+            || state.find_song.is_some()
+            || lyrics_ui::takes_keys(ctx)
+            || self.search_preview_open
+            || self.chrome.has_popover();
+        if !shortcuts_blocked {
+            self.shortcuts(ctx, state, out);
         }
 
         self.visualizer_and_fullscreen(ctx, state, out);
@@ -1066,6 +1156,8 @@ impl Md3eUi {
         let mut queue = false;
         let mut sound = None;
         let mut toggle = false;
+        let mut focus_search = false;
+        let mut np_slot_toggled = false;
         ctx.input_mut(|i| {
             // Ctrl+1…6 follow the rail’s destination order.
             for (n, key) in [Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5, Key::Num6].into_iter().enumerate() {
@@ -1083,7 +1175,7 @@ impl Md3eUi {
                 self.chrome.visualizer = false;
             }
             if i.consume_key(Modifiers::COMMAND, Key::K) || i.consume_key(Modifiers::COMMAND, Key::F) {
-                self.search_focus = true;
+                focus_search = true;
             }
             // Ctrl+Q: the queue, on Now Playing.
             if (now_playing_open || state.player.current.is_some()) && i.consume_key(Modifiers::COMMAND, Key::Q) {
@@ -1100,7 +1192,7 @@ impl Md3eUi {
             if i.consume_key(Modifiers::COMMAND, Key::ArrowLeft) {
                 previous = true;
             }
-            if typing {
+            if typing || focus_search {
                 return;
             }
             if !self.chrome.visualizer
@@ -1108,9 +1200,11 @@ impl Md3eUi {
                 && i.consume_key(Modifiers::NONE, Key::L)
             {
                 self.chrome.np_slot.toggle(NpSlot::Lyrics);
+                np_slot_toggled = true;
             }
             if !self.chrome.visualizer && now_playing_open && i.consume_key(Modifiers::NONE, Key::Q) {
                 self.chrome.np_slot.toggle(NpSlot::Queue);
+                np_slot_toggled = true;
             }
             if i.consume_key(Modifiers::NONE, Key::Space) {
                 toggle = true;
@@ -1149,6 +1243,16 @@ impl Md3eUi {
                 }
             }
         });
+        if focus_search {
+            self.search_focus = true;
+            if !now_playing_open && !self.chrome.visualizer {
+                ctx.memory_mut(|m| m.request_focus(egui::Id::new("main-search").with("edit")));
+            }
+            ctx.request_repaint();
+        }
+        if np_slot_toggled {
+            ctx.request_repaint();
+        }
         if toggle {
             self.chrome.toggle_play(ctx, state, out);
         }
@@ -1317,5 +1421,259 @@ mod mcp_escape_tests {
         step(&mut ui, &state, None);
         step(&mut ui, &state, Some(Key::Escape));
         assert!(!ui.chrome.visualizer);
+    }
+
+    #[test]
+    fn active_mcp_approval_takes_escape_priority_over_visualizer_and_shortcuts() {
+        let ctx = Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        crate::typography::install_fonts(&mut fonts);
+        ctx.set_fonts(fonts);
+        crate::icons::install(&ctx);
+
+        let mut ui = Md3eUi::new();
+        ui.fullscreen_allowed = false;
+        ui.chrome.visualizer = true;
+
+        let mut state = ViewState::default();
+        state.prefs.reduced_motion = true;
+        state.mcp_approvals.push(nikgob_view::PendingMcpApproval {
+            id: "ap_viz".into(),
+            client_name: "MCP: Claude Desktop".into(),
+            action: "trash".into(),
+            summary: "Move 1 track to Trash".into(),
+            affected: 1,
+            items_preview: vec!["Song".into()],
+            reversible: true,
+            expires_unix_ms: mcp_pair_dialog::wall_ms() + 60_000,
+        });
+
+        let mut time = 0.0;
+        let mut step = |ui: &mut Md3eUi, st: &ViewState, key: Option<Key>| -> Vec<Command> {
+            time += 0.2;
+            let events = key
+                .into_iter()
+                .map(|key| egui::Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers::NONE,
+                })
+                .collect();
+            let mut out = Vec::new();
+            let mut done = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 800.0))),
+                    time: Some(time),
+                    events,
+                    ..Default::default()
+                },
+                |root| ui.frame(root, st, &mut out),
+            );
+            done.textures_delta.clear();
+            out
+        };
+
+        for _ in 0..3 {
+            assert!(step(&mut ui, &state, None).is_empty());
+        }
+        assert!(mcp_pair_dialog::is_open(&ctx));
+
+        // Escape denies the destructive approval first without closing the visualizer.
+        let out = step(&mut ui, &state, Some(Key::Escape));
+        assert!(out.contains(&Command::DenyMcpAction { id: "ap_viz".into() }));
+        assert!(!mcp_pair_dialog::is_open(&ctx));
+        assert!(ui.chrome.visualizer);
+
+        // Next Escape after clearing approvals closes the visualizer.
+        state.mcp_approvals.clear();
+        step(&mut ui, &state, None);
+        step(&mut ui, &state, Some(Key::Escape));
+        assert!(!ui.chrome.visualizer);
+    }
+
+    #[test]
+    fn ctrl_k_focuses_search_and_routes_next_key_without_firing_shortcut() {
+        let ctx = Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        crate::typography::install_fonts(&mut fonts);
+        ctx.set_fonts(fonts);
+        crate::icons::install(&ctx);
+
+        let mut ui = Md3eUi::new();
+        ui.fullscreen_allowed = false;
+
+        let mut state = ViewState::default();
+        state.prefs.reduced_motion = true;
+        state.prefs.first_run = false;
+
+        let mut time = 0.0;
+        let mut run = |ui: &mut Md3eUi, events: Vec<egui::Event>| -> egui::FullOutput {
+            time += 0.2;
+            let mut out = Vec::new();
+            let mut done = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 800.0))),
+                    time: Some(time),
+                    events,
+                    ..Default::default()
+                },
+                |root| ui.frame(root, &state, &mut out),
+            );
+            done.textures_delta.clear();
+            done
+        };
+
+        for _ in 0..3 {
+            run(&mut ui, Vec::new());
+        }
+
+        // Ctrl+K focuses main-search immediately and requests a repaint.
+        let out = run(
+            &mut ui,
+            vec![egui::Event::Key {
+                key: Key::K,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::COMMAND,
+            }],
+        );
+        assert!(
+            out.viewport_output[&egui::ViewportId::ROOT]
+                .repaint_delay
+                .is_zero(),
+            "Ctrl+K must request an immediate repaint"
+        );
+        assert!(
+            ctx.memory(|m| m.has_focus(egui::Id::new("main-search").with("edit"))),
+            "Ctrl+K must focus main-search edit"
+        );
+
+        // Immediately typing 'e' without an intervening idle frame goes into
+        // search text and does NOT fire the single-letter Equalizer shortcut.
+        run(
+            &mut ui,
+            vec![
+                egui::Event::Key {
+                    key: Key::E,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers::NONE,
+                },
+                egui::Event::Text("e".into()),
+            ],
+        );
+        assert_eq!(ui.search, "e");
+        assert!(
+            !pages::sound::is_open(&ctx),
+            "typing 'e' after Ctrl+K must not open the sound panel"
+        );
+
+        // Dismiss search, then verify 'E' opens sound panel and requests repaint.
+        run(
+            &mut ui,
+            vec![egui::Event::Key {
+                key: Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }],
+        );
+        run(&mut ui, Vec::new());
+        let eq_out = run(
+            &mut ui,
+            vec![egui::Event::Key {
+                key: Key::E,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }],
+        );
+        assert!(pages::sound::is_open(&ctx));
+        assert!(
+            eq_out.viewport_output[&egui::ViewportId::ROOT]
+                .repaint_delay
+                .is_zero(),
+            "E shortcut must request an immediate repaint"
+        );
+    }
+
+    #[test]
+    fn incoming_mcp_dialog_auto_closes_karaoke_popover() {
+        let ctx = Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        crate::typography::install_fonts(&mut fonts);
+        ctx.set_fonts(fonts);
+        crate::icons::install(&ctx);
+
+        let mut ui = Md3eUi::new();
+        ui.fullscreen_allowed = false;
+
+        let mut state = ViewState::default();
+        state.prefs.reduced_motion = true;
+        state.prefs.first_run = false;
+        state.karaoke.available = true;
+        state.karaoke.active = true;
+        state.player.current = Some(nikgob_view::TrackRow {
+            id: nikgob_view::TrackId::new(),
+            title: "Song".into(),
+            artist: "Artist".into(),
+            album: None,
+            release_id: None,
+            artists: Default::default(),
+            disc_no: 1,
+            track_no: 1,
+            duration: None,
+            quality: None,
+            source: None,
+            has_local: true,
+            recording_local: false,
+            liked: false,
+            cover: None,
+            clip: false,
+            in_library: true,
+            temporary: false,
+        });
+
+        let mut time = 0.0;
+        let mut step = |ui: &mut Md3eUi, st: &ViewState| {
+            time += 0.2;
+            let mut out = Vec::new();
+            let mut done = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 800.0))),
+                    time: Some(time),
+                    ..Default::default()
+                },
+                |root| ui.frame(root, st, &mut out),
+            );
+            done.textures_delta.clear();
+        };
+
+        karaoke_ui::open_popover_for_test(
+            &ctx,
+            Rect::from_min_size(pos2(500.0, 720.0), vec2(80.0, 32.0)),
+        );
+        step(&mut ui, &state);
+        assert!(karaoke_ui::is_popover_open(&ctx));
+
+        state.mcp_pair.push(nikgob_view::PendingMcpClient {
+            id: "mcp-over-karaoke".into(),
+            client_name: "Claude Desktop".into(),
+            requested: nikgob_view::McpScope::Guest,
+            source: "127.0.0.1".into(),
+            expires_unix_ms: mcp_pair_dialog::wall_ms() + 60_000,
+        });
+        step(&mut ui, &state);
+        assert!(
+            !karaoke_ui::is_popover_open(&ctx),
+            "incoming MCP dialog must auto-close karaoke popover so scrim never covers dialog"
+        );
+        assert!(mcp_pair_dialog::is_open(&ctx));
     }
 }

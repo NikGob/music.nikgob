@@ -360,6 +360,7 @@ impl Youtube {
     /// Builds the client (reads RustyPipe's cache file, no network) and the
     /// service's runtime. Fails only if the runtime cannot start.
     pub fn new(config: YoutubeConfig) -> Result<Arc<Self>, StreamError> {
+        let _ = rustls::crypto::ring::default_provider().install_default();
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .thread_name("youtube")
@@ -369,10 +370,19 @@ impl Youtube {
         if let Err(e) = std::fs::create_dir_all(&config.data_dir) {
             log::warn!("youtube: cannot create {}: {e}", config.data_dir.display());
         }
+        // Clean up unbounded RustyPipe InnerTube report dumps left by earlier builds.
+        let stale_reports = config.data_dir.join("rustypipe_reports");
+        if stale_reports.is_dir() {
+            match std::fs::remove_dir_all(&stale_reports) {
+                Ok(()) => log::info!("youtube: removed stale {}", stale_reports.display()),
+                Err(e) => log::debug!("youtube: could not remove {}: {e}", stale_reports.display()),
+            }
+        }
         let lang = Language::from_str(&config.language).unwrap_or(Language::En);
         let country = parse_country(&config.country).unwrap_or(Country::Us);
         let mut builder = RustyPipe::builder()
             .storage_dir(&config.data_dir)
+            .no_reporter()
             .lang(lang)
             .country(country)
             .timeout(Duration::from_secs(20));

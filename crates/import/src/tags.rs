@@ -228,8 +228,9 @@ fn parse_pair(s: &str) -> (Option<u32>, Option<u32>) {
 fn parse_gain_db(s: &str) -> Option<f32> {
     s.trim()
         .trim_end_matches(|c: char| c.is_alphabetic() || c.is_whitespace())
-        .parse()
+        .parse::<f32>()
         .ok()
+        .filter(|v| v.is_finite())
 }
 
 /// Reads tags and technical info in one go.
@@ -370,15 +371,56 @@ fn file_type_of(path: &Path) -> Result<FileType> {
     Ok(open_tagged(path)?.file_type())
 }
 
+static TAG_STAGE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+struct StageCleanup(Option<std::path::PathBuf>);
+
+impl Drop for StageCleanup {
+    fn drop(&mut self) {
+        if let Some(p) = self.0.take() {
+            let _ = std::fs::remove_file(&p);
+        }
+    }
+}
+
+/// Copies `path` to a unique hidden temp file in the same directory, runs
+/// `write_fn` against that staged copy, calls `sync_all()`, and atomically
+/// replaces `path` via `rename`. On any error the staged copy is removed and
+/// the original file stays untouched.
+fn stage_and_replace(path: &Path, write_fn: impl FnOnce(&Path) -> Result<()>) -> Result<()> {
+    let long_target = crate::sanitize::long_path(path);
+    let seq = TAG_STAGE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let pid = std::process::id();
+    let tmp_name = match path.extension().and_then(|e| e.to_str()).filter(|e| !e.is_empty()) {
+        Some(ext) => format!(".nikgob-tag.{pid}.{seq}.tmp.{ext}"),
+        None => format!(".nikgob-tag.{pid}.{seq}.tmp"),
+    };
+    let tmp_path = path.with_file_name(&tmp_name);
+    let long_tmp = crate::sanitize::long_path(&tmp_path);
+    std::fs::copy(&long_target, &long_tmp).map_err(|e| ImportError::io(path, e))?;
+    let mut guard = StageCleanup(Some(long_tmp.clone()));
+    write_fn(&tmp_path)?;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&long_tmp)
+        .and_then(|f| f.sync_all())
+        .map_err(|e| ImportError::io(path, e))?;
+    std::fs::rename(&long_tmp, &long_target).map_err(|e| ImportError::io(path, e))?;
+    guard.0 = None;
+    Ok(())
+}
+
 /// Writes `set` into the file, replacing the fields it carries and keeping
 /// everything else the file already had.
 pub fn write_tags(path: &Path, set: &TagSet) -> Result<()> {
     let ft = file_type_of(path)?;
-    if is_vorbis_family(ft) {
-        write_vorbis(path, ft, set)
-    } else {
-        write_generic(path, ft, set)
-    }
+    stage_and_replace(path, |tmp| {
+        if is_vorbis_family(ft) {
+            write_vorbis(tmp, ft, set)
+        } else {
+            write_generic(tmp, ft, set)
+        }
+    })
 }
 
 fn read_vorbis_comments(path: &Path, ft: FileType) -> Result<VorbisComments> {
@@ -687,26 +729,28 @@ pub fn remove_fields(path: &Path, fields: &[Field]) -> Result<()> {
         return Ok(());
     }
     let ft = file_type_of(path)?;
-    if is_vorbis_family(ft) {
-        let mut vc = read_vorbis_comments(path, ft)?;
-        for key in fields.iter().flat_map(|f| f.vorbis_keys()) {
-            for _ in vc.remove(key) {}
+    stage_and_replace(path, |tmp| {
+        if is_vorbis_family(ft) {
+            let mut vc = read_vorbis_comments(tmp, ft)?;
+            for key in fields.iter().flat_map(|f| f.vorbis_keys()) {
+                for _ in vc.remove(key) {}
+            }
+            return vc
+                .save_to_path(crate::sanitize::long_path(tmp), WriteOptions::default())
+                .map_err(|e| ImportError::tags(path, e));
         }
-        return vc
-            .save_to_path(crate::sanitize::long_path(path), WriteOptions::default())
-            .map_err(|e| ImportError::tags(path, e));
-    }
-    let mut tagged = open_tagged(path)?;
-    let tag_type = tagged.primary_tag_type();
-    let Some(tag) = tagged.tag_mut(tag_type) else {
-        return Ok(());
-    };
-    for key in fields.iter().flat_map(|f| f.item_keys()) {
-        tag.remove_key(*key);
-    }
-    tagged
-        .save_to_path(crate::sanitize::long_path(path), WriteOptions::default())
-        .map_err(|e| ImportError::tags(path, e))
+        let mut tagged = open_tagged(tmp)?;
+        let tag_type = tagged.primary_tag_type();
+        let Some(tag) = tagged.tag_mut(tag_type) else {
+            return Ok(());
+        };
+        for key in fields.iter().flat_map(|f| f.item_keys()) {
+            tag.remove_key(*key);
+        }
+        tagged
+            .save_to_path(crate::sanitize::long_path(tmp), WriteOptions::default())
+            .map_err(|e| ImportError::tags(path, e))
+    })
 }
 
 /// Replaces only the lyrics of an already tagged file.
@@ -728,3 +772,56 @@ pub fn file_type(path: &Path) -> Result<FileType> {
 #[cfg(test)]
 #[path = "tags_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod atomic_and_gain_tests {
+    use super::*;
+
+    #[test]
+    fn parse_gain_db_rejects_non_finite_values() {
+        assert_eq!(parse_gain_db("1e999 dB"), None);
+        assert_eq!(parse_gain_db("-1e999 dB"), None);
+        assert_eq!(parse_gain_db("inf dB"), None);
+        assert_eq!(parse_gain_db("-inf dB"), None);
+        assert_eq!(parse_gain_db("NaN dB"), None);
+        assert_eq!(parse_gain_db("-4.25 dB"), Some(-4.25));
+    }
+
+    #[test]
+    fn atomic_tag_writes_leave_no_temp_files_on_success_or_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let wav = dir.path().join("t.wav");
+        crate::encode::testwav::write_wav(
+            &wav,
+            &crate::encode::testwav::sine(440.0, 44_100, 0.25, 0.4, 2),
+            44_100,
+            2,
+        );
+        write_tags(
+            &wav,
+            &TagSet {
+                title: Some("Atomic".into()),
+                genre: Some("Rock".into()),
+                ..TagSet::default()
+            },
+        )
+        .unwrap();
+        remove_fields(&wav, &[Field::Genre]).unwrap();
+        let (back, _) = read_tags(&wav).unwrap();
+        assert_eq!(back.title.as_deref(), Some("Atomic"));
+        assert_eq!(back.genre, None);
+
+        // A failing write must not leave staged temp files or modify the target.
+        let before = std::fs::read(&wav).unwrap();
+        let err = stage_and_replace(&wav, |_| Err(ImportError::tags(&wav, "boom")));
+        assert!(err.is_err());
+        assert_eq!(std::fs::read(&wav).unwrap(), before);
+
+        let entries: Vec<String> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["t.wav".to_owned()]);
+    }
+}

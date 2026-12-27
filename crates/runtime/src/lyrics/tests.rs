@@ -107,7 +107,7 @@ People pleasing planet"));
     /// and kept as theirs.
     #[test]
     fn the_own_text_comes_first_and_a_refetch_never_replaces_it() {
-        use nikgob_align::fit::Timing;
+        use crate::align::Timing;
         let id = TrackId::new();
         let mut tl = TrackLyrics { place: Place::File, ..TrackLyrics::default() };
         tl.insert(LyricsSource::LyricsPlus, Some(worded()));
@@ -350,7 +350,7 @@ People pleasing planet"));
             .collect()
     }
 
-    fn aligned(text: &Text, fits: bool, timing: nikgob_align::fit::Timing, offset_ms: i64, lines: Vec<LyricLine>) -> Aligned {
+    fn aligned(text: &Text, fits: bool, timing: crate::align::Timing, offset_ms: i64, lines: Vec<LyricLine>) -> Aligned {
         Aligned {
             hash: text.hash(),
             fits,
@@ -369,7 +369,7 @@ People pleasing planet"));
     /// heard it, then moves by the steady shift of the video's intro.
     #[test]
     fn a_clip_asks_by_its_song_title_and_waits_for_the_check() {
-        use nikgob_align::fit::Timing;
+        use crate::align::Timing;
         let clip = TrackRow {
             id: TrackId::new(),
             title: "Starboy ft. Daft Punk (Official Video) (feat. Daft Punk)".into(),
@@ -419,7 +419,7 @@ People pleasing planet"));
 
     #[test]
     fn a_line_text_of_another_take_is_shown_with_the_timing_of_this_recording() {
-        use nikgob_align::fit::Timing;
+        use crate::align::Timing;
         // «космоцветок»: LRCLIB's lines are 2.14 s early for this recording.
         let mut tl = TrackLyrics::default();
         let lrc = Text::from_lrc(Some("[00:14.60]Слово за слово\n[00:18.32]Дальше"), None).unwrap();
@@ -446,7 +446,7 @@ People pleasing planet"));
 
     #[test]
     fn a_text_that_does_not_fit_loses_to_one_that_does() {
-        use nikgob_align::fit::Timing;
+        use crate::align::Timing;
         let mut tl = TrackLyrics::default();
         let wrong = Text::from_lrc(Some("[00:01.00]чужие слова"), None).unwrap();
         let genius = Text::from_plain("свои слова").unwrap();
@@ -478,7 +478,7 @@ People pleasing planet"));
     /// user asked for shows whatever the settings.
     #[test]
     fn without_word_timing_lines_stay_lines_and_a_plain_text_gets_made_lines() {
-        use nikgob_align::fit::Timing;
+        use crate::align::Timing;
         let off = Shown { words: false, lines: true, heard: true };
         let lrc = Text::from_lrc(Some("[00:14.60]Слово за слово\n[00:18.32]Дальше"), None).unwrap();
         let words = made(&[(16_740, "Слово за слово"), (20_460, "Дальше")]);
@@ -519,7 +519,7 @@ People pleasing planet"));
     /// timing kept and the place it lives do not change with it.
     #[test]
     fn a_text_is_seen_as_chosen_as_far_as_it_has_that_timing() {
-        use nikgob_align::fit::Timing;
+        use crate::align::Timing;
         let off = Shown { words: false, lines: true, heard: true };
         let lrc = Text::from_lrc(Some("[00:14.60]Слово за слово
 [00:18.32]Дальше"), None).unwrap();
@@ -712,7 +712,7 @@ People pleasing planet"));
 
     #[test]
     fn own_word_timing_beats_made_timing_and_moves_when_shifted() {
-        use nikgob_align::fit::Timing;
+        use crate::align::Timing;
         let mut tl = TrackLyrics::default();
         let words = worded();
         tl.insert(LyricsSource::LyricsPlus, Some(words.clone()));
@@ -734,7 +734,7 @@ People pleasing planet"));
 
     #[test]
     fn genius_is_asked_only_without_timed_text_that_fits() {
-        use nikgob_align::fit::Timing;
+        use crate::align::Timing;
         let mut tl = TrackLyrics { genius: true, ..Default::default() };
         tl.pending.extend([LyricsSource::Lrclib, LyricsSource::Genius]);
         assert_eq!(tl.next_lookups(), [LyricsSource::Lrclib]);
@@ -781,7 +781,7 @@ People pleasing planet"));
     /// once it answered (a text or a miss).
     #[test]
     fn genius_is_asked_once_when_the_shown_text_was_moved_to_fit() {
-        use nikgob_align::fit::Timing;
+        use crate::align::Timing;
         let lrc = Text::from_lrc(Some("[00:14.60]Слово за слово"), None).unwrap();
         let mut tl = TrackLyrics { genius: true, ..Default::default() };
         tl.insert(LyricsSource::Lrclib, Some(lrc.clone()));

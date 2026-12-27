@@ -897,6 +897,7 @@ impl PageState {
             A::FindSong => out.push(Command::FindSong { track: track.id, query: None }),
             A::WrongFile => out.push(Command::WrongFile(track.id)),
             A::RefreshCover => out.extend(track.release_id.map(Command::RefreshReleaseCover)),
+            A::PrepareKaraoke => out.push(Command::KaraokePrepareTrack(track.id)),
             A::Dislike => out.push(dislike_command(track.id, marks)),
             A::Ban => out.extend(track.artist_id().map(|a| ban_command(a, marks))),
             A::Trash => self.confirm_trash = Some((Doomed::Tracks(vec![track.id]), i18n::menus::fmt_quoted(&track.title))),
@@ -979,11 +980,12 @@ pub fn search_bar(
         .placeholder(i18n::common().search)
         .width(rect.width())
         .height(rect.height())
-        .shortcut(true)
+        .shortcut(false)
         .back(back)
         .show(&mut cui, query);
-    if std::mem::take(focus) {
+    if std::mem::take(focus) && !o.focused {
         o.response.request_focus();
+        ui.ctx().request_repaint();
     }
     let escaped = esc_before && (o.response.lost_focus() || o.focused);
     SearchBarOutput {
@@ -1009,10 +1011,11 @@ pub fn library_bar(ui: &mut Ui, rect: Rect, pages: &mut PageState, focus: &mut b
         .placeholder(library::filter_hint(pages.library_tab))
         .width(rect.width())
         .height(rect.height())
-        .shortcut(true)
+        .shortcut(false)
         .show(&mut cui, &mut pages.library_filter);
-    if std::mem::take(focus) {
+    if std::mem::take(focus) && !o.focused {
         o.response.request_focus();
+        ui.ctx().request_repaint();
     }
     if esc_before && (o.response.lost_focus() || o.focused) && !pages.library_filter.is_empty() {
         pages.library_filter.clear();
@@ -1378,4 +1381,3 @@ pub(super) fn connected_shown(
     });
     (picked, rects)
 }
-

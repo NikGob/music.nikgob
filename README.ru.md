@@ -9,7 +9,7 @@
 Автор — **[NikGob](https://github.com/NikGob)**
 
 [![English](https://img.shields.io/badge/README-English-2b6cb0?style=for-the-badge)](README.md)
-[![Version](https://img.shields.io/badge/version-0.2.6-d97706?style=for-the-badge)](https://github.com/NikGob/music.nikgob/releases)
+[![Version](https://img.shields.io/badge/version-0.2.7-d97706?style=for-the-badge)](https://github.com/NikGob/music.nikgob/releases)
 [![License](https://img.shields.io/badge/license-PolyForm%20Strict%201.0.0-4b5563?style=for-the-badge)](LICENSE.md)
 
 <br />
@@ -21,7 +21,7 @@
 ---
 
 > [!WARNING]
-> **Ранняя публичная версия (`v0.2.6`) — проект активно развивается и требует обкатки**
+> **Ранняя публичная версия (`v0.2.7`) — проект активно развивается и требует обкатки**
 >
 > Это плеер, который делался для себя и теперь открыт для публичного тестирования. В части сценариев ещё встречаются шероховатости:
 > - **Spotify и SoundCloud** работают на ПК, Android и `nikgobd`, но **мало тестировались вживую** на разных типах подписок, региональных ограничениях, лимитах запросов и переключениях между устройствами.
@@ -107,13 +107,13 @@ sh -c 'd=$(mktemp -d) && trap "rm -rf -- \"$d\"" EXIT && curl -fsSL https://musi
 ```
 
 ### Готовые сборки
-Скачать актуальную версию `v0.2.6` можно в разделе [**Releases**](https://github.com/NikGob/music.nikgob/releases):
-- **Windows (`x86_64`)**: `music.nikgob-0.2.6.exe` — один портативный файл без установщика (статическая линковка CRT; системный WebView2 нужен только для входа в YouTube Music / SoundCloud).
-- **Android (`arm64-v8a`, Android 8.0+)**: `music.nikgob-0.2.6-android-arm64.apk` — ставится вручную (разрешите установку из неизвестных источников).
-- **Linux (`x86_64`)**: архив `music.nikgob-0.2.6-linux-x86_64.tar.gz` и пакет Arch `music.nikgob-0.2.6-1-x86_64.pkg.tar.zst`.
-- **NixOS (`x86_64`)**: установка через флейк без компиляции (`nix profile add github:NikGob/music.nikgob`, либо NixOS-модуль `inputs.music-nikgob.nixosModules.default` с `programs.music-nikgob.enable = true`; `.#nikgob` собирает из исходников, `.#nikgobd` — консольный демон), либо готовый архив `music.nikgob-0.2.6-nixos-x86_64.tar.gz`.
-- **Linux-сервер без окна (`x86_64` и `aarch64` / Raspberry Pi 4/5)**: `nikgobd-0.2.6-linux-x86_64.tar.gz` и `nikgobd-0.2.6-linux-aarch64.tar.gz` — автономный консольный демон (без GUI-зависимостей) с пользовательским и системным юнитами `systemd` и Docker/Compose.
-- **LG webOS TV**: `music.nikgob-0.2.6-webos.ipk` — экспериментальный лёгкий клиент для домашней сети.
+Скачать актуальную версию `v0.2.7` можно в разделе [**Releases**](https://github.com/NikGob/music.nikgob/releases):
+- **Windows (`x86_64`)**: `music.nikgob-0.2.7.exe` — один портативный файл без установщика (статическая линковка CRT; системный WebView2 нужен только для входа в YouTube Music / SoundCloud).
+- **Android (`arm64-v8a`, Android 8.0+)**: `music.nikgob-0.2.7-android-arm64.apk` — ставится вручную (разрешите установку из неизвестных источников).
+- **Linux (`x86_64`)**: архив `music.nikgob-0.2.7-linux-x86_64.tar.gz` и пакет Arch `music.nikgob-0.2.7-1-x86_64.pkg.tar.zst`.
+- **NixOS (`x86_64`)**: установка через флейк без компиляции (`nix profile add github:NikGob/music.nikgob`, либо NixOS-модуль `inputs.music-nikgob.nixosModules.default` с `programs.music-nikgob.enable = true`; `.#nikgob` собирает из исходников, `.#nikgobd` — консольный демон), либо готовый архив `music.nikgob-0.2.7-nixos-x86_64.tar.gz`.
+- **Linux-сервер без окна (`x86_64` и `aarch64` / Raspberry Pi 4/5)**: `nikgobd-0.2.7-linux-x86_64.tar.gz` и `nikgobd-0.2.7-linux-aarch64.tar.gz` — автономный консольный демон (без GUI-зависимостей) с пользовательским и системным юнитами `systemd` и Docker/Compose.
+- **LG webOS TV**: `music.nikgob-0.2.7-webos.ipk` — экспериментальный лёгкий клиент для домашней сети.
 
 ### Сборка из исходников
 
@@ -132,10 +132,10 @@ cargo run --release -p nikgob-mobile --bin nikgob-phone
 
 **Скрипты упаковки релизов:**
 ```powershell
-# Чистый релизный .exe -> releases\music.nikgob-0.2.6.exe
+# Чистый релизный .exe -> releases\music.nikgob-0.2.7.exe
 .\scripts\release.ps1
 
-# Сборка с дев-инструментами и демо-профилем -> releases\music.nikgob-0.2.6-dev.exe
+# Сборка с дев-инструментами и демо-профилем -> releases\music.nikgob-0.2.7-dev.exe
 .\scripts\release.ps1 -Dev
 ```
 ```bash

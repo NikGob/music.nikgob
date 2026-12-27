@@ -195,16 +195,36 @@ impl Shared {
         s.known.get(&id).is_some_and(|a| discovery::is_direct_lan(a.ip(), &s.subnets))
     }
 
+    pub(crate) fn has_paired_owner_peers(&self) -> bool {
+        self.state.lock().ring.as_ref().is_some_and(|r| {
+            r.me.scope == MeshScope::Owner
+                && !r.me_revoked()
+                && r.others().any(|c| c.scope == MeshScope::Owner)
+        })
+    }
+
     pub(super) fn heads_dirty(&self) -> bool {
-        self.library
-            .as_ref()
-            .is_some_and(|lib| self.heads_at.load(Ordering::Acquire) != lib.change_log_rev())
+        self.has_paired_owner_peers()
+            && self
+                .library
+                .as_ref()
+                .is_some_and(|lib| self.heads_at.load(Ordering::Acquire) != lib.change_log_rev())
     }
 
     /// The sync loop and the view can notice the same write concurrently.
     /// Record the revision from before the snapshot, so a racing commit
     /// leaves the heads dirty for the next refresh.
     pub(crate) async fn refresh_sync_rev(&self) -> bool {
+        if !self.has_paired_owner_peers() {
+            return self.presence.send_if_modified(|cur| {
+                if cur.sync_rev.is_none() {
+                    false
+                } else {
+                    cur.sync_rev = None;
+                    true
+                }
+            });
+        }
         if !self.heads_dirty() {
             return false;
         }
@@ -707,6 +727,7 @@ impl Shared {
                     .as_ref()
                     .map(|a| nikgob_view::MeshPins { liked: a.liked, playlists: a.playlists.clone() })
                     .unwrap_or_default(),
+                stems: own.stems,
                 ..MeshNodeView::default()
             };
             let members: Vec<Cert> = s.ring.as_ref().map(|r| r.others().cloned().collect()).unwrap_or_default();
@@ -771,6 +792,7 @@ impl Shared {
                     pins: self_assigned
                         .map(|a| nikgob_view::MeshPins { liked: a.liked, playlists: a.playlists.clone() })
                         .unwrap_or_default(),
+                    stems: pres.is_some_and(|pr| pr.stems),
                     ..MeshNodeView::default()
                 };
                 nodes.push(MeshSnapshotNode { view, cert: serde_json::to_string(&c).unwrap_or_default() });

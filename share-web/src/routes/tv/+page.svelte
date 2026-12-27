@@ -7,24 +7,26 @@
 	import ThemeToggle from '$lib/components/ThemeToggle.svelte';
 	import { useLocale } from '$lib/locale.svelte';
 	import type { PageData } from './$types';
+	import { resolveTvPair, shouldScrubTvUrl } from '$lib/tv-pair';
 
 	let { data }: { data: PageData } = $props();
 	const i18n = useLocale();
-	const groups = $derived(data.formattedCode?.split(' ') ?? []);
 
 	let toast = $state<Toast | null>(null);
 	let toastSeq = 0;
 	let copied = $state(false);
 	let copyReset: ReturnType<typeof setTimeout> | null = null;
+	let mountedPair = $state<ReturnType<typeof resolveTvPair> | null>(null);
+	const pair = $derived(mountedPair ?? data);
 
 	function notify(text: string): void {
 		toast = { id: ++toastSeq, text };
 	}
 
 	async function copyCode(): Promise<void> {
-		if (!data.code) return;
+		if (!pair.code) return;
 		try {
-			await navigator.clipboard.writeText(data.code);
+			await navigator.clipboard.writeText(pair.code);
 			copied = true;
 			notify(i18n.t.tvCodeCopied);
 			if (copyReset) clearTimeout(copyReset);
@@ -39,17 +41,23 @@
 	}
 
 	onMount(() => {
-		if (data.code) {
+		const url = new URL(window.location.href);
+		const resolved = resolveTvPair(url.searchParams, url.hash);
+		mountedPair = resolved;
+		if (shouldScrubTvUrl(url)) {
+			url.searchParams.delete('code');
+			url.hash = '';
+			window.history.replaceState(null, '', url.pathname + url.search);
+		}
+		let launchTimer: ReturnType<typeof setTimeout> | undefined;
+		if (resolved.code) {
 			notify(i18n.t.tvOpeningToast);
-			const launchTimer = setTimeout(() => {
-				window.location.href = data.deepLink;
+			launchTimer = setTimeout(() => {
+				window.location.href = resolved.deepLink;
 			}, 120);
-			return () => {
-				clearTimeout(launchTimer);
-				if (copyReset) clearTimeout(copyReset);
-			};
 		}
 		return () => {
+			clearTimeout(launchTimer);
 			if (copyReset) clearTimeout(copyReset);
 		};
 	});
@@ -80,15 +88,15 @@
 			</div>
 			<h1 class="title">{i18n.t.tvTitle}</h1>
 
-			{#if data.formattedCode}
+			{#if pair.formattedCode}
 				<div class="code-box">
 					<span class="code-label" class:copied>
 						{copied ? i18n.t.tvCodeCopied : i18n.t.tvCodeLabel}
 					</span>
 					<div class="code-row">
-						<span class="visually-hidden">{data.formattedCode}</span>
+						<span class="visually-hidden">{pair.formattedCode}</span>
 						<div class="code-value" aria-hidden="true">
-							{#each groups as group}
+							{#each pair.formattedCode.split(' ') as group}
 								<span class="digit-group">
 									{#each group as digit}
 										<span class="digit">{digit}</span>
@@ -112,7 +120,7 @@
 
 			<a
 				class="btn btn-filled state press cta"
-				href={data.deepLink}
+				href={pair.deepLink}
 				onclick={() => notify(i18n.t.tvOpeningToast)}
 			>
 				<Logo size={22} />
@@ -121,12 +129,12 @@
 
 			<p
 				class="hint"
-				class:fallback={!data.formattedCode}
-				class:invalid={!data.formattedCode && data.hasRawCode}
+				class:fallback={!pair.formattedCode}
+				class:invalid={!pair.formattedCode && pair.hasRawCode}
 			>
-				{#if data.formattedCode}
-					{i18n.t.tvManualHintPrefix} <strong class="hint-code">{data.formattedCode}</strong>
-				{:else if data.hasRawCode}
+				{#if pair.formattedCode}
+					{i18n.t.tvManualHintPrefix} <strong class="hint-code">{pair.formattedCode}</strong>
+				{:else if pair.hasRawCode}
 					{i18n.t.tvInvalidCodeHint}
 				{:else}
 					{i18n.t.tvNoCodeHint}

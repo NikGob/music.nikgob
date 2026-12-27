@@ -44,9 +44,13 @@ fn refused(message: &str) -> ApiError {
     ApiError { status: StatusCode::FORBIDDEN, code: "forbidden", message: message.to_owned(), needs: None, plan: None }
 }
 
-/// The node id of the device asking: an owner's paired device, through the
-/// tunnel (its certificate's id, as the tunnel's caller carries it).
-pub(crate) fn peer_of(caller: &Caller) -> Result<String, ApiError> {
+/// The node id of the device asking: an owner's paired device, strictly
+/// through the in-process mesh tunnel (`Extension<Paired>`). A network HTTP
+/// token is refused even if its id starts with `mesh:` (`SEC-10`).
+pub(crate) fn peer_of(caller: &Caller, paired: bool) -> Result<String, ApiError> {
+    if !paired {
+        return Err(refused("Only the owner's devices"));
+    }
     let Some(node) = caller.token_id.strip_prefix(MESH_PREFIX) else {
         return Err(refused("Only the owner's devices"));
     };
@@ -61,8 +65,8 @@ pub(crate) fn peer_of(caller: &Caller) -> Result<String, ApiError> {
 }
 
 /// [`peer_of`], and syncing with it is on (and on this database).
-async fn allowed(sh: &Arc<Shared>, caller: &Caller) -> Result<String, ApiError> {
-    let peer = peer_of(caller)?;
+async fn allowed(sh: &Arc<Shared>, caller: &Caller, paired: bool) -> Result<String, ApiError> {
+    let peer = peer_of(caller, paired)?;
     if let Some(why) = sh.lib.sync_blocked() {
         return Err(ApiError { status: StatusCode::SERVICE_UNAVAILABLE, code: "sync_blocked", message: why, needs: None, plan: None });
     }
@@ -76,15 +80,24 @@ async fn allowed(sh: &Arc<Shared>, caller: &Caller) -> Result<String, ApiError> 
 }
 
 /// `GET /v1/sync/heads`.
-pub async fn heads(State(sh): State<Arc<Shared>>, Extension(caller): Extension<Caller>) -> Result<Json<SyncHeads>, ApiError> {
-    allowed(&sh, &caller).await?;
+pub async fn heads(
+    State(sh): State<Arc<Shared>>,
+    Extension(caller): Extension<Caller>,
+    paired: Option<Extension<crate::Paired>>,
+) -> Result<Json<SyncHeads>, ApiError> {
+    allowed(&sh, &caller, paired.is_some()).await?;
     let lib = sh.lib.clone();
     Ok(Json(blocking(move || lib.sync_heads().map_err(db)).await?))
 }
 
 /// `GET /v1/sync/changes`.
-pub async fn changes(State(sh): State<Arc<Shared>>, Extension(caller): Extension<Caller>, RawQuery(raw): RawQuery) -> Result<Json<SyncPage>, ApiError> {
-    let peer = allowed(&sh, &caller).await?;
+pub async fn changes(
+    State(sh): State<Arc<Shared>>,
+    Extension(caller): Extension<Caller>,
+    paired: Option<Extension<crate::Paired>>,
+    RawQuery(raw): RawQuery,
+) -> Result<Json<SyncPage>, ApiError> {
+    let peer = allowed(&sh, &caller, paired.is_some()).await?;
     let raw = raw.as_deref();
     let table = query_value(raw, "table").unwrap_or_default();
     if nikgob_library::sync_table(&table).is_none() {
@@ -100,8 +113,13 @@ pub async fn changes(State(sh): State<Arc<Shared>>, Extension(caller): Extension
 }
 
 /// `POST /v1/sync/apply`.
-pub async fn apply(State(sh): State<Arc<Shared>>, Extension(caller): Extension<Caller>, bytes: Bytes) -> Result<Json<SyncApplied>, ApiError> {
-    let peer = allowed(&sh, &caller).await?;
+pub async fn apply(
+    State(sh): State<Arc<Shared>>,
+    Extension(caller): Extension<Caller>,
+    paired: Option<Extension<crate::Paired>>,
+    bytes: Bytes,
+) -> Result<Json<SyncApplied>, ApiError> {
+    let peer = allowed(&sh, &caller, paired.is_some()).await?;
     let page: SyncPage = serde_json::from_slice(&bytes).map_err(|e| ApiError::bad_request(format!("Invalid request body: {e}")))?;
     if nikgob_library::sync_table(&page.table).is_none() {
         return Err(ApiError::bad_request("No such table"));
@@ -125,25 +143,42 @@ pub(crate) fn is_picture(path: &FsPath) -> bool {
 }
 
 /// `GET /v1/sync/blob?hash=`: the file this device keeps for picture
-/// `hash`, only while its content is still that picture.
-pub async fn blob(State(sh): State<Arc<Shared>>, Extension(caller): Extension<Caller>, RawQuery(raw): RawQuery, headers: HeaderMap) -> Result<Response, ApiError> {
-    allowed(&sh, &caller).await?;
+/// `hash`, only while its content is still that picture (stream-hashed
+/// without loading up to 20 MiB into RAM, `SEC-11`).
+pub async fn blob(
+    State(sh): State<Arc<Shared>>,
+    Extension(caller): Extension<Caller>,
+    paired: Option<Extension<crate::Paired>>,
+    RawQuery(raw): RawQuery,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    allowed(&sh, &caller, paired.is_some()).await?;
     let hash = query_value(raw.as_deref(), "hash").unwrap_or_default();
     if !is_hash(&hash) {
         return Err(ApiError::bad_request("Invalid hash"));
     }
     let lib = sh.lib.clone();
     let found = blocking(move || {
+        use std::io::{Read as _, Seek as _, SeekFrom};
         let Some(path) = lib.picture_file(&hash).map_err(db)? else { return Ok(None) };
         if !is_picture(&path) {
             return Ok(None);
         }
-        let same = std::fs::metadata(&path).is_ok_and(|m| m.is_file() && m.len() <= MAX_PICTURE)
-            && std::fs::read(&path).is_ok_and(|bytes| blake3::hash(&bytes).to_hex().as_str() == hash);
-        if !same {
+        let Ok(mut file) = std::fs::File::open(&path) else { return Ok(None) };
+        let Ok(meta) = file.metadata() else { return Ok(None) };
+        if !meta.is_file() || meta.len() > MAX_PICTURE {
             return Ok(None);
         }
-        Ok(std::fs::File::open(&path).ok().map(|f| (f, path)))
+        let mut hasher = blake3::Hasher::new();
+        let mut limited = (&file).take(MAX_PICTURE + 1);
+        let Ok(read_bytes) = std::io::copy(&mut limited, &mut hasher) else { return Ok(None) };
+        if read_bytes > MAX_PICTURE || hasher.finalize().to_hex().as_str() != hash {
+            return Ok(None);
+        }
+        if file.seek(SeekFrom::Start(0)).is_err() {
+            return Ok(None);
+        }
+        Ok(Some((file, path)))
     })
     .await?;
     let (file, real) = found.ok_or_else(|| ApiError::not_found("No such file"))?;
@@ -164,15 +199,16 @@ mod tests {
     #[test]
     fn only_the_owners_devices_may_sync() {
         let pi = caller(&format!("mesh:{PI}"), ApiActor::Owner);
-        assert_eq!(peer_of(&pi).unwrap(), PI, "its whole node id");
-        assert_eq!(peer_of(&caller("mesh:", ApiActor::Owner)).unwrap_err().status, StatusCode::FORBIDDEN);
-        assert_eq!(peer_of(&caller("mesh:ab/../x", ApiActor::Owner)).unwrap_err().status, StatusCode::FORBIDDEN);
+        assert_eq!(peer_of(&pi, true).unwrap(), PI, "its whole node id");
+        assert_eq!(peer_of(&pi, false).unwrap_err().status, StatusCode::FORBIDDEN, "unpaired network token refused even with mesh: prefix");
+        assert_eq!(peer_of(&caller("mesh:", ApiActor::Owner), true).unwrap_err().status, StatusCode::FORBIDDEN);
+        assert_eq!(peer_of(&caller("mesh:ab/../x", ApiActor::Owner), true).unwrap_err().status, StatusCode::FORBIDDEN);
         let token = caller("k3J9aQ0b1c", ApiActor::Owner);
-        assert_eq!(peer_of(&token).unwrap_err().status, StatusCode::FORBIDDEN, "a token");
+        assert_eq!(peer_of(&token, true).unwrap_err().status, StatusCode::FORBIDDEN, "a token");
         let agent = caller(&format!("mesh:{PI}"), ApiActor::Agent);
-        assert_eq!(peer_of(&agent).unwrap_err().status, StatusCode::FORBIDDEN);
+        assert_eq!(peer_of(&agent, true).unwrap_err().status, StatusCode::FORBIDDEN);
         let guest = caller(&format!("mesh:{PI}"), ApiActor::Guest);
-        assert_eq!(peer_of(&guest).unwrap_err().status, StatusCode::FORBIDDEN, "a guest's device");
+        assert_eq!(peer_of(&guest, true).unwrap_err().status, StatusCode::FORBIDDEN, "a guest's device");
     }
 
     #[test]

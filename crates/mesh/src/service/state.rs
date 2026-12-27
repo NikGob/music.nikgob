@@ -67,11 +67,22 @@ pub(super) const PUBLISH_GAP: Duration = Duration::from_millis(150);
 /// hello); more are turned away. `ALPN_PAIR` uses its own bounded semaphore so it can
 /// never starve authenticated `ALPN_CTL` or `ALPN_HTTP` traffic.
 pub(super) const MAX_HANDSHAKES: usize = 16;
+/// Maximum concurrent half-open incoming QUIC handshakes per source IP address
+/// so one peer/attacker cannot exhaust all [`MAX_HANDSHAKES`] slots.
+pub(super) const MAX_HANDSHAKES_PER_IP: usize = 2;
 /// Concurrent incoming `ALPN_PAIR` sessions allowed at once (max 1 per peer).
 pub(super) const MAX_PAIR_CONNS: usize = 4;
-/// Tunnelled requests one device may have running here at once; the next
+/// Tunnelled requests one owner device may have running here at once; the next
 /// stream is taken when one ends.
 pub(super) const MAX_STREAMS: usize = 32;
+/// Tighter concurrent stream cap for Guest devices over `ALPN_HTTP`.
+pub(super) const MAX_GUEST_STREAMS: usize = 8;
+/// Maximum concurrent incoming `ALPN_HTTP` connections per owner peer.
+pub(super) const MAX_HTTP_CONNS_PER_OWNER: usize = 8;
+/// Maximum concurrent incoming `ALPN_HTTP` connections per guest peer.
+pub(super) const MAX_HTTP_CONNS_PER_GUEST: usize = 2;
+/// Forward clock-skew tolerance for signed ring migrations (`accept_migration`).
+pub(super) const MAX_CLOCK_SKEW_MS: i64 = 60_000;
 
 pub(super) const REQUEST_FILE: &str = "join-request";
 pub(super) const RESULT_FILE: &str = "join-result";
@@ -459,11 +470,13 @@ pub(crate) struct Shared {
     /// The tunnel connections other devices opened here (with a counter).
     pub(super) http_in: Mutex<(u64, Vec<HttpIn>)>,
     /// Each device's room for running tunnelled requests.
-    pub(super) streams: Mutex<HashMap<PublicKey, Arc<Semaphore>>>,
+    pub(super) streams: Mutex<HashMap<PublicKey, (MeshScope, Arc<Semaphore>)>>,
     /// Dedicated bounded semaphore for incoming `ALPN_PAIR` sessions.
     pub(super) pair_sem: Arc<Semaphore>,
     /// Peers currently holding an in-flight `ALPN_PAIR` slot (max 1 per peer).
     pub(super) pair_peers: Mutex<HashSet<PublicKey>>,
+    /// Half-open incoming QUIC handshakes currently in flight per source IP.
+    pub(super) handshake_ips: Mutex<HashMap<IpAddr, usize>>,
     pub(super) library: Option<nikgob_library::Library>,
     /// Local change-log revision used for the last advertised [`Presence::sync_rev`].
     pub(super) heads_at: AtomicU64,

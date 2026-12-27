@@ -1,7 +1,73 @@
 //! Lyrics cache: what LRCLIB answered for a track, including "nothing found".
 
+use std::io::{Read, Write};
+
+use flate2::Compression;
+use flate2::read::ZlibDecoder;
+use flate2::write::ZlibEncoder;
 use nikgob_core::model::{TrackId, UnixMs};
+use rusqlite::types::{Type, Value as SqlValue, ValueRef};
 use rusqlite::{OptionalExtension, params};
+
+/// Magic prefix for zlib-compressed `lyrics_align.body` BLOB values.
+const ALIGN_ZLIB_MAGIC: &[u8; 4] = b"NKZ1";
+/// Upper bound on decompressed `lyrics_align.body` payload (16 MiB) to guard
+/// against corrupted or maliciously crafted compressed blobs.
+const MAX_ALIGN_BODY_BYTES: u64 = 16 * 1024 * 1024;
+
+fn encode_align_body(body: Option<&str>) -> SqlValue {
+    let Some(text) = body else {
+        return SqlValue::Null;
+    };
+    let mut buf = Vec::with_capacity(ALIGN_ZLIB_MAGIC.len() + text.len() / 4);
+    buf.extend_from_slice(ALIGN_ZLIB_MAGIC);
+    let mut enc = ZlibEncoder::new(buf, Compression::default());
+    if enc.write_all(text.as_bytes()).is_ok()
+        && let Ok(compressed) = enc.finish()
+        && compressed.len() < text.len()
+    {
+        return SqlValue::Blob(compressed);
+    }
+    SqlValue::Text(text.to_owned())
+}
+
+fn decompress_zlib_bounded(payload: &[u8]) -> std::io::Result<String> {
+    let mut out = Vec::new();
+    let mut decoder = ZlibDecoder::new(payload).take(MAX_ALIGN_BODY_BYTES + 1);
+    decoder.read_to_end(&mut out)?;
+    if out.len() as u64 > MAX_ALIGN_BODY_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "lyrics_align.body exceeds maximum decompressed size",
+        ));
+    }
+    String::from_utf8(out).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+}
+
+fn decode_align_body(val: ValueRef<'_>) -> rusqlite::Result<Option<String>> {
+    match val {
+        ValueRef::Null => Ok(None),
+        ValueRef::Text(bytes) => String::from_utf8(bytes.to_vec())
+            .map(Some)
+            .map_err(|e| rusqlite::Error::FromSqlConversionFailure(6, Type::Text, Box::new(e))),
+        ValueRef::Blob(bytes) => {
+            if let Some(payload) = bytes.strip_prefix(ALIGN_ZLIB_MAGIC) {
+                decompress_zlib_bounded(payload)
+                    .map(Some)
+                    .map_err(|e| rusqlite::Error::FromSqlConversionFailure(6, Type::Blob, Box::new(e)))
+            } else if bytes.starts_with(&[0x78]) {
+                decompress_zlib_bounded(bytes)
+                    .map(Some)
+                    .map_err(|e| rusqlite::Error::FromSqlConversionFailure(6, Type::Blob, Box::new(e)))
+            } else {
+                String::from_utf8(bytes.to_vec())
+                    .map(Some)
+                    .map_err(|e| rusqlite::Error::FromSqlConversionFailure(6, Type::Blob, Box::new(e)))
+            }
+        }
+        other => Err(rusqlite::Error::InvalidColumnType(6, "body".into(), other.data_type())),
+    }
+}
 
 use crate::db::Library;
 use crate::error::Result;
@@ -395,7 +461,7 @@ impl Library {
                     timing: r.get(3)?,
                     offset_ms: r.get(4)?,
                     covered: r.get::<_, f64>(5)? as f32,
-                    body: r.get(6)?,
+                    body: decode_align_body(r.get_ref(6)?)?,
                     made_by: r.get(7)?,
                     made_at: r.get(8)?,
                     saved: r.get::<_, i64>(9)? != 0,
@@ -409,6 +475,7 @@ impl Library {
     /// Stores (or replaces) what was made of one text. A text the user saved
     /// is only replaced by another saved one.
     pub fn put_lyrics_aligned(&self, track: TrackId, a: &AlignedLyrics) -> Result<()> {
+        let encoded_body = encode_align_body(a.body.as_deref());
         self.write(|tx| {
             tx.execute(
                 "INSERT INTO lyrics_align(track_id, source, text_hash, fit, timing, offset_ms, covered, body, made_by, made_at, saved, fits)
@@ -426,7 +493,7 @@ impl Library {
                     a.timing,
                     a.offset_ms,
                     f64::from(a.covered),
-                    a.body,
+                    encoded_body,
                     a.made_by,
                     if a.made_at == 0 { now_ms() } else { a.made_at },
                     a.saved,
@@ -580,6 +647,65 @@ mod tests {
         assert_eq!(lib.lyrics_aligned(t.id).unwrap()[0].body.as_deref(), Some("[1]"));
         lib.delete_lyrics_aligned(t.id, Some("lrclib")).unwrap();
         assert!(lib.lyrics_aligned(t.id).unwrap().is_empty());
+    }
+
+    #[test]
+    fn aligned_body_compresses_transparently_and_reads_legacy_plain_json() {
+        let lib = Library::open_in_memory().unwrap();
+        let t = local_track(&lib, "Звезда по имени Солнце");
+        let large_json: String = (0..80)
+            .map(|i| {
+                format!(
+                    r#"{{"start":{{"secs":{i},"nanos":0}},"end":{{"secs":{i},"nanos":500000000}},"text":"Слово {i}","words":[]}}"#
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        let large_json = format!("[{large_json}]");
+        let row = AlignedLyrics {
+            source: "lrclib".into(),
+            text_hash: "h1".into(),
+            fit: 0.95,
+            timing: "fits".into(),
+            offset_ms: 0,
+            covered: 0.98,
+            body: Some(large_json.clone()),
+            made_by: "v1".into(),
+            made_at: 1_700_000_000_000,
+            saved: false,
+            fits: true,
+        };
+        lib.put_lyrics_aligned(t.id, &row).unwrap();
+        let (kind, stored_len): (String, usize) = lib
+            .read(|c| {
+                Ok(c.query_row(
+                    "SELECT typeof(body), length(body) FROM lyrics_align WHERE track_id = ?1 AND source = 'lrclib'",
+                    [t.id.to_string()],
+                    |r| Ok((r.get(0)?, r.get::<_, i64>(1)? as usize)),
+                )?)
+            })
+            .unwrap();
+        assert_eq!(kind, "blob", "large JSON body should be stored compressed as BLOB");
+        assert!(stored_len * 3 < large_json.len(), "expected >3x compression: {stored_len} vs {}", large_json.len());
+        let got = lib.lyrics_aligned(t.id).unwrap();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].body.as_deref(), Some(large_json.as_str()));
+
+        // Legacy uncompressed plain-JSON TEXT rows remain readable as-is.
+        let legacy_json = r#"[{"start":{"secs":1,"nanos":0},"text":"Legacy"}]"#;
+        lib.write(|tx| {
+            tx.execute(
+                "INSERT INTO lyrics_align(track_id, source, text_hash, fit, timing, offset_ms, covered, body, made_by, made_at, saved, fits)
+                 VALUES (?1, 'genius', 'h2', 0.8, 'fits', 0, 0.9, ?2, 'v0', 100, 0, 1)",
+                params![t.id.to_string(), legacy_json],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        let all = lib.lyrics_aligned(t.id).unwrap();
+        assert_eq!(all.len(), 2);
+        let legacy = all.iter().find(|r| r.source == "genius").unwrap();
+        assert_eq!(legacy.body.as_deref(), Some(legacy_json));
     }
 
     #[test]

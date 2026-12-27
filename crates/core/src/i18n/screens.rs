@@ -93,14 +93,6 @@ pub struct ScreensStrings {
     pub sleep_ramp_label: &'static str,
     pub sleep_ramp_hint: &'static str,
     pub sleep_start: &'static str,
-    // Sonic route («Звуковой маршрут»).
-    pub sonic_route: &'static str,
-    pub sonic_route_title: &'static str,
-    pub sonic_route_from: &'static str,
-    pub sonic_route_to: &'static str,
-    pub sonic_route_search_hint: &'static str,
-    pub sonic_route_tracks: &'static str,
-    pub sonic_route_start: &'static str,
     pub hours: PluralForms,
     pub minutes: PluralForms,
     // The sound quality section.
@@ -113,6 +105,7 @@ pub struct ScreensStrings {
     pub mcp_pair_body: &'static str,
     pub mcp_pair_subtitle_phone: &'static str,
     pub mcp_pair_owner_requested: &'static str,
+    pub mcp_pair_control_requested: &'static str,
     pub mcp_pair_revoke_hint_phone: &'static str,
     pub mcp_clients: &'static str,
     pub mcp_revoked: &'static str,
@@ -120,12 +113,24 @@ pub struct ScreensStrings {
     pub mcp_created: &'static str,
     pub mcp_pair_access: &'static str,
     pub mcp_scope_owner: &'static str,
+    pub mcp_scope_control: &'static str,
     pub mcp_scope_guest: &'static str,
     pub mcp_scope_owner_hint: &'static str,
+    pub mcp_scope_control_hint: &'static str,
     pub mcp_scope_guest_hint: &'static str,
     pub mcp_pair_revoke_hint: &'static str,
     pub mcp_pair_deny: &'static str,
     pub mcp_pair_allow: &'static str,
+    pub mcp_approval_title: &'static str,
+    pub mcp_approval_subtitle: &'static str,
+    pub mcp_approval_approve: &'static str,
+    pub mcp_approval_reversible: &'static str,
+    pub mcp_approval_irreversible: &'static str,
+    pub mcp_action_trash: &'static str,
+    pub mcp_action_retag: &'static str,
+    pub mcp_action_playlist_remove: &'static str,
+    pub mcp_action_playlist_rename: &'static str,
+    pub mcp_action_playlist_delete: &'static str,
 }
 
 pub static RU: ScreensStrings = ScreensStrings {
@@ -210,13 +215,6 @@ pub static RU: ScreensStrings = ScreensStrings {
     sleep_ramp_label: "Плавно ко сну",
     sleep_ramp_hint: "Постепенно снижает темп и энергию треков к концу таймера",
     sleep_start: "Запустить",
-    sonic_route: "Звуковой маршрут…",
-    sonic_route_title: "Звуковой маршрут",
-    sonic_route_from: "Откуда",
-    sonic_route_to: "Куда прийти",
-    sonic_route_search_hint: "Найди конечный трек в библиотеке…",
-    sonic_route_tracks: "Треков в маршруте",
-    sonic_route_start: "Построить маршрут",
     hours: PluralForms { one: "час", few: "часа", many: "часов" },
     minutes: PluralForms { one: "минута", few: "минуты", many: "минут" },
     real_band: "Реальная полоса",
@@ -226,6 +224,7 @@ pub static RU: ScreensStrings = ScreensStrings {
     mcp_pair_body: "Приложение на этом компьютере просит доступ к плееру. Разреши доступ, только если ты сам запустил приложение.",
     mcp_pair_subtitle_phone: "Приложение на этом телефоне просит доступ к плееру.",
     mcp_pair_owner_requested: "Клиент запросил полный доступ",
+    mcp_pair_control_requested: "Клиент запросил доступ к управлению",
     mcp_pair_revoke_hint_phone: "Чтобы отозвать доступ, открой Настройки → Клиенты MCP.",
     mcp_clients: "Клиенты MCP",
     mcp_revoked: "Доступ отозван",
@@ -233,12 +232,24 @@ pub static RU: ScreensStrings = ScreensStrings {
     mcp_created: "Подключён",
     mcp_pair_access: "Доступ",
     mcp_scope_owner: "Владелец",
+    mcp_scope_control: "Управление",
     mcp_scope_guest: "Гость",
-    mcp_scope_owner_hint: "Полный доступ к плееру, библиотеке и настройкам",
+    mcp_scope_owner_hint: "Полный доступ: плеер, лайки, плейлисты и загрузки (удаление и правка тегов требуют подтверждения)",
+    mcp_scope_control_hint: "Библиотека, статистика, поиск и плеер — без правки библиотеки и удаления",
     mcp_scope_guest_hint: "Только каталог и плеер — без статистики, лайков и настроек",
     mcp_pair_revoke_hint: "Чтобы отозвать доступ, открой Настройки → Система → Подробно → API и MCP.",
     mcp_pair_deny: "Отклонить",
     mcp_pair_allow: "Разрешить",
+    mcp_approval_title: "Подтвердить действие AI-клиента?",
+    mcp_approval_subtitle: "AI-клиент хочет внести изменения. Подтверди, только если ты сам попросил об этом.",
+    mcp_approval_approve: "Подтвердить",
+    mcp_approval_reversible: "Можно отменить в Корзине",
+    mcp_approval_irreversible: "Действие нельзя отменить",
+    mcp_action_trash: "Перемещение в Корзину",
+    mcp_action_retag: "Изменение тегов",
+    mcp_action_playlist_remove: "Удаление из плейлиста",
+    mcp_action_playlist_rename: "Переименование плейлиста",
+    mcp_action_playlist_delete: "Удаление плейлиста",
 };
 
 pub static EN: ScreensStrings = ScreensStrings {
@@ -323,13 +334,6 @@ pub static EN: ScreensStrings = ScreensStrings {
     sleep_ramp_label: "Sleep Ramp",
     sleep_ramp_hint: "Gradually lowers track tempo and energy until pause",
     sleep_start: "Start timer",
-    sonic_route: "Sonic route…",
-    sonic_route_title: "Sonic Route",
-    sonic_route_from: "Start track",
-    sonic_route_to: "Destination track",
-    sonic_route_search_hint: "Search a destination track in your library…",
-    sonic_route_tracks: "Tracks in route",
-    sonic_route_start: "Build route",
     hours: PluralForms { one: "hour", few: "hours", many: "hours" },
     minutes: PluralForms { one: "minute", few: "minutes", many: "minutes" },
     real_band: "Actual bandwidth",
@@ -339,6 +343,7 @@ pub static EN: ScreensStrings = ScreensStrings {
     mcp_pair_body: "An app on this computer wants access to the player. Allow access only if you started the app.",
     mcp_pair_subtitle_phone: "An app on this phone wants access to the player.",
     mcp_pair_owner_requested: "Client requested full access",
+    mcp_pair_control_requested: "Client requested control access",
     mcp_pair_revoke_hint_phone: "To revoke access, go to Settings → MCP clients.",
     mcp_clients: "MCP clients",
     mcp_revoked: "Access revoked",
@@ -346,12 +351,24 @@ pub static EN: ScreensStrings = ScreensStrings {
     mcp_created: "Connected",
     mcp_pair_access: "Access",
     mcp_scope_owner: "Owner",
+    mcp_scope_control: "Control",
     mcp_scope_guest: "Guest",
-    mcp_scope_owner_hint: "Full access to the player, library and settings",
+    mcp_scope_owner_hint: "Full access: playback, likes, playlists and downloads (deletion and tag edits require approval)",
+    mcp_scope_control_hint: "Library, stats, search and playback — no library edits or deletion",
     mcp_scope_guest_hint: "Catalog and playback only — no stats, likes or settings",
     mcp_pair_revoke_hint: "To revoke access, go to Settings → System → Detailed → API & MCP.",
     mcp_pair_deny: "Deny",
     mcp_pair_allow: "Allow",
+    mcp_approval_title: "Approve AI client action?",
+    mcp_approval_subtitle: "An AI client wants to make a change. Approve only if you requested it.",
+    mcp_approval_approve: "Approve",
+    mcp_approval_reversible: "Can be undone from Trash",
+    mcp_approval_irreversible: "This action cannot be undone",
+    mcp_action_trash: "Move to Trash",
+    mcp_action_retag: "Edit tags",
+    mcp_action_playlist_remove: "Remove from playlist",
+    mcp_action_playlist_rename: "Rename playlist",
+    mcp_action_playlist_delete: "Delete playlist",
 };
 
 locale_table! {
@@ -483,6 +500,15 @@ pub fn fmt_mcp_pair_connected_in(loc: Locale, name: &str) -> String {
     }
 }
 
+/// Formats the overflow count of affected items in an AI destructive action
+/// approval dialog (`"и ещё 3"` / `"and 3 more"`).
+pub fn fmt_mcp_approval_more_in(loc: Locale, extra: usize) -> String {
+    match loc {
+        Locale::Ru => format!("и ещё {extra}"),
+        Locale::En => format!("and {extra} more"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -519,13 +545,18 @@ mod tests {
         assert_eq!(RU.mcp_pair_title, "Подключить AI-клиент?");
         assert_eq!(EN.mcp_pair_title, "Connect AI client?");
         assert_eq!((RU.mcp_pair_deny, RU.mcp_pair_allow), ("Отклонить", "Разрешить"));
-        assert_eq!((EN.mcp_scope_owner, EN.mcp_scope_guest), ("Owner", "Guest"));
+        assert_eq!((EN.mcp_scope_owner, EN.mcp_scope_control, EN.mcp_scope_guest), ("Owner", "Control", "Guest"));
+        assert_eq!((RU.mcp_scope_owner, RU.mcp_scope_control, RU.mcp_scope_guest), ("Владелец", "Управление", "Гость"));
         assert_eq!(fmt_mcp_pair_expires_in(Locale::Ru, 42), "Истекает через 42 с");
         assert_eq!(fmt_mcp_pair_expires_in(Locale::En, 42), "Expires in 42 s");
         assert_eq!(fmt_mcp_pair_source_in(Locale::Ru, "127.0.0.1"), "Этот компьютер · 127.0.0.1");
         assert_eq!(fmt_mcp_pair_source_in(Locale::En, " "), "This computer");
         assert_eq!(fmt_mcp_pair_connected_in(Locale::Ru, "Claude"), "«Claude» подключён");
         assert_eq!(fmt_mcp_pair_connected_in(Locale::En, "Claude"), "“Claude” connected");
+        assert_eq!(fmt_mcp_approval_more_in(Locale::Ru, 3), "и ещё 3");
+        assert_eq!(fmt_mcp_approval_more_in(Locale::En, 3), "and 3 more");
+        assert!(!RU.mcp_approval_title.is_empty() && !EN.mcp_approval_title.is_empty());
+        assert!(!RU.mcp_action_trash.is_empty() && !EN.mcp_action_trash.is_empty());
     }
 
     #[test]

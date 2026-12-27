@@ -59,10 +59,11 @@ pub fn sanitize_client_name(raw: &str) -> String {
     if out.is_empty() { DEFAULT_CLIENT_NAME.to_owned() } else { out.to_owned() }
 }
 
-/// Normalizes a requested scope (`owner` or `guest`).
+/// Normalizes a requested scope (`owner`/`full`, `control`, or `guest`).
 pub fn parse_scope(raw: &str) -> Option<&'static str> {
     match raw.trim().to_ascii_lowercase().as_str() {
-        "owner" => Some("owner"),
+        "owner" | "full" => Some("owner"),
+        "control" => Some("control"),
         "guest" => Some("guest"),
         _ => None,
     }
@@ -457,6 +458,8 @@ mod tests {
         assert_eq!(sanitize_client_name("   \u{1b} "), DEFAULT_CLIENT_NAME);
         assert_eq!(sanitize_client_name(&"x".repeat(100)).chars().count(), MAX_CLIENT_NAME);
         assert_eq!(parse_scope("OWNER"), Some("owner"));
+        assert_eq!(parse_scope("full"), Some("owner"));
+        assert_eq!(parse_scope("Control"), Some("control"));
         assert_eq!(parse_scope(" guest "), Some("guest"));
         assert_eq!(parse_scope("admin"), None);
     }

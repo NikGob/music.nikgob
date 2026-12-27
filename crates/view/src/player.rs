@@ -234,8 +234,6 @@ pub struct QueueView {
     /// Why the current track was picked, in its row's tooltip (see
     /// [`QueueEntry::why`]).
     pub current_why: Option<String>,
-    /// The current track is a guest of «✦ С дополнением».
-    pub current_guest: bool,
     /// Upcoming tracks in play order; `entry` ids are stable for drag & drop.
     pub next: Vec<QueueEntry>,
     /// The queue is a radio or an endless mix: its title («Радио · Кино»)
@@ -251,8 +249,6 @@ pub struct QueueEntry {
     /// Why a radio or a mix picked it, in its row's tooltip:
     /// the first pick of a radio and the new ones only.
     pub why: Option<String>,
-    /// A guest of «✦ С дополнением» (marked ✦ in its row).
-    pub guest: bool,
 }
 
 /// Synced lyrics for the current track.

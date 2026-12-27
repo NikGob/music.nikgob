@@ -56,6 +56,9 @@ struct State {
     started: bool,
     /// Its opener is done: the decoder reads it (a seek may interrupt it).
     opened: bool,
+    /// A deferred original backup stream is currently probing on an opener
+    /// thread: cancels still abort it, while seeks must not interrupt the probe.
+    reopening: bool,
 }
 
 /// What the engine knows about the reads of one item; see the module docs.
@@ -118,6 +121,32 @@ impl Slot {
         self.lock().opened = true;
     }
 
+    /// Marks the slot as reopening a deferred backup stream on an opener
+    /// thread so seek interrupts cannot abort the probe while cancels still do.
+    /// Returns `false` if the slot is already cancelled.
+    pub(crate) fn begin_reopen(&self) -> bool {
+        let mut st = self.lock();
+        if st.cancelled {
+            return false;
+        }
+        st.reopening = true;
+        true
+    }
+
+    /// Ends a deferred backup reopen; if a seek interrupt arrived concurrently
+    /// and a new stream handle was attached, wakes the stream immediately.
+    pub(crate) fn finish_reopen(&self) {
+        let mut st = self.lock();
+        st.reopening = false;
+        st.opened = true;
+        if !st.cancelled
+            && st.interrupts > 0
+            && let Some(h) = &st.handle
+        {
+            h(true);
+        }
+    }
+
     /// The item is superseded: whatever waits in its reads gives up, now
     /// and later.
     pub(crate) fn cancel(&self) {
@@ -149,7 +178,7 @@ impl Slot {
     /// opening (its probe must not fail): false then.
     fn interrupt(&self) -> bool {
         let mut st = self.lock();
-        if st.cancelled || !st.opened {
+        if st.cancelled || !st.opened || st.reopening {
             return false;
         }
         st.interrupts += 1;
@@ -385,5 +414,32 @@ mod tests {
         slots.lock().cancel_all(Some(Slot::new(true)));
         slots.lock().cancel_next(Some(Slot::new(false)));
         assert!(slots.lock().0.is_empty());
+    }
+
+    #[test]
+    fn reopen_blocks_seek_interrupts_during_probe_but_still_honors_cancel() {
+        let slots = Slots::default();
+        let s = Slot::new(true);
+        s.mark_opened();
+        slots.lock().cancel_all(Some(Arc::clone(&s)));
+        assert!(s.begin_reopen());
+        let (h, last) = probe();
+        assert!(s.attach(Some(h)));
+        // Seek must not interrupt while deferred backup stream is probing.
+        assert!(slots.lock().interrupt().is_empty());
+        assert_eq!(last.load(Ordering::SeqCst), 0);
+        // Once probe finishes, seeks interrupt normally.
+        s.finish_reopen();
+        let woke = slots.lock().interrupt();
+        assert_eq!(woke.len(), 1);
+        assert_eq!(last.load(Ordering::SeqCst), 2);
+        woke[0].end_interrupt();
+        assert_eq!(last.load(Ordering::SeqCst), 1);
+
+        // Cancel during reopen still aborts immediately.
+        assert!(s.begin_reopen());
+        s.cancel();
+        assert_eq!(last.load(Ordering::SeqCst), 2);
+        assert!(!s.begin_reopen());
     }
 }

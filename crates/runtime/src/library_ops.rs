@@ -27,7 +27,11 @@ impl Worker {
     pub(crate) fn filter_tracks(&mut self, q: &str) {
         let q = q.trim();
         if q.is_empty() {
-            self.publish(|s| s.library.track_hits = None);
+            let mut old = None;
+            self.publish(|s| old = s.library.track_hits.take());
+            if let Some(old) = old {
+                self.drop_off_loop(old);
+            }
             return;
         }
         let only_local = self.effective_offline() || self.state.read().prefs.library_only_downloaded;
@@ -41,9 +45,13 @@ impl Worker {
         let q = q.to_owned();
         let loc = self.locale();
         let hits = rows.iter().map(|t| self.res.track_in(t, loc)).collect();
+        let mut old = None;
         self.publish(|s| {
-            s.library.track_hits = Some((q, hits));
+            old = std::mem::replace(&mut s.library.track_hits, Some((q, hits)));
         });
+        if let Some(old) = old {
+            self.drop_off_loop(old);
+        }
     }
 
     pub(crate) fn load_tracks(&mut self, offset: usize, limit: usize, sort: nikgob_view::TrackSort) {
@@ -62,11 +70,15 @@ impl Worker {
             .unwrap_or_default();
         let loc = self.locale();
         let rows = rows.iter().map(|r| self.res.track_in(r, loc)).collect();
+        let mut old = Vec::new();
         self.publish(|s| {
             s.library.tracks_offset = offset;
-            s.library.tracks = rows;
+            old = std::mem::replace(&mut s.library.tracks, rows);
             s.library.track_sort = sort;
         });
+        if !old.is_empty() {
+            self.drop_off_loop(old);
+        }
     }
 
     pub(crate) fn load_release(&mut self, id: nikgob_core::model::ReleaseId) {
@@ -91,9 +103,13 @@ impl Worker {
             .and_then(|d| nikgob_view::ReleaseDay::parse(d, release.year));
         detail.label = None;
         let local_tracks: Vec<TrackId> = detail.tracks.iter().filter(|t| t.has_local).map(|t| t.id).collect();
+        let mut old = None;
         self.publish(|s| {
-            s.release = Some(detail);
+            old = std::mem::replace(&mut s.release, Some(detail));
         });
+        if let Some(old) = old {
+            self.drop_off_loop(old);
+        }
         if !local_tracks.is_empty() {
             self.load_release_facts(id, release.year, local_tracks);
         }
@@ -174,9 +190,13 @@ impl Worker {
         let liked = self.lib.is_liked(id).unwrap_or(false);
         let loc = self.locale();
         let detail = self.res.artist_detail_in(&artist, top, &releases, liked, loc);
+        let mut old = None;
         self.publish(|s| {
-            s.artist = Some(detail);
+            old = std::mem::replace(&mut s.artist, Some(detail));
         });
+        if let Some(old) = old {
+            self.drop_off_loop(old);
+        }
         self.kick_photos(Some(id));
         // The discography loader also serves cached results offline.
         self.load_discography(id, false);
@@ -347,9 +367,13 @@ impl Worker {
         let loc = self.locale();
         let mut detail = self.res.playlist_detail_in(&summary, &rows, loc);
         detail.sync = sync;
+        let mut old = None;
         self.publish(|s| {
-            s.playlist = Some(detail);
+            old = std::mem::replace(&mut s.playlist, Some(detail));
         });
+        if let Some(old) = old {
+            self.drop_off_loop(old);
+        }
     }
 
     /// What the home and a world's page are built for now.
@@ -787,20 +811,27 @@ impl Worker {
         let rows: Vec<_> =
             releases.iter().filter_map(|id| self.lib.get_release_row(*id).ok().flatten()).collect();
         let res = &mut self.res;
-        let cards: Vec<_> = rows.iter().map(|r| res.release(r)).collect();
+        let cards: std::collections::HashMap<nikgob_core::model::ReleaseId, nikgob_view::ReleaseCard> =
+            rows.iter().map(|r| { let c = res.release(r); (c.id, c) }).collect();
         let liked = !cards.is_empty();
+        let mut old_playlists = Vec::new();
+        let mut old_liked = Vec::new();
+        let mut old_cards = Vec::new();
         self.publish(|s| {
-            s.library.playlists = playlists;
-            s.library.liked_albums = liked_albums;
-            let l = &mut s.library;
-            for list in [&mut l.releases, &mut l.recently_added, &mut l.often_played] {
-                for c in list.iter_mut() {
-                    if let Some(new) = cards.iter().find(|n| n.id == c.id) {
-                        *c = new.clone();
+            old_playlists = std::mem::replace(&mut s.library.playlists, playlists);
+            old_liked = std::mem::replace(&mut s.library.liked_albums, liked_albums);
+            if !cards.is_empty() {
+                let l = &mut s.library;
+                for list in [&mut l.releases, &mut l.recently_added, &mut l.often_played] {
+                    for c in list.iter_mut() {
+                        if let Some(new) = cards.get(&c.id) {
+                            old_cards.push(std::mem::replace(c, new.clone()));
+                        }
                     }
                 }
             }
         });
+        self.drop_off_loop((old_playlists, old_liked, old_cards, cards));
         // Likes: the hearts of «Треки» too.
         if liked {
             let (offset, sort) = {
@@ -835,8 +866,15 @@ impl Worker {
         } else {
             std::collections::HashMap::new()
         };
+        let has_tracks = !track_ids.is_empty();
+        let single_track = (track_ids.len() == 1).then(|| track_ids[0]);
+        let has_release = release.is_some();
+        let has_artist = artist.is_some();
         self.publish(|s| {
-            let match_track = |id: TrackId| track_ids.binary_search(&id).is_ok();
+            let match_track = |id: TrackId| match single_track {
+                Some(one) => id == one,
+                None => track_ids.binary_search(&id).is_ok(),
+            };
             let fix = |t: &mut nikgob_view::TrackRow| {
                 if match_track(t.id) {
                     t.liked = on;
@@ -860,87 +898,109 @@ impl Worker {
                     a.liked = on;
                 }
             };
-            if let Some(c) = s.player.current.as_mut() {
-                fix(c);
-            }
-            if let Some(c) = s.queue.current.as_mut() {
-                fix(c);
-            }
-            s.queue.next.iter_mut().for_each(|e| fix(&mut e.track));
-            s.queue.prev.iter_mut().for_each(|e| fix(&mut e.track));
-            s.library.tracks.iter_mut().for_each(fix);
-            if let Some(r) = s.release.as_mut() {
-                r.tracks.iter_mut().for_each(fix);
-                if release == Some(r.card.id) {
-                    r.liked = on;
+            if has_tracks {
+                if let Some(c) = s.player.current.as_mut() {
+                    fix(c);
                 }
-                fix_release(&mut r.card);
+                if let Some(c) = s.queue.current.as_mut() {
+                    fix(c);
+                }
+                s.queue.next.iter_mut().for_each(|e| fix(&mut e.track));
+                s.queue.prev.iter_mut().for_each(|e| fix(&mut e.track));
+                s.library.tracks.iter_mut().for_each(fix);
+                if let Some(p) = s.playlist.as_mut() {
+                    p.tracks.iter_mut().for_each(fix);
+                }
+                for day in &mut s.library.downloaded {
+                    day.tracks.iter_mut().for_each(fix);
+                }
+                if let Some((_, hits)) = s.library.track_hits.as_mut() {
+                    hits.iter_mut().for_each(fix);
+                }
+                s.home.listen_again.iter_mut().for_each(fix);
+                s.home.mix.iter_mut().for_each(fix);
+                s.home.discover.iter_mut().for_each(fix_stream);
+                if let Some(parked) = s.parked.as_mut()
+                    && let Some(c) = parked.current.as_mut()
+                {
+                    fix(c);
+                }
             }
-            if let Some(p) = s.playlist.as_mut() {
-                p.tracks.iter_mut().for_each(fix);
+            if let Some(r) = s.release.as_mut() {
+                if has_tracks {
+                    r.tracks.iter_mut().for_each(fix);
+                }
+                if has_release {
+                    if release == Some(r.card.id) {
+                        r.liked = on;
+                    }
+                    fix_release(&mut r.card);
+                }
             }
             if let Some(a) = s.artist.as_mut() {
-                a.top_tracks.iter_mut().for_each(fix);
-                for t in &mut a.popular_tracks {
-                    match t {
-                        nikgob_view::SearchTrack::Library(r) => fix(r),
-                        nikgob_view::SearchTrack::Stream(r) => fix_stream(r),
+                if has_tracks {
+                    a.top_tracks.iter_mut().for_each(fix);
+                    for t in &mut a.popular_tracks {
+                        match t {
+                            nikgob_view::SearchTrack::Library(r) => fix(r),
+                            nikgob_view::SearchTrack::Stream(r) => fix_stream(r),
+                        }
                     }
                 }
-                a.albums.iter_mut().for_each(fix_release);
-                a.singles_eps.iter_mut().for_each(fix_release);
-                if artist == Some(a.card.id) {
+                if has_release {
+                    a.albums.iter_mut().for_each(fix_release);
+                    a.singles_eps.iter_mut().for_each(fix_release);
+                }
+                if has_artist && artist == Some(a.card.id) {
                     a.liked = on;
                     a.card.liked = on;
                 }
             }
-            s.library.releases.iter_mut().for_each(fix_release);
-            s.library.artists.iter_mut().for_each(fix_artist);
-            s.library.recently_added.iter_mut().for_each(fix_release);
-            s.library.often_played.iter_mut().for_each(fix_release);
-            s.library.liked_albums.iter_mut().for_each(|(_, r)| fix_release(r));
-            for day in &mut s.library.downloaded {
-                day.tracks.iter_mut().for_each(fix);
-            }
-            if let Some((_, hits)) = s.library.track_hits.as_mut() {
-                hits.iter_mut().for_each(fix);
-            }
-            s.home.listen_again.iter_mut().for_each(fix);
-            s.home.mix.iter_mut().for_each(fix);
-            s.home.discover.iter_mut().for_each(fix_stream);
-            s.home.long_unplayed.iter_mut().for_each(fix_release);
-            s.home.recently_added.iter_mut().for_each(fix_release);
-            s.home.artist_mixes.iter_mut().for_each(fix_artist);
-            s.home.from_library.iter_mut().for_each(|a| fix_release(&mut a.card));
-            for shortcut in &mut s.home.shortcuts {
-                match shortcut {
-                    nikgob_view::Shortcut::Release(c) => fix_release(c),
-                    nikgob_view::Shortcut::Artist(c) => fix_artist(c),
-                    nikgob_view::Shortcut::Playlist(..) => {}
+            if has_release {
+                s.library.releases.iter_mut().for_each(fix_release);
+                s.library.recently_added.iter_mut().for_each(fix_release);
+                s.library.often_played.iter_mut().for_each(fix_release);
+                s.library.liked_albums.iter_mut().for_each(|(_, r)| fix_release(r));
+                s.home.long_unplayed.iter_mut().for_each(fix_release);
+                s.home.recently_added.iter_mut().for_each(fix_release);
+                s.home.from_library.iter_mut().for_each(|a| fix_release(&mut a.card));
+                for card in &mut s.home.continue_listening {
+                    if let nikgob_view::ContinueCard::Release(r) = card {
+                        fix_release(r);
+                    }
                 }
             }
-            for card in &mut s.home.continue_listening {
-                if let nikgob_view::ContinueCard::Release(r) = card {
-                    fix_release(r);
+            if has_artist {
+                s.library.artists.iter_mut().for_each(fix_artist);
+                s.home.artist_mixes.iter_mut().for_each(fix_artist);
+            }
+            if has_release || has_artist {
+                for shortcut in &mut s.home.shortcuts {
+                    match shortcut {
+                        nikgob_view::Shortcut::Release(c) if has_release => fix_release(c),
+                        nikgob_view::Shortcut::Artist(c) if has_artist => fix_artist(c),
+                        _ => {}
+                    }
                 }
             }
             if let Some(w) = s.world.as_mut() {
-                w.albums.iter_mut().for_each(|a| fix_release(&mut a.card));
-                w.liked.iter_mut().for_each(fix);
+                if has_release {
+                    w.albums.iter_mut().for_each(|a| fix_release(&mut a.card));
+                }
+                if has_tracks {
+                    w.liked.iter_mut().for_each(fix);
+                }
             }
             if let Some(sp) = s.stream_page.as_mut() {
-                sp.tracks.iter_mut().for_each(fix_stream);
-                if release.is_some() && sp.release == release {
+                if has_tracks {
+                    sp.tracks.iter_mut().for_each(fix_stream);
+                }
+                if has_release && sp.release == release {
                     sp.liked = on;
                 }
-                if artist.is_some() && sp.artist == artist {
+                if has_artist && sp.artist == artist {
                     sp.liked = on;
                 }
-            }
-            if let Some(parked) = s.parked.as_mut()
-                && let Some(c) = parked.current.as_mut()
-            {
-                fix(c);
             }
             patch_search_liked(&mut s.search, &fix, &fix_stream, &fix_release, &fix_artist);
         });

@@ -279,7 +279,7 @@ impl CloudTarget for Rclone {
         cancel: &CancellationToken,
     ) -> Result<VerifiedReplica> {
         cancellable(cancel, async {
-            let source = master.snapshot(root).await?;
+            let source = master.source(root).await?;
             let json = self.key(&master.hash, "json")?;
             let flac = self.key(&master.hash, "flac")?;
             let sidecar = tempfile::NamedTempFile::new()?.into_temp_path();
@@ -287,6 +287,7 @@ impl CloudTarget for Rclone {
             self.copy(sidecar.as_os_str(), OsStr::new(&json), config, None).await?;
             let report = Reporter { progress, sent: 0, total: master.size_bytes };
             self.copy(source.path.as_os_str(), OsStr::new(&flac), config, Some(report)).await?;
+            source.verify_unchanged().await?;
             self.check(master, &source.sha256).await
         })
         .await

@@ -55,6 +55,7 @@
             // Core lyrics look & models.
             S::LyricsStyle, S::LyricsUnit, S::LyricsScale, S::LyricsLead, S::LyricsGlow,
             S::LyricsWordsPlaying, S::LyricsModels,
+            S::KaraokeModel, S::KaraokeCache, S::KaraokeShowButton,
             // Core look & appearance.
             S::Language, S::Theme, S::Scheme, S::CoverShape, S::Ambient, S::BgShapes,
             S::ShowBitrate, S::NpVolume, S::HiddenMixes,
@@ -105,6 +106,9 @@
             (S::LyricsStyle, TAB_LYRICS),
             (S::LyricsUi, TAB_SYSTEM),
             (S::LyricsModels, TAB_LYRICS),
+            (S::KaraokeModel, TAB_LYRICS),
+            (S::KaraokeCache, TAB_LYRICS),
+            (S::KaraokeShowButton, TAB_LYRICS),
             (S::BgHue, TAB_LOOK),
             (S::MixesProfiles, TAB_LOOK),
             (S::HiddenMixes, TAB_LOOK),
@@ -207,7 +211,7 @@
             S::NewShareBy(v::RadioKind::Track), S::NewShareBy(v::RadioKind::Autoplay), S::ProfileNames, S::BackgroundCards,
             S::RadioNoRepeat, S::RadioExplore, S::RadioUnheard, S::SoundNeural, S::SoundDevice, S::MixCardsWave, S::LyricsGpu, S::LyricsUi, S::ToastTime, S::LyricsStreamKeep,
             S::UpgradeEvery, S::UpgradeBar, S::UpgradeAuto, S::FakeFlac, S::ListShuffle(v::ListKind::Mix),
-            S::ListShuffle(v::ListKind::Album), S::AlbumOpens, S::SearchPlay,
+            S::ListShuffle(v::ListKind::Album), S::AlbumOpens, S::SearchPlay, S::KaraokeModel,
         ] {
             assert!(id.choices().len() >= 2, "{id:?}");
             for i in 0..id.choices().len() {
@@ -438,4 +442,21 @@
         assert!(p.y + size.y <= corner.top() + 0.01, "above the corner ⓘ, {p:?}");
         assert!((p.x + size.x - corner.right()).abs() < 0.01, "left onto the corner ⓘ, {p:?}");
         assert!(p.x >= screen.left() && p.y >= screen.top());
+    }
+
+    #[test]
+    fn settings_catalog_uses_karaoke_terminology_without_legacy_word() {
+        let forbidden = "минусов";
+        for &id in ALL {
+            let label_ru = id.label_in(Locale::Ru).to_lowercase();
+            let help_ru = id.help_in(Locale::Ru).to_lowercase();
+            assert!(!label_ru.contains(forbidden), "{id:?} label: {label_ru}");
+            assert!(!help_ru.contains(forbidden), "{id:?} help: {help_ru}");
+            for c in id.choices_in(Locale::Ru) {
+                assert!(!c.label.to_lowercase().contains(forbidden), "{id:?} choice: {}", c.label);
+                assert!(!c.help.to_lowercase().contains(forbidden), "{id:?} choice help: {}", c.help);
+            }
+        }
+        assert!(SettingId::KaraokeModel.label_in(Locale::Ru).to_lowercase().contains("караоке"));
+        assert!(SettingId::KaraokeModel.help_in(Locale::Ru).to_lowercase().contains("караоке"));
     }

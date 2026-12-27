@@ -5,7 +5,7 @@
 
 use std::mem::ManuallyDrop;
 use std::path::PathBuf;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
@@ -39,6 +39,10 @@ static HOST_INIT_LOCK: Mutex<()> = Mutex::new(());
 static IME_EVENTS: Mutex<Vec<eframe::egui::Event>> = Mutex::new(Vec::new());
 /// Latest connectivity and metered state reported by Android before or after `HOST` boots.
 static CONNECTIVITY: protocol::ConnectivitySlot = protocol::ConnectivitySlot::new();
+/// Cache directory reported by Android before the host starts.
+static CACHE_DIR: Mutex<Option<PathBuf>> = Mutex::new(None);
+/// Whether Android's system locale has been applied to the Rust i18n layer.
+static SYSTEM_LOCALE_SET: AtomicBool = AtomicBool::new(false);
 
 static YT_LOGIN: protocol::LoginWait = protocol::LoginWait::new();
 static SC_LOGIN: protocol::LoginWait = protocol::LoginWait::new();
@@ -57,6 +61,9 @@ fn init_jvm(app: &AndroidApp) -> Option<&'static JvmBridge> {
         let borrowed = ManuallyDrop::new(unsafe { JObject::from_raw(env, activity_ptr.cast()) });
         let local_for_tls = env.new_local_ref(&*borrowed)?;
         if let Err(e) = rustls_platform_verifier::android::init_with_env(env, local_for_tls) {
+            if env.exception_check() {
+                env.exception_clear();
+            }
             log::warn!("rustls-platform-verifier init failed: {e}");
         }
         let loader = env
@@ -98,6 +105,9 @@ fn init_jvm_from_env(
     if !app_context.as_raw().is_null() {
         let local_for_tls = env.new_local_ref(app_context)?;
         if let Err(e) = rustls_platform_verifier::android::init_with_env(env, local_for_tls) {
+            if env.exception_check() {
+                env.exception_clear();
+            }
             log::warn!("rustls-platform-verifier init failed: {e}");
         }
     }
@@ -189,23 +199,30 @@ fn call_string(method: &jni::strings::JNIStr, value: &str) {
     }
 }
 
-fn query_device_model() -> Option<String> {
+fn query_string(method: &jni::strings::JNIStr) -> Option<String> {
     let jvm = JVM.get()?;
     jvm.vm
         .attach_current_thread(|env| -> jni::errors::Result<String> {
             let obj = env
-                .call_static_method(
-                    &jvm.bridge_class,
-                    jni_str!("deviceModel"),
-                    jni_sig!(() -> JString),
-                    &[],
-                )?
+                .call_static_method(&jvm.bridge_class, method, jni_sig!(() -> JString), &[])?
                 .l()?;
             let jstr = env.cast_local::<JString<'_>>(obj)?;
-            Ok(jstr.try_to_string(env)?)
+            jstr.try_to_string(env)
         })
         .ok()
         .filter(|s| !s.trim().is_empty())
+}
+
+fn query_device_model() -> Option<String> {
+    query_string(jni_str!("deviceModel"))
+}
+
+fn query_system_locale_tag() -> Option<String> {
+    query_string(jni_str!("systemLocaleTag"))
+}
+
+fn query_cache_dir() -> Option<PathBuf> {
+    query_string(jni_str!("cacheDir")).map(PathBuf::from)
 }
 
 fn query_has_camera_hardware() -> bool {
@@ -419,7 +436,7 @@ impl eframe::App for AndroidAppShell {
     }
 }
 
-fn ensure_host(data_dir: PathBuf) -> Result<Arc<PhoneHost>, String> {
+fn ensure_host(data_dir: PathBuf, cache_dir: Option<PathBuf>) -> Result<Arc<PhoneHost>, String> {
     if let Some(existing) = HOST_GATE.get() {
         return Ok(existing);
     }
@@ -436,6 +453,16 @@ fn ensure_host(data_dir: PathBuf) -> Result<Arc<PhoneHost>, String> {
 
     crate::logcat::set_crash_log_dir(&data_dir);
     let mut cfg = PhoneConfig::new(data_dir);
+    if !SYSTEM_LOCALE_SET.load(Ordering::Acquire)
+        && let Some(tag) = query_system_locale_tag()
+    {
+        nikgob_core::i18n::set_system_locale_tag(&tag);
+        SYSTEM_LOCALE_SET.store(true, Ordering::Release);
+    }
+    cfg.cache_dir = cache_dir
+        .filter(|p| !p.as_os_str().is_empty())
+        .or_else(|| CACHE_DIR.lock().unwrap_or_else(PoisonError::into_inner).clone())
+        .or_else(query_cache_dir);
     cfg.device_name = query_device_model();
     cfg.spotify_browser = Some(open_spotify_url);
     cfg.network_offline = CONNECTIVITY.initial_offline();
@@ -485,7 +512,7 @@ fn host_for(app: &AndroidApp) -> Result<Arc<PhoneHost>, String> {
     let data_dir = app
         .internal_data_path()
         .ok_or_else(|| "Android private data directory unavailable".to_owned())?;
-    ensure_host(data_dir)
+    ensure_host(data_dir, None)
 }
 
 #[unsafe(no_mangle)]
@@ -543,20 +570,33 @@ pub extern "system" fn Java_dev_nikgob_music_NativeBridge_startHostHeadless(
     bridge_class: JClass<'_>,
     app_context: JObject<'_>,
     data_dir: JString<'_>,
+    cache_dir: JString<'_>,
 ) -> jboolean {
     crate::logcat::init();
-    let dir: Option<String> = unowned_env
-        .with_env(|env| -> jni::errors::Result<Option<String>> {
+    let dirs = unowned_env
+        .with_env(|env| -> jni::errors::Result<_> {
             init_jvm_from_env(env, &bridge_class, &app_context)?;
-            let path = data_dir.try_to_string(env)?;
-            Ok((!path.trim().is_empty()).then_some(path))
+            let data = data_dir.try_to_string(env)?;
+            if data.trim().is_empty() {
+                return Ok(None);
+            }
+            let cache = if cache_dir.as_raw().is_null() {
+                String::new()
+            } else {
+                cache_dir.try_to_string(env)?
+            };
+            let cache = (!cache.trim().is_empty()).then(|| PathBuf::from(cache));
+            Ok(Some((PathBuf::from(data), cache)))
         })
         .resolve::<jni::errors::LogErrorAndDefault>();
-    let Some(dir) = dir else {
+    let Some((dir, cache)) = dirs else {
         log::error!("android-headless: invalid data directory");
         return false;
     };
-    match ensure_host(PathBuf::from(dir)) {
+    if let Some(path) = &cache {
+        *CACHE_DIR.lock().unwrap_or_else(PoisonError::into_inner) = Some(path.clone());
+    }
+    match ensure_host(dir, cache) {
         Ok(_) => true,
         Err(e) => {
             log::error!("android-headless: failed to start PhoneHost: {e}");
@@ -704,11 +744,68 @@ pub extern "system" fn Java_dev_nikgob_music_NativeBridge_onReducedMotion(
 }
 
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_nikgob_music_NativeBridge_onSystemLocaleChanged(
+    mut unowned_env: EnvUnowned<'_>,
+    _class: JClass<'_>,
+    tag: JString<'_>,
+) {
+    let value: Option<String> = unowned_env
+        .with_env(|env| -> jni::errors::Result<Option<String>> {
+            let tag = tag.try_to_string(env)?;
+            Ok((!tag.trim().is_empty()).then_some(tag))
+        })
+        .resolve::<jni::errors::LogErrorAndDefault>();
+    let Some(tag) = value else { return };
+    nikgob_core::i18n::set_system_locale_tag(&tag);
+    SYSTEM_LOCALE_SET.store(true, Ordering::Release);
+    if let Some(host) = HOST_GATE.get() {
+        let pref = { host.runtime.state().prefs.language };
+        nikgob_core::i18n::apply_pref(pref);
+        let ctx = host.window.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        if let Some(ctx) = ctx {
+            ctx.request_repaint();
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_nikgob_music_NativeBridge_onCacheDir(
+    mut unowned_env: EnvUnowned<'_>,
+    _class: JClass<'_>,
+    cache_dir: JString<'_>,
+) {
+    let value: Option<String> = unowned_env
+        .with_env(|env| -> jni::errors::Result<Option<String>> {
+            let path = cache_dir.try_to_string(env)?;
+            Ok((!path.trim().is_empty()).then_some(path))
+        })
+        .resolve::<jni::errors::LogErrorAndDefault>();
+    if let Some(path) = value {
+        *CACHE_DIR.lock().unwrap_or_else(PoisonError::into_inner) = Some(PathBuf::from(path));
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_nikgob_music_NativeBridge_appLocaleCode<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+) -> JObject<'local> {
+    unowned_env
+        .with_env(|env| -> jni::errors::Result<JObject<'local>> {
+            Ok(JObject::from(env.new_string(nikgob_core::i18n::locale().code())?))
+        })
+        .resolve::<jni::errors::LogErrorAndDefault>()
+}
+
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_dev_nikgob_music_NativeBridge_onLowMemory(
     _env: EnvUnowned<'_>,
     _class: JClass<'_>,
 ) {
     push_event(SystemEvent::LowMemory);
+    if let Some(host) = HOST_GATE.get() {
+        host.trim_memory(None);
+    }
 }
 
 #[unsafe(no_mangle)]

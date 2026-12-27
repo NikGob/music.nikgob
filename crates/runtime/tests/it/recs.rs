@@ -1138,16 +1138,26 @@ fn plays_record_who_chose_them_and_why_they_ended() {
     assert_eq!(last(EventType::Complete).unwrap().end_reason, Some(EndReason::Ended));
     assert_eq!(current_start(&l.lib, &s.rt).origin, Some(EventOrigin::Queue));
     let third = current_start(&l.lib, &s.rt);
-    s.rt.send(Command::PlayTracks { tracks: vec![l.tracks[7]], start: 0, context: "test".into() });
-    wait_until("the picked track", || current_start(&l.lib, &s.rt).track_id == l.tracks[7]);
+    // An early-skipped manual pick must NOT teach `weights.next` (07-REC-1).
+    s.rt.send(Command::PlayTracks { tracks: vec![l.tracks[6]], start: 0, context: "test".into() });
+    wait_until("the early-skipped picked track", || current_start(&l.lib, &s.rt).track_id == l.tracks[6]);
     let skip = last(EventType::Skip).unwrap();
     assert_eq!((skip.track_id, skip.end_reason), (third.track_id, Some(EndReason::UserPick)));
     assert_eq!(current_start(&l.lib, &s.rt).origin, Some(EventOrigin::Manual));
+
+    // A manual pick that plays to completion DOES teach `weights.next`, while
+    // skipping `l.tracks[6]` early via `UserPick` discards its deferred lesson.
+    s.rt.send(Command::PlayTracks { tracks: vec![l.tracks[7], l.tracks[8]], start: 0, context: "test".into() });
+    wait_until("the completed picked track", || current_start(&l.lib, &s.rt).track_id == l.tracks[7]);
+    assert_eq!(current_start(&l.lib, &s.rt).origin, Some(EventOrigin::Manual));
+    end_current(&s);
+    wait_until("the queued track after picked", || current_start(&l.lib, &s.rt).track_id == l.tracks[8]);
+    assert_eq!(last(EventType::Complete).unwrap().track_id, l.tracks[7]);
     drop(s);
     let closed = last(EventType::Skip).unwrap();
-    assert_eq!((closed.track_id, closed.end_reason), (l.tracks[7], Some(EndReason::AppClosed)));
-    // An early skip and a complete taught the skip model; the track the
-    // user picked after the album's, the model of the next start.
+    assert_eq!((closed.track_id, closed.end_reason), (l.tracks[8], Some(EndReason::AppClosed)));
+    // Early skips and completes taught the skip model; only the completed
+    // manual pick (not the early-skipped one) taught the next-start model.
     let after = kept();
     let seen = |w: &serde_json::Value, m: &str| w[m]["seen"].as_u64().unwrap();
     assert!(seen(&after, "skip") >= seen(&before, "skip") + 2, "{before} {after}");

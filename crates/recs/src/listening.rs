@@ -299,16 +299,14 @@ pub struct Listening {
 }
 
 impl Listening {
-    /// The modes of the user's own `starts` (by time) and `p_bg` of each
-    /// start (its session's).
-    pub fn of(starts: &[Heard]) -> (Self, Vec<f32>) {
-        let mut p = vec![0.0f32; starts.len()];
-        let runs: Vec<_> = sessions(starts).into_iter().filter(|r| r.len() >= MIN_STARTS).collect();
-        let rows: Vec<SessionSignals> = runs.iter().map(|r| SessionSignals::of(&starts[r.clone()])).collect();
+    /// Evaluates the listening-mode distribution from completed session
+    /// signals (each with `starts >= MIN_STARTS`), returning the model along
+    /// with per-session scores and soft `p_bg` weights.
+    fn evaluate(rows: &[SessionSignals]) -> (Self, Vec<f32>, Vec<f32>) {
         if rows.is_empty() {
-            return (Self::default(), p);
+            return (Self::default(), Vec::new(), Vec::new());
         }
-        let scores = background_scores(&rows);
+        let scores = background_scores(rows);
         let ia: Vec<f32> = rows.iter().map(|r| r.ia).collect();
         let (mut pbg, threshold, eta) = p_background(&scores, &ia);
         let explicit = rows
@@ -320,6 +318,40 @@ impl Listening {
         if !has_background {
             pbg.iter_mut().for_each(|x| *x = 0.0);
         }
+        let sorted = |f: fn(&SessionSignals) -> f32| {
+            let mut v: Vec<f32> = rows.iter().map(f).collect();
+            v.sort_by(f32::total_cmp);
+            v
+        };
+        let me = Self {
+            sessions: Vec::new(),
+            threshold: threshold.filter(|_| has_background),
+            eta,
+            has_background,
+            ia: sorted(|r| r.ia),
+            minutes: sorted(|r| r.minutes),
+            auto: sorted(|r| r.auto),
+        };
+        (me, scores, pbg)
+    }
+
+    /// Builds the listening-mode statistics needed by [`Self::p_now`] from
+    /// already-completed sessions (each with at least [`MIN_STARTS`] starts),
+    /// for causal prequential replay.
+    pub(crate) fn from_signals(rows: &[SessionSignals]) -> Self {
+        Self::evaluate(rows).0
+    }
+
+    /// The modes of the user's own `starts` (by time) and `p_bg` of each
+    /// start (its session's).
+    pub fn of(starts: &[Heard]) -> (Self, Vec<f32>) {
+        let mut p = vec![0.0f32; starts.len()];
+        let runs: Vec<_> = sessions(starts).into_iter().filter(|r| r.len() >= MIN_STARTS).collect();
+        let rows: Vec<SessionSignals> = runs.iter().map(|r| SessionSignals::of(&starts[r.clone()])).collect();
+        if rows.is_empty() {
+            return (Self::default(), p);
+        }
+        let (mut me, scores, pbg) = Self::evaluate(&rows);
         let mut sessions = Vec::with_capacity(runs.len());
         for (k, r) in runs.iter().enumerate() {
             for x in &mut p[r.clone()] {
@@ -334,20 +366,7 @@ impl Listening {
                 p_bg: pbg[k],
             });
         }
-        let sorted = |f: fn(&SessionSignals) -> f32| {
-            let mut v: Vec<f32> = rows.iter().map(f).collect();
-            v.sort_by(f32::total_cmp);
-            v
-        };
-        let me = Self {
-            sessions,
-            threshold: threshold.filter(|_| has_background),
-            eta,
-            has_background,
-            ia: sorted(|r| r.ia),
-            minutes: sorted(|r| r.minutes),
-            auto: sorted(|r| r.auto),
-        };
+        me.sessions = sessions;
         (me, p)
     }
 

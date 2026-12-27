@@ -14,10 +14,25 @@ publish.workspace = true
 # Developer and demo tools (--demo-profile, demo-catalog.json, NIKGOB_DEMO,
 # screenshot/sweep runner, «Для разработчика»). Excluded from release builds.
 dev = ["nikgob-core/fake", "nikgob-md3e/dev"]
+# The offline benchmark suite (`examples/perf_bench`) and the small hooks it
+# reaches into the crates with. Never part of a normal or release build.
+perf-bench = [
+    "nikgob-core/fake",
+    "nikgob-md3e/perf-bench",
+    "nikgob-runtime/perf-bench",
+    "nikgob-audio/perf-bench",
+    "nikgob-library/perf-bench",
+]
 
 [[bin]]
 name = "nikgob"
 path = "src/main.rs"
+
+# `cargo run -p nikgob --example perf_bench --release --features perf-bench -- --help`
+[[example]]
+name = "perf_bench"
+path = "examples/perf_bench/main.rs"
+required-features = ["perf-bench"]
 
 [dependencies]
 # Gives freed memory back to the system (the system heaps kept it after peaks).
@@ -29,7 +44,7 @@ nikgob-core.workspace = true
 nikgob-md3e.workspace = true
 nikgob-mobile = { path = "../mobile", default-features = false }
 nikgob-view.workspace = true
-nikgob-runtime = { path = "../runtime" }
+nikgob-runtime = { path = "../runtime", features = ["mimalloc"] }
 nikgob-api = { path = "../api" }
 nikgob-mcp = { path = "../mcp" }
 nikgob-mesh = { path = "../mesh" }
@@ -44,9 +59,9 @@ nikgob-deezer = { path = "../deezer" }
 nikgob-soundcloud = { path = "../soundcloud" }
 nikgob-sources = { path = "../sources" }
 nikgob-sc-widget = { path = "../sc-widget" }
-reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "http2"] }
+reqwest.workspace = true
 rustls.workspace = true
-tokio = { version = "1", features = ["rt-multi-thread", "time"] }
+tokio.workspace = true
 serde_json = "1"
 egui.workspace = true
 eframe.workspace = true
@@ -70,6 +85,12 @@ env_logger.workspace = true
 [dev-dependencies]
 nikgob-core = { workspace = true, features = ["fake"] }
 tempfile = "3"
+# The benchmark suite (examples/perf_bench) only.
+nikgob-motion.workspace = true
+nikgob-shapes.workspace = true
+nikgob-import = { path = "../import", default-features = false }
+parking_lot = "0.12"
+serde = { version = "1", features = ["derive"] }
 
 [lints]
 workspace = true

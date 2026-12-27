@@ -48,6 +48,8 @@ pub enum TrackAct {
     WrongFile,
     /// «Обновить обложку» of the album of a song with a file.
     RefreshCover,
+    /// «Подготовить караоке»: pre-separates and saves karaoke stems for a local track.
+    PrepareKaraoke,
     Dislike,
     Ban,
     Remove,
@@ -78,6 +80,7 @@ impl TrackAct {
             Self::Next | Self::Queue | Self::Playlist | Self::ToLibrary | Self::OutOfLibrary | Self::AlsoOn | Self::Apart | Self::FindSong | Self::ToMp3
             | Self::AlbumDownload
             | Self::RefreshCover
+            | Self::PrepareKaraoke
             | Self::Remove | Self::Trash | Self::Purge => return None,
         })
     }
@@ -289,6 +292,8 @@ pub(crate) struct LibraryRowsOf<'a> {
     pub torrents: bool,
     /// How far the track is in «Хочу скачать».
     pub wished: Option<nikgob_view::WishlistStatus>,
+    /// Whether ONNX karaoke vocal separation is available on this platform.
+    pub karaoke: bool,
 }
 
 impl<'a> LibraryRowsOf<'a> {
@@ -303,6 +308,7 @@ impl<'a> LibraryRowsOf<'a> {
             wished: (!track.is_downloaded() || track.temporary)
                 .then(|| wish.of_track(Some(track.id), track.release_id))
                 .flatten(),
+            karaoke: state.karaoke.available,
         }
     }
 }
@@ -388,6 +394,18 @@ pub(crate) fn library_track_rows(track: &TrackRow, o: LibraryRowsOf<'_>) -> Vec<
         && let Some(file) = widgets::sub_rows_mut(&mut rows, widgets::SubId::File)
     {
         file.push(widgets::Row::Item(TrackAct::RefreshCover, MenuItem::new(i18n::menus().refresh_cover).icon(Icon::Refresh)));
+    }
+    // «Подготовить караоке» for local tracks when vocal separation is supported.
+    if o.karaoke && track.has_local && !track.temporary {
+        let at = sound_at(&rows);
+        rows.insert(
+            at,
+            widgets::Row::Item(
+                TrackAct::PrepareKaraoke,
+                MenuItem::new(i18n::karaoke().prepare_karaoke)
+                    .glyph(crate::screens::karaoke_ui::mic_glyph_outlined),
+            ),
+        );
     }
     rows
 }

@@ -1,10 +1,10 @@
 //! The walk of the history: every event in order of time, the sessions, the pairs, the models learning as they go.
 
-use super::replay::step;
+use super::replay::top_candidates;
 use super::stats::*;
 use super::*;
 
-use crate::session::{NOT_NOW_MS, in_stream, skip_ended};
+use crate::session::{NOT_NOW_MS, REJECTED_SHARE, in_stream, skip_ended};
 use crate::taste::{REPEAT_WITHIN_MS, SKIP_STREAK_FACTOR, SKIP_STREAK_FROM, W_COMPLETE, W_REPEAT, W_SKIP_EARLY, W_SKIP_LATE_HEARD, W_START_ONLY};
 
 impl UserModel {
@@ -34,7 +34,7 @@ impl UserModel {
                     return;
                 }
                 let (r, today) = match p.position_ms {
-                    Some(pos) if pos < EARLY_SKIP_MS => (R_EARLY, W_SKIP_EARLY),
+                    Some(pos) if skip_ended(pos, self.duration[i]) == Ended::Early => (R_EARLY, W_SKIP_EARLY),
                     pos => {
                         let heard = match (pos, self.duration[i]) {
                             (Some(pos), Some(d)) if d > 0 => (pos as f32 / d as f32).clamp(0.0, 1.0),
@@ -134,6 +134,9 @@ impl UserModel {
                 if let Some(x) = self.pending.remove(&i).filter(|_| self.learn && teach) {
                     self.weights.skip.observe(&x, false);
                 }
+                if let Some((target, cands)) = self.pending_next.remove(&(i, p.device)).filter(|_| self.learn && teach) {
+                    self.weights.next.observe(&target, &cands);
+                }
             }
             EventType::Skip => {
                 let opened = self.tracks[i].open.take();
@@ -142,11 +145,14 @@ impl UserModel {
                 // close says nothing of the song.
                 if p.end_reason == Some(EndReason::AppClosed) {
                     self.pending.remove(&i);
+                    self.pending_next.remove(&(i, p.device));
                     return;
                 }
                 match p.position_ms {
                     // A short track's outro is no early skip.
                     Some(pos) if skip_ended(pos, self.duration[i]) == Ended::Early => {
+                        // Early-skipped starts never teach positive next-start weights.
+                        self.pending_next.remove(&(i, p.device));
                         self.streak += 1;
                         let leafing = self.streak >= SKIP_STREAK_FROM && matches!(p.context, EventContext::Playlist | EventContext::Library);
                         let lean = if leafing { SKIP_STREAK_FACTOR } else { 1.0 };
@@ -197,6 +203,17 @@ impl UserModel {
                             None => self.walk.end(p.track, Ended::Late),
                         }
                         self.pending.remove(&i);
+                        // A late skip past half (or past 30 s with unknown
+                        // length) was listened to; one rejected before half or
+                        // with unknown position never teaches.
+                        let kept = match (pos, self.duration[i]) {
+                            (Some(pos), Some(d)) if d > 0 => pos as f32 >= REJECTED_SHARE * d as f32,
+                            (Some(_), _) => true,
+                            (None, _) => false,
+                        };
+                        if let Some((target, cands)) = self.pending_next.remove(&(i, p.device)).filter(|_| self.learn && teach && kept) {
+                            self.weights.next.observe(&target, &cands);
+                        }
                     }
                 }
             }
@@ -227,22 +244,25 @@ impl UserModel {
         } else {
             self.pending.remove(&i);
         }
+        // A new start on this device supersedes any abandoned un-ended start.
+        self.pending_next.retain(|&(_, dev), _| dev != p.device);
         if m.prev.is_some() {
-            match hook {
-                Some(h) => {
-                    h(self, &m, i, p);
-                    if learn {
-                        let all = (0..self.len()).filter(|&c| c != i).map(|c| self.features(&m, c)).collect();
-                        let target = self.features(&m, i);
-                        step(&mut self.weights.next, target, all);
-                    }
-                }
-                None if learn => {
-                    let mut next = self.weights.next;
-                    self.teach_next(&mut next, &m, i);
-                    self.weights.next = next;
-                }
-                None => {}
+            let is_replay = hook.is_some();
+            if let Some(h) = hook {
+                h(self, &m, i, p);
+            }
+            if learn {
+                // Defer the positive next-start update until the play completes
+                // (or reaches at least half on a late skip) so early-skipped
+                // manual browsing never poisons `weights.next`.
+                let target = self.features(&m, i);
+                let cands: Vec<[f32; F]> = if is_replay {
+                    (0..self.len()).filter(|&c| c != i).map(|c| self.features(&m, c)).collect()
+                } else {
+                    self.candidates(&m, &|c| c != i).into_iter().map(|c| self.features(&m, c)).collect()
+                };
+                let top = top_candidates(&self.weights.next, cands);
+                self.pending_next.insert((i, p.device), (target, top));
             }
         }
         // How often the user's own next start is of the same artist: both

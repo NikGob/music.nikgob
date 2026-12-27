@@ -454,7 +454,7 @@ pub(super) fn build(snap: &Snapshot, input: &BuildInput, tiles: &TilesInput) -> 
                 let genre = |i: usize| b.genre_at(i);
                 let background = |i: usize| snap.background.get(i).copied().unwrap_or(false);
                 let none = |_: &StreamTrack| Vec::new();
-                let ctx = nikgob_recs::open_world::WaveContext { model: &snap.model, ok: &ok, genre: Some(&genre), background: &background, artist_tracks: &none, index: Some(&snap.index), learned: None };
+                let ctx = nikgob_recs::open_world::WaveContext { model: &snap.model, ok: &ok, genre: Some(&genre), background: &background, artist_tracks: &none, index: Some(snap.index.as_ref()), learned: None };
                 nikgob_recs::open_world::niches(&ctx)
                     .into_iter()
                     .filter(|c| !prefs.hidden.contains(&c.key))
@@ -941,7 +941,7 @@ fn new_candidate(snap: &Snapshot, t: &StreamTrack, near: Vec<usize>, weight: f32
     let embedding = snap.new_embedding(t);
     // Its voice by its preview, else by the songs whose radios hold it.
     let voice = match vector.as_ref() {
-        Some(v) => mix_new::voice_near(&snap.model, &snap.index, v, embedding.as_ref()),
+        Some(v) => mix_new::voice_near(&snap.model, snap.index.as_ref(), v, embedding.as_ref()),
         None => mix_new::voice_of(&snap.model, &near),
     };
     NewCandidate {
@@ -1015,7 +1015,7 @@ fn new_for(snap: &Snapshot, input: &BuildInput, log: &nikgob_recs::NewLog, cands
         let background = profile.is_some_and(|j| snap.model.is_background_profile(j));
         log.share(key, background, &mut nikgob_recs::rng::Rng::new(seed))
     });
-    let (chosen, mode) = mix_new::take(&snap.model, Some(&snap.index), m, cands, appetite, input.new_share, used);
+    let (chosen, mode) = mix_new::take(&snap.model, Some(snap.index.as_ref()), m, cands, appetite, input.new_share, used);
     (chosen.into_iter().map(|c| c.track.clone()).collect(), mode)
 }
 
@@ -1206,7 +1206,8 @@ mod tests {
             model,
             types: SongTypes::default(),
             catalog,
-            index,
+            index: std::sync::Arc::new(index),
+            index_sig: (0, 0),
             filter: DiscoveryFilter::default(),
             artist_keys: HashMap::new(),
             known_albums: HashSet::new(),

@@ -241,6 +241,9 @@ impl Inner {
     /// temporary name carries the download's generation, so two downloads of
     /// one cover never write the same file.
     fn store(&self, uri: &str, bytes: &[u8], serial: u64) {
+        if !looks_like_image(bytes) {
+            return;
+        }
         let Some(path) = self.cache_path(uri) else { return };
         let tmp = path.with_extension(format!("{serial}.tmp"));
         let Some(dir) = path.parent() else { return };
@@ -460,16 +463,28 @@ impl BytesLoader for WebImages {
 }
 
 fn read_cover(path: &Path) -> Option<Vec<u8>> {
-    let len = fs::metadata(path).ok()?.len();
+    let metadata = fs::metadata(path).ok()?;
+    let len = metadata.len();
     if len == 0 || len > MAX_BYTES as u64 {
         return None;
     }
     let bytes = fs::read(path).ok()?;
-    // Access times are unreliable on Windows. Use mtime for recency.
-    if let Ok(file) = fs::File::options().write(true).open(path) {
-        let _ = file.set_modified(SystemTime::now());
+    // Approximate recency with mtime, limiting flash writes on repeated hits.
+    let now = SystemTime::now();
+    let stale = metadata.modified().map_or(true, |modified| {
+        now.duration_since(modified).is_ok_and(|age| age > Duration::from_secs(6 * 3600))
+    });
+    if stale && let Ok(file) = fs::File::options().write(true).open(path) {
+        let _ = file.set_modified(now);
     }
     Some(bytes)
+}
+
+fn looks_like_image(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"\xFF\xD8\xFF")
+        || bytes.starts_with(b"\x89PNG")
+        || (bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP"))
+        || bytes.starts_with(b"GIF8")
 }
 
 fn trim_cache(dir: &Path, limit: u64, startup: bool) -> u64 {
@@ -636,20 +651,35 @@ mod tests {
         assert!(root.join("keep.txt").exists());
     }
 
-    /// A loader with no disk cache and no network: only what it keeps in
-    /// memory is looked at.
-    fn loader() -> (WebImages, Arc<Inner>) {
+    #[test]
+    fn reading_a_recent_cover_preserves_its_mtime() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("recent.img");
+        fs::write(&path, b"\xFF\xD8\xFF\xE0jpeg-data").unwrap();
+        let file = fs::File::options().write(true).open(&path).unwrap();
+        file.set_modified(SystemTime::now() - Duration::from_secs(3600)).unwrap();
+        drop(file);
+        let before = fs::metadata(&path).unwrap().modified().unwrap();
+        assert!(read_cover(&path).is_some());
+        assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(), before);
+    }
+
+    fn test_inner(cache_dir: Option<PathBuf>) -> Inner {
         let _ = rustls::crypto::ring::default_provider().install_default();
-        let inner = Arc::new(Inner {
+        Inner {
             state: Mutex::default(),
             http: reqwest::Client::new(),
-            cache_dir: None,
+            cache_dir,
             disk_size: OnceLock::new(),
             wake: Arc::new(|| {}),
             offline: Arc::new(AtomicBool::new(false)),
             on_stored: None,
             repaint_asked: AtomicBool::new(false),
-        });
+        }
+    }
+
+    fn loader() -> (WebImages, Arc<Inner>) {
+        let inner = Arc::new(test_inner(None));
         let rt = runtime().expect("a runtime").handle().clone();
         (WebImages { inner: Arc::clone(&inner), rt }, inner)
     }
@@ -744,29 +774,46 @@ mod tests {
     }
 
     #[test]
+    fn disk_cache_rejects_html_and_preserves_existing_art() {
+        let dir = tempfile::tempdir().unwrap();
+        let inner = test_inner(Some(dir.path().to_owned()));
+        let url = "https://example.com/cover.jpg";
+        let html = b"<html>not an image</html>";
+        inner.store(url, html, 1);
+        assert!(cached_file(dir.path(), url).is_none());
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+
+        let image = b"\x89PNG\r\n\x1A\n";
+        inner.store(url, image, 2);
+        inner.store(url, html, 3);
+        let path = cached_file(dir.path(), url).unwrap();
+        assert_eq!(fs::read(path).unwrap().as_slice(), image);
+        assert!(looks_like_image(b"GIF89a"));
+        assert!(looks_like_image(b"RIFF....WEBP"));
+        assert!(!looks_like_image(b"RIFF"));
+        assert!(!looks_like_image(b"RIFF....WAVE"));
+    }
+
+    #[test]
     fn offline_mode_skips_http_queue_and_store_notifies_callback() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
         let dir = tempfile::tempdir().expect("tempdir");
-        let offline = Arc::new(AtomicBool::new(true));
         let stored = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let stored_cb = Arc::clone(&stored);
-        let inner = Arc::new(Inner {
-            state: Mutex::default(),
-            http: reqwest::Client::new(),
-            cache_dir: Some(dir.path().to_path_buf()),
-            disk_size: OnceLock::new(),
-            wake: Arc::new(|| {}),
-            offline: Arc::clone(&offline),
+        let inner = Inner {
             on_stored: Some(Arc::new(move || {
                 stored_cb.fetch_add(1, Ordering::Relaxed);
             })),
-            repaint_asked: AtomicBool::new(false),
-        });
+            ..test_inner(Some(dir.path().to_owned()))
+        };
+        inner.offline.store(true, Ordering::Release);
         let url = "https://example.com/offline-test.jpg";
         // Writing to disk invokes `on_stored` and makes `cached_file` hit.
-        inner.store(url, b"jpeg-data", 1);
+        inner.store(url, b"\xFF\xD8\xFF\xE0jpeg-data", 1);
         assert_eq!(stored.load(Ordering::Relaxed), 1);
         assert!(cached_file(dir.path(), url).is_some());
+
+        inner.store(url, b"<html>not an image</html>", 2);
+        assert_eq!(stored.load(Ordering::Relaxed), 1);
 
         // When offline without a disk cache, `load` fails immediately without queueing HTTP.
         let (loader, loader_inner) = loader();

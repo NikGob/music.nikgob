@@ -285,6 +285,164 @@ pub fn collect() {
     unsafe { libmimalloc_sys::mi_collect(true) };
 }
 
+/// Sleeps for `duration` using a Win32 high-resolution waitable timer on
+/// Windows (`CREATE_WAITABLE_TIMER_HIGH_RESOLUTION`, sub-millisecond
+/// precision instead of the default 15.625 ms OS timer tick), falling back
+/// to `std::thread::sleep` elsewhere or if timer creation fails.
+pub(crate) fn sleep_precise(duration: Duration) {
+    if duration.is_zero() {
+        return;
+    }
+    #[cfg(windows)]
+    {
+        if sleep_win32_high_res(duration) {
+            return;
+        }
+    }
+    std::thread::sleep(duration);
+}
+
+#[cfg(windows)]
+fn sleep_win32_high_res(duration: Duration) -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::System::Threading::{
+        CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateWaitableTimerExW, INFINITE,
+        SetWaitableTimer, TIMER_ALL_ACCESS, WaitForSingleObject,
+    };
+
+    struct HighResTimer(HANDLE);
+
+    impl HighResTimer {
+        fn new() -> Self {
+            // SAFETY: null security attributes and unnamed timer; the returned
+            // handle is owned by this thread-local and closed on thread exit.
+            let h = unsafe {
+                CreateWaitableTimerExW(
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                    TIMER_ALL_ACCESS,
+                )
+            };
+            Self(h)
+        }
+    }
+
+    impl Drop for HighResTimer {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: `self.0` is a valid non-null handle from CreateWaitableTimerExW.
+                unsafe {
+                    CloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    thread_local! {
+        static TIMER: HighResTimer = HighResTimer::new();
+    }
+
+    TIMER.with(|timer| {
+        if timer.0.is_null() {
+            return false;
+        }
+        // Negative 100-nanosecond ticks request a relative due time.
+        let ticks = (duration.as_nanos() / 100).clamp(1, i64::MAX as u128) as i64;
+        let due_time = -ticks;
+        // SAFETY: `timer.0` is a valid non-null waitable timer handle, `due_time`
+        // lives for the call, and no APC completion routine is requested.
+        let set_ok = unsafe {
+            SetWaitableTimer(timer.0, &due_time, 0, None, std::ptr::null(), 0)
+        };
+        if set_ok == 0 {
+            return false;
+        }
+        // SAFETY: `timer.0` is a valid armed waitable timer handle.
+        unsafe {
+            WaitForSingleObject(timer.0, INFINITE);
+        }
+        true
+    })
+}
+
+/// Lightweight snapshot for the live perf HUD (called at most once a second).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ProcessSnapshot {
+    /// Working set (Windows) or VmRSS (Linux), in bytes.
+    pub rss_bytes: u64,
+    /// Private bytes (Windows) or RssAnon (Linux), in bytes.
+    pub private_bytes: u64,
+    /// Bytes currently live on the Rust heap.
+    pub rust_live_bytes: usize,
+    /// Cumulative process kernel + user CPU time in nanoseconds.
+    pub cpu_time_ns: u64,
+}
+
+/// Cumulative allocation calls recorded by the global counting allocator.
+#[inline]
+pub(crate) fn allocation_count() -> u64 {
+    ALLOCATIONS.load(Relaxed)
+}
+
+/// Bytes currently live on the Rust heap.
+#[inline]
+pub(crate) fn live_bytes() -> usize {
+    LIVE.load(Relaxed)
+}
+
+/// Reads process memory and cumulative CPU time for 1 Hz HUD sampling.
+pub(crate) fn process_snapshot() -> ProcessSnapshot {
+    let p = process();
+    ProcessSnapshot {
+        rss_bytes: p.map_or(0, |m| m.resident),
+        private_bytes: p.map_or(0, |m| m.private),
+        rust_live_bytes: live_bytes(),
+        cpu_time_ns: process_cpu_time_ns(),
+    }
+}
+
+#[cfg(windows)]
+fn process_cpu_time_ns() -> u64 {
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+    let mut creation = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+    let mut exit = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+    let mut kernel = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+    let mut user = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+    // SAFETY: valid pointers to stack `FILETIME` structs; current-process pseudo handle needs no close.
+    let ok = unsafe {
+        GetProcessTimes(GetCurrentProcess(), &raw mut creation, &raw mut exit, &raw mut kernel, &raw mut user)
+    };
+    if ok == 0 {
+        return 0;
+    }
+    let to_ns = |ft: FILETIME| ((u64::from(ft.dwHighDateTime) << 32) | u64::from(ft.dwLowDateTime)).saturating_mul(100);
+    to_ns(kernel).saturating_add(to_ns(user))
+}
+
+#[cfg(target_os = "linux")]
+fn process_cpu_time_ns() -> u64 {
+    let Ok(stat) = std::fs::read_to_string("/proc/self/stat") else {
+        return 0;
+    };
+    // Field 2 (`comm`) may contain spaces/parens, so split after the final ')'.
+    let Some(after) = stat.rsplit_once(')').map(|(_, rest)| rest) else {
+        return 0;
+    };
+    let mut fields = after.split_whitespace();
+    // Fields after ')': 0=state(3), ..., 11=utime(14), 12=stime(15).
+    let utime = fields.nth(11).and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+    let stime = fields.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+    // Standard USER_HZ is 100 ticks/sec (10 ms per tick) on Linux.
+    utime.saturating_add(stime).saturating_mul(10_000_000)
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+fn process_cpu_time_ns() -> u64 {
+    0
+}
+
 /// Logs the line now; `at` says why ("minute", "tray", "exit").
 pub fn log_now(at: &str) {
     log::info!("{}", line(at, &Sample::take()));
@@ -605,6 +763,18 @@ mod tests {
         if cfg!(any(windows, target_os = "linux")) {
             let p = process().expect("the process's memory");
             assert!(p.private > 0 && p.resident > 0, "{p:?}");
+            let s1 = process_snapshot();
+            assert!(s1.rss_bytes > 0 && s1.private_bytes > 0);
+            let s2 = process_snapshot();
+            assert!(s2.cpu_time_ns >= s1.cpu_time_ns);
         }
+    }
+
+    #[test]
+    fn precise_sleep_completes_cleanly() {
+        sleep_precise(Duration::ZERO);
+        let t0 = std::time::Instant::now();
+        sleep_precise(Duration::from_millis(2));
+        assert!(t0.elapsed() >= Duration::from_millis(1));
     }
 }

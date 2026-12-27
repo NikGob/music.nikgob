@@ -37,6 +37,8 @@ const RESUME_FADE_MS: u32 = 6;
 const START_PREBUFFER_MS: u32 = 12;
 /// Volume smoothing time constant.
 const VOLUME_TAU_MS: f32 = 8.0;
+/// Duration of a full 0.0 <-> 1.0 vocal mix level glide, milliseconds.
+const VOCAL_GLIDE_MS: u32 = 30;
 /// Level above which the soft limiter starts to bend the signal (about -1 dBFS).
 const LIMITER_KNEE: f32 = 0.89;
 /// Ramp out when the ring is about to run dry, and back in when audio
@@ -60,6 +62,9 @@ pub(crate) struct Start {
     /// How fast the item's position moves: its timeline advances this many
     /// seconds for every second of sound.
     pub speed: Speed,
+    /// Whether parallel vocal stem frames travel on `vocal_ring` for this
+    /// stretch (dual-stem karaoke mode).
+    pub has_vocals: bool,
 }
 
 /// A position in the sample stream where something changes.
@@ -67,6 +72,8 @@ pub(crate) struct Start {
 pub(crate) struct Mark {
     /// Absolute index (in samples, all channels) in the pushed stream.
     pub at: u64,
+    /// Absolute index (in samples, all channels) in the pushed vocal stream.
+    pub vocal_at: u64,
     /// Everything before `at` is stale.
     pub flush: bool,
     /// On a cut: the samples from `at` up to this index are dropped when
@@ -74,6 +81,8 @@ pub(crate) struct Mark {
     /// before anyone heard it; what follows the dropped stretch is its new
     /// beginning). What is before `at` plays as it is.
     pub skip_to: Option<u64>,
+    /// Companion skip target in `vocal_ring` when `skip_to` is `Some`.
+    pub vocal_skip_to: u64,
     /// Device configuration generation the stream was produced for.
     pub cfg_gen: u32,
     /// Flush generation, echoed back through the cursor once applied.
@@ -124,6 +133,7 @@ struct Pending {
 
 pub(crate) struct Renderer {
     ring: Consumer<f32>,
+    vocal_ring: Consumer<f32>,
     marks: Consumer<Mark>,
     events: Producer<CbEvent>,
     sh: Arc<Shared>,
@@ -135,6 +145,14 @@ pub(crate) struct Renderer {
     awaiting_sync: bool,
     /// Samples consumed (or skipped) from the ring so far.
     popped: u64,
+    /// Samples consumed (or skipped) from the vocal ring so far.
+    vocal_popped: u64,
+    /// Whether the current audible stretch carries parallel vocal frames.
+    has_vocals: bool,
+    /// Current smoothed instrumental and vocal stem mix gains (each `0.0..=1.0`).
+    stem_mix: StemMix,
+    /// Maximum stem gain change per frame (~30 ms full sweep).
+    vocal_step: f32,
 
     cur: Option<u64>,
     base_ns: u64,
@@ -199,14 +217,17 @@ pub(crate) struct Renderer {
 impl Renderer {
     pub(crate) fn new(
         ring: Consumer<f32>,
+        vocal_ring: Consumer<f32>,
         marks: Consumer<Mark>,
         events: Producer<CbEvent>,
         sh: Arc<Shared>,
         clock: Arc<OnceLock<PlayClock>>,
     ) -> Self {
         let vol = sh.volume_gain();
+        let (inst, vocal) = sh.stem_targets();
         Self {
             ring,
+            vocal_ring,
             marks,
             events,
             sh,
@@ -216,6 +237,10 @@ impl Renderer {
             cfg_gen: 0,
             awaiting_sync: true,
             popped: 0,
+            vocal_popped: 0,
+            has_vocals: false,
+            stem_mix: StemMix { inst, vocal },
+            vocal_step: 1.0,
             cur: None,
             base_ns: 0,
             cur_frames: 0,
@@ -272,9 +297,18 @@ impl Renderer {
         self.awaiting_sync && self.marks.slots() == 0
     }
 
+    /// Samples currently readable in lockstep for the active playback mode.
+    fn available_samples(&self) -> usize {
+        if self.has_vocals {
+            self.ring.slots().min(self.vocal_ring.slots())
+        } else {
+            self.ring.slots()
+        }
+    }
+
     /// Samples currently readable from the ring (offline harness).
     pub(crate) fn ring_available(&self) -> usize {
-        self.ring.slots()
+        self.available_samples()
     }
 
     fn push_event(&mut self, event: CbEvent) {
@@ -402,13 +436,20 @@ impl Renderer {
                 p.mark = mark;
                 return;
             }
+            let stale_samples = if self.has_vocals {
+                mark.at
+                    .saturating_sub(self.popped)
+                    .min(mark.vocal_at.saturating_sub(self.vocal_popped))
+            } else {
+                mark.at.saturating_sub(self.popped)
+            };
             let audible = self.env > 0.02
                 && self.cur.is_some()
                 && !self.pausing
                 && !self.holding
-                && mark.at > self.popped;
+                && stale_samples > 0;
             if audible {
-                let stale_frames = (mark.at - self.popped) / self.ch as u64;
+                let stale_frames = stale_samples / self.ch as u64;
                 let fade = self.declick_frames.min(stale_frames);
                 if fade > 0 {
                     self.env_target = 0.0;
@@ -434,6 +475,18 @@ impl Renderer {
             chunk.commit_all();
         }
         self.popped = self.popped.max(mark.at.min(self.popped + stale as u64));
+
+        let vocal_stale = mark.vocal_at.saturating_sub(self.vocal_popped) as usize;
+        let vocal_stale = vocal_stale.min(self.vocal_ring.slots());
+        if vocal_stale > 0
+            && let Ok(chunk) = self.vocal_ring.read_chunk(vocal_stale)
+        {
+            chunk.commit_all();
+        }
+        self.vocal_popped = self
+            .vocal_popped
+            .max(mark.vocal_at.min(self.vocal_popped + vocal_stale as u64));
+
         let replaces_item = match mark.start {
             None => true,
             Some(s) => s.announce || self.cur != Some(s.id),
@@ -447,6 +500,11 @@ impl Renderer {
         self.cur = mark.start.map(|s| s.id);
         self.base_ns = mark.start.map_or(0, |s| s.pos_ns);
         self.speed = mark.start.map_or(Speed::ONE, |s| s.speed);
+        self.has_vocals = mark.start.is_some_and(|s| s.has_vocals);
+        // Audio is at silence across a flush, so snap the smoothed stem mix
+        // gains to target immediately without an audible start glide.
+        let (inst, vocal) = self.sh.stem_targets();
+        self.stem_mix = StemMix { inst, vocal };
         self.fresh = mark.start.is_some();
         self.dropout = false;
         self.eq.reset();
@@ -525,6 +583,8 @@ impl Renderer {
     }
 
     fn apply_boundary(&mut self, mark: Mark, offset_frames: usize) {
+        let was_vocals = self.has_vocals;
+        let next_vocals = mark.start.is_some_and(|s| s.has_vocals);
         let reset_eq = mark.skip_to.is_some()
             || mark
                 .start
@@ -533,6 +593,11 @@ impl Renderer {
         self.cur = mark.start.map(|s| s.id);
         self.base_ns = mark.start.map_or(0, |s| s.pos_ns);
         self.speed = mark.start.map_or(Speed::ONE, |s| s.speed);
+        self.has_vocals = next_vocals;
+        if !was_vocals && next_vocals {
+            let (inst, vocal) = self.sh.stem_targets();
+            self.stem_mix = StemMix { inst, vocal };
+        }
         self.cur_frames = 0;
         if reset_eq {
             self.eq.reset();
@@ -559,6 +624,18 @@ impl Renderer {
             chunk.commit_all();
         }
         self.popped += n as u64;
+    }
+
+    /// Drops `vocal_ring`'s samples up to index `to` of the pushed vocal stream.
+    fn skip_vocal_to(&mut self, to: u64) {
+        let n = usize::try_from(to.saturating_sub(self.vocal_popped)).unwrap_or(usize::MAX);
+        let n = n.min(self.vocal_ring.slots());
+        if n > 0
+            && let Ok(chunk) = self.vocal_ring.read_chunk(n)
+        {
+            chunk.commit_all();
+        }
+        self.vocal_popped += n as u64;
     }
 
     /// The fade-out before a flush ran its course: perform the flush.
@@ -718,7 +795,7 @@ impl Renderer {
         if self.cur_frames >= u64::from(self.rate) {
             self.sh
                 .ring_low_samples
-                .fetch_min(self.ring.slots() as u64, Ordering::Relaxed);
+                .fetch_min(self.available_samples() as u64, Ordering::Relaxed);
         }
     }
 
@@ -762,6 +839,79 @@ pub(crate) fn dropout_frames(rate: u32) -> u64 {
     (u64::from(rate) * DROPOUT_FADE_US / 1_000_000).max(1)
 }
 
+#[inline]
+fn sanitize(x: f32) -> f32 {
+    if x.is_finite() { x } else { 0.0 }
+}
+
+/// Pair of smoothed instrumental and vocal stem mix gains (`0.0..=1.0`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct StemMix {
+    inst: f32,
+    vocal: f32,
+}
+
+/// Mixes `voc = (va, vb)` (total length equal to `dst.len()`, interleaved `ch`
+/// channels) into `dst` as `inst * dst + vocal * vocals`, gliding `cur` toward
+/// `target` by at most `step` per frame. Allocation-free for the callback.
+fn mix_vocals(
+    dst: &mut [f32],
+    voc: (&[f32], &[f32]),
+    ch: usize,
+    cur: &mut StemMix,
+    target: StemMix,
+    step: f32,
+) {
+    let (va, vb) = voc;
+    debug_assert_eq!(dst.len(), va.len() + vb.len());
+    debug_assert!(ch > 0 && dst.len().is_multiple_of(ch));
+
+    let inst_steady = (cur.inst - target.inst).abs() <= f32::EPSILON;
+    let vocal_steady = (cur.vocal - target.vocal).abs() <= f32::EPSILON;
+    if inst_steady && vocal_steady {
+        *cur = target;
+        if target.inst == 1.0 && target.vocal == 0.0 {
+            return;
+        }
+        if target.inst == 0.0 && target.vocal == 1.0 {
+            for (d, &v) in dst.iter_mut().zip(va.iter().chain(vb.iter())) {
+                *d = sanitize(v);
+            }
+            return;
+        }
+        if target.inst == 1.0 && target.vocal == 1.0 {
+            for (d, &v) in dst.iter_mut().zip(va.iter().chain(vb.iter())) {
+                *d = sanitize(*d) + sanitize(v);
+            }
+            return;
+        }
+        for (d, &v) in dst.iter_mut().zip(va.iter().chain(vb.iter())) {
+            *d = target.inst * sanitize(*d) + target.vocal * sanitize(v);
+        }
+        return;
+    }
+
+    let mut voc_iter = va.iter().chain(vb.iter());
+    for frame in dst.chunks_exact_mut(ch) {
+        if cur.inst < target.inst {
+            cur.inst = (cur.inst + step).min(target.inst);
+        } else if cur.inst > target.inst {
+            cur.inst = (cur.inst - step).max(target.inst);
+        }
+        if cur.vocal < target.vocal {
+            cur.vocal = (cur.vocal + step).min(target.vocal);
+        } else if cur.vocal > target.vocal {
+            cur.vocal = (cur.vocal - step).max(target.vocal);
+        }
+        let ig = cur.inst;
+        let vg = cur.vocal;
+        for d in frame {
+            let v = voc_iter.next().copied().unwrap_or(0.0);
+            *d = ig * sanitize(*d) + vg * sanitize(v);
+        }
+    }
+}
+
 /// Transparent below the knee, smoothly bends towards +-1.0 above it.
 #[inline]
 fn soft_limit(x: f32) -> f32 {
@@ -775,6 +925,45 @@ fn soft_limit(x: f32) -> f32 {
         let room = 1.0 - LIMITER_KNEE;
         let y = (LIMITER_KNEE + room * ((a - LIMITER_KNEE) / room).tanh()).copysign(x);
         if y.is_finite() { y } else { 0.0 }
+    }
+}
+
+#[cfg(feature = "perf-bench")]
+pub(crate) fn bench_vocal_step(rate: u32) -> f32 {
+    let frames = (u64::from(rate.max(1)) * u64::from(VOCAL_GLIDE_MS) / 1000).max(1);
+    1.0 / frames as f32
+}
+
+#[cfg(feature = "perf-bench")]
+pub(crate) fn bench_mix_vocals(
+    dst: &mut [f32],
+    voc: (&[f32], &[f32]),
+    ch: usize,
+    cur: &mut (f32, f32),
+    target: (f32, f32),
+    step: f32,
+    apply_limiter: bool,
+) {
+    let mut mix = StemMix {
+        inst: cur.0,
+        vocal: cur.1,
+    };
+    mix_vocals(
+        dst,
+        voc,
+        ch,
+        &mut mix,
+        StemMix {
+            inst: target.0,
+            vocal: target.1,
+        },
+        step,
+    );
+    *cur = (mix.inst, mix.vocal);
+    if apply_limiter {
+        for s in dst.iter_mut() {
+            *s = soft_limit(*s);
+        }
     }
 }
 
@@ -807,6 +996,8 @@ impl Render for Renderer {
         self.device_buffer_frames =
             ns_to_frames(self.sh.device_buffer_ns.load(Ordering::Relaxed), rate);
         self.vol_k = 1.0 - (-1.0 / (rate as f32 * VOLUME_TAU_MS / 1000.0)).exp();
+        let vocal_glide_frames = (u64::from(rate) * u64::from(VOCAL_GLIDE_MS) / 1000).max(1);
+        self.vocal_step = 1.0 / vocal_glide_frames as f32;
         self.sh.tap.set_sample_rate(sample_rate);
         self.eq.configure(sample_rate);
         if changed || self.cfg_gen == 0 {
@@ -862,7 +1053,7 @@ impl Render for Renderer {
                 && self.cur_frames == 0
                 && self.pending.is_none()
                 && self.marks.slots() == 0
-                && self.ring.slots() < start_need * ch + reserve
+                && self.available_samples() < start_need * ch + reserve
             {
                 starting = true;
                 break;
@@ -891,8 +1082,10 @@ impl Render for Renderer {
                         Some(to) if mark.at < self.popped => self.apply_flush(
                             Mark {
                                 at: to,
+                                vocal_at: mark.vocal_skip_to,
                                 flush: true,
                                 skip_to: None,
+                                vocal_skip_to: 0,
                                 ..mark
                             },
                             w,
@@ -900,6 +1093,7 @@ impl Render for Renderer {
                         Some(to) => {
                             self.apply_boundary(mark, w);
                             self.skip_to(to);
+                            self.skip_vocal_to(mark.vocal_skip_to);
                         }
                         None => self.apply_boundary(mark, w),
                     }
@@ -915,7 +1109,7 @@ impl Render for Renderer {
 
             let want = (frames - w) * ch;
             let mut n = want.min(usize::try_from(limit).unwrap_or(usize::MAX));
-            let available = self.ring.slots();
+            let available = self.available_samples();
             if let Some(cap) = self.dropout_ramp(n, limit, available, reserve) {
                 n = n.min(cap);
             }
@@ -933,6 +1127,20 @@ impl Render for Renderer {
             dst[a.len()..].copy_from_slice(b);
             chunk.commit_all();
             self.popped += n as u64;
+
+            if self.has_vocals {
+                let (inst, vocal) = self.sh.stem_targets();
+                let target = StemMix { inst, vocal };
+                let step = self.vocal_step;
+                if let Ok(vchunk) = self.vocal_ring.read_chunk(n) {
+                    mix_vocals(dst, vchunk.as_slices(), ch, &mut self.stem_mix, target, step);
+                    vchunk.commit_all();
+                    self.vocal_popped += n as u64;
+                }
+            } else {
+                let (inst, vocal) = self.sh.stem_targets();
+                self.stem_mix = StemMix { inst, vocal };
+            }
 
             let seg_frames = n / ch;
             if self.pending_announce.is_some() {
@@ -964,7 +1172,12 @@ impl Render for Renderer {
                 self.enter_hold(w);
             }
             out[w * ch..].fill(0.0);
-            self.sh.tap.write_interleaved(&out[w * ch..frames * ch], ch);
+            // Skip feeding silence into the visualizer tap while held in pause
+            // (or idle after queue empty) so the UI analyzer decays cleanly
+            // instead of running analysis over 2.5 s of PAUSE_WARM_WINDOW zeros.
+            if !self.holding && (w > 0 || self.cur.is_some()) {
+                self.sh.tap.write_interleaved(&out[w * ch..frames * ch], ch);
+            }
             // What the equalizer's filters still hold rings out into the
             // silence (a pause, the end, a dropout) instead of stopping
             // dead, which would click.
@@ -1003,11 +1216,7 @@ impl Render for Renderer {
         }
 
         let pos = self.item_pos_ns();
-
-        self.sh.consumed_pos_ns.store(pos, Ordering::Relaxed);
-        self.sh
-            .consumed_id
-            .store(self.cur.unwrap_or(u64::MAX), Ordering::Relaxed);
+        self.sh.consumed.write(self.cur, pos);
     }
 }
 
@@ -1020,10 +1229,12 @@ mod tests {
     fn playing(samples: usize) -> (Renderer, Producer<f32>, Producer<Mark>, Arc<Shared>) {
         let sh = Arc::new(Shared::new());
         let (mut ring_tx, ring_rx) = rtrb::RingBuffer::new(1 << 14);
+        let (_vocal_tx, vocal_rx) = rtrb::RingBuffer::new(1 << 14);
         let (mut marks_tx, marks_rx) = rtrb::RingBuffer::new(16);
         let (events_tx, _events_rx) = rtrb::RingBuffer::new(16);
         let mut r = Renderer::new(
             ring_rx,
+            vocal_rx,
             marks_rx,
             events_tx,
             Arc::clone(&sh),
@@ -1039,10 +1250,11 @@ mod tests {
     fn flush_to(sh: &Shared, at: u64, gen_id: u64, id: u64) -> Mark {
         Mark {
             at,
+            vocal_at: 0,
             flush: true,
             skip_to: None,
+            vocal_skip_to: 0,
             cfg_gen: sh.cfg_gen.load(Ordering::Acquire),
-
             gen_id,
             ended: None,
             start: Some(Start {
@@ -1050,8 +1262,8 @@ mod tests {
                 pos_ns: 0,
                 announce: true,
                 speed: Speed::ONE,
+                has_vocals: false,
             }),
-
         }
     }
 
@@ -1295,10 +1507,12 @@ mod tests {
     fn eq_state_resets_on_track_boundary_and_flush() {
         let sh = Arc::new(Shared::new());
         let (mut ring_tx, ring_rx) = rtrb::RingBuffer::new(1 << 16);
+        let (_vocal_tx, vocal_rx) = rtrb::RingBuffer::new(1 << 16);
         let (mut marks_tx, marks_rx) = rtrb::RingBuffer::new(16);
         let (events_tx, _events_rx) = rtrb::RingBuffer::new(16);
         let mut r = Renderer::new(
             ring_rx,
+            vocal_rx,
             marks_rx,
             events_tx,
             Arc::clone(&sh),
@@ -1322,8 +1536,10 @@ mod tests {
         marks_tx
             .push(Mark {
                 at: 8192,
+                vocal_at: 0,
                 flush: false,
                 skip_to: None,
+                vocal_skip_to: 0,
                 cfg_gen: sh.cfg_gen.load(Ordering::Acquire),
                 gen_id: 1,
                 ended: Some(7),
@@ -1332,6 +1548,7 @@ mod tests {
                     pos_ns: 0,
                     announce: true,
                     speed: Speed::ONE,
+                    has_vocals: false,
                 }),
             })
             .unwrap();
@@ -1383,10 +1600,12 @@ mod tests {
     fn started_waits_for_first_audio_and_starting_gate_is_capped() {
         let sh = Arc::new(Shared::new());
         let (mut ring_tx, ring_rx) = rtrb::RingBuffer::new(1 << 16);
+        let (_vocal_tx, vocal_rx) = rtrb::RingBuffer::new(1 << 16);
         let (mut marks_tx, marks_rx) = rtrb::RingBuffer::new(16);
         let (events_tx, mut events_rx) = rtrb::RingBuffer::new(16);
         let mut r = Renderer::new(
             ring_rx,
+            vocal_rx,
             marks_rx,
             events_tx,
             Arc::clone(&sh),
@@ -1419,10 +1638,12 @@ mod tests {
     fn pause_ready_does_not_wait_for_eq_ring_out_and_resumed_fires_on_audio() {
         let sh = Arc::new(Shared::new());
         let (mut ring_tx, ring_rx) = rtrb::RingBuffer::new(1 << 16);
+        let (_vocal_tx, vocal_rx) = rtrb::RingBuffer::new(1 << 16);
         let (mut marks_tx, marks_rx) = rtrb::RingBuffer::new(16);
         let (events_tx, mut events_rx) = rtrb::RingBuffer::new(32);
         let mut r = Renderer::new(
             ring_rx,
+            vocal_rx,
             marks_rx,
             events_tx,
             Arc::clone(&sh),
@@ -1455,5 +1676,291 @@ mod tests {
             events_rx.pop().unwrap(),
             CbEvent::Resumed { offset_frames: 0 }
         );
+    }
+
+    #[test]
+    fn vocal_mix_math_and_30ms_glide_are_smooth_and_immediate() {
+        let sh = Arc::new(Shared::new());
+        let (mut ring_tx, ring_rx) = rtrb::RingBuffer::new(1 << 16);
+        let (mut vocal_tx, vocal_rx) = rtrb::RingBuffer::new(1 << 16);
+        let (mut marks_tx, marks_rx) = rtrb::RingBuffer::new(16);
+        let (events_tx, _events_rx) = rtrb::RingBuffer::new(16);
+        let mut r = Renderer::new(
+            ring_rx,
+            vocal_rx,
+            marks_rx,
+            events_tx,
+            Arc::clone(&sh),
+            Arc::new(OnceLock::new()),
+        );
+        r.configure(48_000, 2);
+        sh.set_vocal_level(0.0);
+        marks_tx
+            .push(Mark {
+                at: 0,
+                vocal_at: 0,
+                flush: true,
+                skip_to: None,
+                vocal_skip_to: 0,
+                cfg_gen: sh.cfg_gen.load(Ordering::Acquire),
+                gen_id: 1,
+                ended: None,
+                start: Some(Start {
+                    id: 1,
+                    pos_ns: 0,
+                    announce: true,
+                    speed: Speed::ONE,
+                    has_vocals: true,
+                }),
+            })
+            .unwrap();
+
+        // Constant 0.20 instrumental + 0.40 vocals (stay well below limiter knee 0.89).
+        for _ in 0..16_000 {
+            vocal_tx.push(0.40).unwrap();
+            ring_tx.push(0.20).unwrap();
+        }
+
+        // First block ramps declick envelope 0 -> 1 over 5 ms (240 frames).
+        let mut out = vec![0.0f32; 512 * 2];
+        r.render(&mut out);
+        // Vocal level was set to 0.0 before start -> pure instrumental (0.20) immediately.
+        assert!((out[out.len() - 1] - 0.20).abs() < 1e-5, "got {}", out[out.len() - 1]);
+
+        // Raise vocal level to 0.5 -> takes effect in the very next callback block and
+        // glides monotonically to 0.20 + 0.5 * 0.40 = 0.40 within 15 ms (720 frames).
+        sh.set_vocal_level(0.5);
+        let mut up = Vec::new();
+        for _ in 0..4 {
+            r.render(&mut out);
+            up.extend_from_slice(&out);
+        }
+        assert!(up[0] > 0.20, "glide did not start on first callback");
+        assert!(up.windows(2).all(|w| w[1] + 1e-7 >= w[0]), "not monotonic rising");
+        assert!(largest_step(&up) < 0.002, "click during glide: {}", largest_step(&up));
+        assert!((up[up.len() - 1] - 0.40).abs() < 1e-5, "got {}", up[up.len() - 1]);
+
+        // Raise to 1.0 -> glides to 0.20 + 1.0 * 0.40 = 0.60.
+        sh.set_vocal_level(1.0);
+        let mut full = Vec::new();
+        for _ in 0..4 {
+            r.render(&mut out);
+            full.extend_from_slice(&out);
+        }
+        assert!((full[full.len() - 1] - 0.60).abs() < 1e-5, "got {}", full[full.len() - 1]);
+
+        // Drop back to 0.0 -> glides over 30 ms (1440 frames) to exact 0.20.
+        sh.set_vocal_level(0.0);
+        let mut down = Vec::new();
+        for _ in 0..4 {
+            r.render(&mut out);
+            down.extend_from_slice(&out);
+        }
+        assert!(down.windows(2).all(|w| w[1] <= w[0] + 1e-7), "not monotonic falling");
+        assert!(largest_step(&down) < 0.002, "click dropping vocals: {}", largest_step(&down));
+        assert!((down[down.len() - 1] - 0.20).abs() < 1e-6, "got {}", down[down.len() - 1]);
+        assert_eq!(sh.underruns.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn mix_vocals_handles_wrap_split_multichannel_and_non_finite() {
+        // 6-channel surround frame split awkwardly across ring wrap boundary.
+        let mut dst = vec![0.1f32; 12]; // 2 frames * 6 ch
+        dst[1] = f32::NAN;
+        let va = &[0.5, 0.5, f32::INFINITY, 0.5, 0.5]; // 5 samples (splits frame 0!)
+        let vb = &[0.5, 0.5, 0.5, f32::NEG_INFINITY, 0.5, 0.5, 0.5]; // 7 samples
+        let mut mix = StemMix { inst: 1.0, vocal: 0.0 };
+        mix_vocals(&mut dst, (va, vb), 6, &mut mix, StemMix { inst: 1.0, vocal: 1.0 }, 0.25);
+        assert!(dst.iter().all(|s| s.is_finite()));
+        // Frame 0 got vocal = 0.25, Frame 1 got vocal = 0.50.
+        assert!((dst[0] - (0.1 + 0.25 * 0.5)).abs() < 1e-6);
+        assert!((dst[1] - (0.0 + 0.25 * 0.5)).abs() < 1e-6);
+        assert!((dst[2] - 0.1).abs() < 1e-6); // inf vocal sanitized to 0
+        assert!((dst[6] - (0.1 + 0.50 * 0.5)).abs() < 1e-6);
+        assert!((dst[8] - 0.1).abs() < 1e-6); // -inf vocal sanitized to 0
+        assert!((mix.vocal - 0.50).abs() < 1e-6);
+        assert!((mix.inst - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn vocal_solo_glides_instrumental_out_and_restores_vocal_level() {
+        let sh = Arc::new(Shared::new());
+        let (mut ring_tx, ring_rx) = rtrb::RingBuffer::new(1 << 16);
+        let (mut vocal_tx, vocal_rx) = rtrb::RingBuffer::new(1 << 16);
+        let (mut marks_tx, marks_rx) = rtrb::RingBuffer::new(16);
+        let (events_tx, _events_rx) = rtrb::RingBuffer::new(16);
+        let mut r = Renderer::new(
+            ring_rx,
+            vocal_rx,
+            marks_rx,
+            events_tx,
+            Arc::clone(&sh),
+            Arc::new(OnceLock::new()),
+        );
+        r.configure(48_000, 2);
+        sh.set_vocal_level(0.25);
+        marks_tx
+            .push(Mark {
+                at: 0,
+                vocal_at: 0,
+                flush: true,
+                skip_to: None,
+                vocal_skip_to: 0,
+                cfg_gen: sh.cfg_gen.load(Ordering::Acquire),
+                gen_id: 1,
+                ended: None,
+                start: Some(Start {
+                    id: 1,
+                    pos_ns: 0,
+                    announce: true,
+                    speed: Speed::ONE,
+                    has_vocals: true,
+                }),
+            })
+            .unwrap();
+
+        // Constant 0.30 instrumental + 0.40 vocals.
+        for _ in 0..20_000 {
+            vocal_tx.push(0.40).unwrap();
+            ring_tx.push(0.30).unwrap();
+        }
+        let mut out = vec![0.0f32; 512 * 2];
+        r.render(&mut out);
+        // Initially inst=1.0, vocal=0.25 -> 0.30 + 0.10 = 0.40.
+        assert!((out[out.len() - 1] - 0.40).abs() < 1e-5, "got {}", out[out.len() - 1]);
+
+        // Enable vocal solo -> inst glides 1.0 -> 0.0, vocal glides 0.25 -> 1.0
+        // => final output is pure vocals (0.40) with zero instrumental bleed!
+        // Use distinct levels by setting vocal_level=0.0 first so transition is clearly observable.
+        sh.set_vocal_level(0.0);
+        for _ in 0..4 {
+            r.render(&mut out);
+        }
+        assert!((out[out.len() - 1] - 0.30).abs() < 1e-5, "pure inst expected 0.30, got {}", out[out.len() - 1]);
+
+        sh.set_vocal_solo(true);
+        let mut solo_ramp = Vec::new();
+        for _ in 0..4 {
+            r.render(&mut out);
+            solo_ramp.extend_from_slice(&out);
+        }
+        assert!(largest_step(&solo_ramp) < 0.002, "click entering vocal solo: {}", largest_step(&solo_ramp));
+        assert!((solo_ramp[solo_ramp.len() - 1] - 0.40).abs() < 1e-5, "pure vocals expected 0.40, got {}", solo_ramp[solo_ramp.len() - 1]);
+
+        // Exit vocal solo with vocal_level = 0.25 -> glides back to 0.30 + 0.25 * 0.40 = 0.40,
+        // or with vocal_level = 0.0 -> glides smoothly back to pure inst 0.30.
+        sh.set_vocal_solo(false);
+        let mut back = Vec::new();
+        for _ in 0..4 {
+            r.render(&mut out);
+            back.extend_from_slice(&out);
+        }
+        assert!(largest_step(&back) < 0.002, "click exiting vocal solo: {}", largest_step(&back));
+        assert!((back[back.len() - 1] - 0.30).abs() < 1e-5, "got {}", back[back.len() - 1]);
+        assert_eq!(sh.underruns.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn flush_from_vocals_to_single_and_back_keeps_both_rings_synchronized() {
+        let sh = Arc::new(Shared::new());
+        let (mut ring_tx, ring_rx) = rtrb::RingBuffer::new(1 << 15);
+        let (mut vocal_tx, vocal_rx) = rtrb::RingBuffer::new(1 << 15);
+        let (mut marks_tx, marks_rx) = rtrb::RingBuffer::new(16);
+        let (events_tx, _events_rx) = rtrb::RingBuffer::new(16);
+        let mut r = Renderer::new(
+            ring_rx,
+            vocal_rx,
+            marks_rx,
+            events_tx,
+            Arc::clone(&sh),
+            Arc::new(OnceLock::new()),
+        );
+        r.configure(48_000, 2);
+        let cfg_gen = sh.cfg_gen.load(Ordering::Acquire);
+
+        // Segment 1: stems active (2048 samples pushed to both rings).
+        marks_tx
+            .push(Mark {
+                at: 0,
+                vocal_at: 0,
+                flush: true,
+                skip_to: None,
+                vocal_skip_to: 0,
+                cfg_gen,
+                gen_id: 1,
+                ended: None,
+                start: Some(Start {
+                    id: 1,
+                    pos_ns: 0,
+                    announce: true,
+                    speed: Speed::ONE,
+                    has_vocals: true,
+                }),
+            })
+            .unwrap();
+        for _ in 0..2048 {
+            vocal_tx.push(0.30).unwrap();
+            ring_tx.push(0.10).unwrap();
+        }
+        let mut out = vec![0.0f32; 512 * 2];
+        r.render(&mut out); // consumes 1024 samples from both rings
+        assert!((out[out.len() - 1] - 0.40).abs() < 1e-5);
+
+        // Queue a gapless boundary into a non-stem segment (1024 samples to ring only),
+        // then immediately issue a flush before the boundary is reached!
+        marks_tx
+            .push(Mark {
+                at: 2048,
+                vocal_at: 2048,
+                flush: false,
+                skip_to: None,
+                vocal_skip_to: 0,
+                cfg_gen,
+                gen_id: 1,
+                ended: Some(1),
+                start: Some(Start {
+                    id: 2,
+                    pos_ns: 0,
+                    announce: true,
+                    speed: Speed::ONE,
+                    has_vocals: false,
+                }),
+            })
+            .unwrap();
+        for _ in 0..1024 {
+            ring_tx.push(0.25).unwrap();
+        }
+        // Flush at (3072, 2048) -> Segment 3 (single-source, 0.50).
+        marks_tx
+            .push(Mark {
+                at: 3072,
+                vocal_at: 2048,
+                flush: true,
+                skip_to: None,
+                vocal_skip_to: 0,
+                cfg_gen,
+                gen_id: 2,
+                ended: None,
+                start: Some(Start {
+                    id: 3,
+                    pos_ns: 0,
+                    announce: true,
+                    speed: Speed::ONE,
+                    has_vocals: false,
+                }),
+            })
+            .unwrap();
+        for _ in 0..4096 {
+            ring_tx.push(0.50).unwrap();
+        }
+        // Render through fade-out + flush + fade-in.
+        for _ in 0..2 {
+            r.render(&mut out);
+        }
+        assert_eq!(r.applied_gen, 2);
+        assert_eq!(r.vocal_popped, 2048);
+        assert!(!r.has_vocals);
+        assert!((out[out.len() - 1] - 0.50).abs() < 1e-5);
+        assert_eq!(sh.underruns.load(Ordering::Relaxed), 0);
     }
 }

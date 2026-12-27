@@ -389,7 +389,7 @@ impl Shared {
             Err(e) => log::warn!("same audio: dropping old prints: {e}"),
         }
         self.recheck_offers();
-        let mut pacer = Pacer::new(&self.stop);
+        let mut pacer = Pacer::heavy(&self.stop, "same audio");
         // Not tried again in this run (could not be opened).
         let mut skip = HashSet::new();
         while !self.stopped() {

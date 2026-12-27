@@ -34,7 +34,7 @@
 
 use std::collections::{HashMap, VecDeque};
 
-use nikgob_core::model::{EventContext, EventOrigin, TrackId, UnixMs};
+use nikgob_core::model::{EndReason, EventContext, EventOrigin, EventType, TrackId, UnixMs};
 use serde::{Deserialize, Serialize};
 
 use crate::analysis::{DIM, Vector};
@@ -205,6 +205,25 @@ pub fn judge(ended: Ended, position_ms: Option<u32>, duration_ms: Option<u32>, s
 pub fn skip_ended(position_ms: u32, duration_ms: Option<u32>) -> Ended {
     let outro = duration_ms.is_some_and(|d| d > 0 && position_ms as f32 >= APPROVED_SHARE * d as f32);
     if position_ms < crate::taste::EARLY_SKIP_MS && !outro { Ended::Early } else { Ended::Late }
+}
+
+/// Classifies a completed or skipped play event uniformly across taste stats,
+/// history walks, listening modes, and prequential replay.
+pub fn play_ended(kind: EventType, end_reason: Option<EndReason>, position_ms: Option<u32>, duration_ms: Option<u32>) -> Ended {
+    match kind {
+        EventType::Complete => Ended::Complete,
+        EventType::Skip => {
+            if end_reason == Some(EndReason::AppClosed) {
+                Ended::Open
+            } else {
+                match position_ms {
+                    Some(pos) => skip_ended(pos, duration_ms),
+                    None => Ended::Late,
+                }
+            }
+        }
+        _ => Ended::Open,
+    }
 }
 
 /// A start a radio, autoplay or a mix chose (not the user's queue).
@@ -729,6 +748,13 @@ mod tests {
         assert_eq!(skip_ended(17_000, Some(20_000)), Ended::Late);
         assert_eq!(skip_ended(17_000, Some(200_000)), Ended::Early);
         assert_eq!(skip_ended(17_000, None), Ended::Early);
+        assert_eq!(play_ended(EventType::Skip, None, Some(17_000), Some(20_000)), Ended::Late);
+        assert_eq!(play_ended(EventType::Skip, None, Some(8_000), Some(20_000)), Ended::Early);
+        assert_eq!(play_ended(EventType::Skip, None, Some(17_000), Some(200_000)), Ended::Early);
+        assert_eq!(play_ended(EventType::Skip, None, Some(45_000), Some(200_000)), Ended::Late);
+        assert_eq!(play_ended(EventType::Skip, None, None, Some(200_000)), Ended::Late);
+        assert_eq!(play_ended(EventType::Skip, Some(EndReason::AppClosed), Some(5_000), Some(200_000)), Ended::Open);
+        assert_eq!(play_ended(EventType::Complete, None, Some(20_000), Some(20_000)), Ended::Complete);
         assert_eq!(judge(Ended::Early, Some(17_000), Some(20_000), None), Verdict::Approved, "an old label, judged by its share");
         assert_eq!(judge(Ended::Early, Some(12_000), Some(20_000), None), Verdict::Neutral);
         let scrub = |to_ms| Some(Scrub { to_ms, heard_ms: 0, blind: false });

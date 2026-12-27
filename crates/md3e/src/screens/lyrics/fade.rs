@@ -150,9 +150,15 @@ pub(super) const FAR_STRENGTH: f32 = 0.25;
 /// How much of a glyph's opacity goes to its copies at the whole distant
 /// softening (the glyph keeps the rest): gentler than at the edge.
 pub(super) const FAR_SPREAD: f32 = 0.30;
-/// The directions of a softened distant glyph's copies: eight isotropic taps
-/// so curved strokes soften evenly instead of stamping a directional `+`.
-pub(super) const FAR_TAPS: [egui::Vec2; 8] = BLUR_TAPS;
+/// The directions of a softened distant glyph's copies: four diagonal taps
+/// (`±45°`) avoid stamping a directional `+` onto stems and bars while
+/// cutting distant-line glyph overdraw and vertex count nearly in half (5× vs 9×).
+pub(super) const FAR_TAPS: [egui::Vec2; 4] = [
+    vec2(0.7071, 0.7071),
+    vec2(-0.7071, 0.7071),
+    vec2(-0.7071, -0.7071),
+    vec2(0.7071, -0.7071),
+];
 
 /// How a whole line is softened for being far from the current one: how
 /// far (px) its glyphs' copies spread and how much of their opacity goes
@@ -315,6 +321,37 @@ fn spread_copies(
     reach: impl Fn(f32) -> f32,
     share_of: impl Fn(f32) -> f32,
 ) {
+    // The glyph's own share of its opacity and each copy's.
+    let share = |y: f32| {
+        let spread = share_of(y).clamp(0.0, 1.0);
+        (1.0 - spread, spread / taps.len().max(1) as f32)
+    };
+    let whole = glyphs.start == 0 && glyphs.end == mesh.vertices.len();
+    if whole {
+        let base_verts = mesh.vertices.len();
+        let base_indices = (mesh.indices.len() / 3) * 3;
+        mesh.vertices.reserve(base_verts * taps.len());
+        mesh.indices.reserve(base_indices * taps.len());
+        for &dir in taps {
+            let first = mesh.vertices.len() as u32;
+            for idx in 0..base_verts {
+                let v = mesh.vertices[idx];
+                let y = top + v.pos.y;
+                let mut c = v;
+                c.pos += dir * reach(y);
+                c.color = v.color.gamma_multiply(share(y).1);
+                mesh.vertices.push(c);
+            }
+            for idx in 0..base_indices {
+                let i = mesh.indices[idx];
+                mesh.indices.push(first + i);
+            }
+        }
+        for v in &mut mesh.vertices[..base_verts] {
+            v.color = v.color.gamma_multiply(share(top + v.pos.y).0);
+        }
+        return;
+    }
     let tris: Vec<u32> = mesh
         .indices
         .chunks_exact(3)
@@ -323,11 +360,6 @@ fn spread_copies(
         .copied()
         .collect();
     let base: Vec<egui::epaint::Vertex> = mesh.vertices[glyphs.clone()].to_vec();
-    // The glyph's own share of its opacity and each copy's.
-    let share = |y: f32| {
-        let spread = share_of(y).clamp(0.0, 1.0);
-        (1.0 - spread, spread / taps.len().max(1) as f32)
-    };
     for v in &mut mesh.vertices[glyphs.clone()] {
         v.color = v.color.gamma_multiply(share(top + v.pos.y).0);
     }
@@ -364,25 +396,28 @@ pub(super) fn vertex_between(a: &egui::epaint::Vertex, b: &egui::epaint::Vertex,
 pub(super) fn cut_at_edges(mesh: &mut egui::epaint::Mesh, lo: f32, hi: f32) {
     let old = std::mem::take(&mut mesh.vertices);
     let indices = std::mem::take(&mut mesh.indices);
-    // One side of a line at a time: keeps the part of `poly` with
-    // `inside(y)`, `at` the line's height.
-    fn clip(poly: &[egui::epaint::Vertex], at: f32, keep_below: bool) -> Vec<egui::epaint::Vertex> {
+    // Stack-buffered Sutherland-Hodgman clip against a single horizontal line
+    // (clipping a triangle against 2 parallel lines yields at most 5 vertices).
+    fn clip(poly: &[egui::epaint::Vertex], at: f32, keep_below: bool) -> ([egui::epaint::Vertex; 8], usize) {
         let inside = |y: f32| if keep_below { y <= at } else { y >= at };
-        let mut out = Vec::with_capacity(poly.len() + 2);
+        let mut out = [egui::epaint::Vertex::default(); 8];
+        let mut len = 0usize;
         for (k, a) in poly.iter().enumerate() {
             let b = &poly[(k + 1) % poly.len()];
             let (ia, ib) = (inside(a.pos.y), inside(b.pos.y));
-            if ia {
-                out.push(*a);
+            if ia && len < out.len() {
+                out[len] = *a;
+                len += 1;
             }
-            if ia != ib {
+            if ia != ib && len < out.len() {
                 let t = (at - a.pos.y) / (b.pos.y - a.pos.y);
                 let mut v = vertex_between(a, b, t);
                 v.pos.y = at;
-                out.push(v);
+                out[len] = v;
+                len += 1;
             }
         }
-        out
+        (out, len)
     }
     mesh.vertices.reserve(old.len());
     mesh.indices.reserve(indices.len());
@@ -398,13 +433,17 @@ pub(super) fn cut_at_edges(mesh: &mut egui::epaint::Mesh, lo: f32, hi: f32) {
             mesh.indices.extend([first, first + 1, first + 2]);
             continue;
         }
-        let poly = clip(&clip(&tri, lo, false), hi, true);
-        if poly.len() < 3 {
+        let (buf1, n1) = clip(&tri, lo, false);
+        if n1 < 3 {
+            continue;
+        }
+        let (poly, n2) = clip(&buf1[..n1], hi, true);
+        if n2 < 3 {
             continue;
         }
         let first = mesh.vertices.len() as u32;
-        mesh.vertices.extend(poly.iter().copied());
-        for k in 1..poly.len() as u32 - 1 {
+        mesh.vertices.extend_from_slice(&poly[..n2]);
+        for k in 1..n2 as u32 - 1 {
             mesh.indices.extend([first, first + k, first + k + 1]);
         }
     }
@@ -430,21 +469,133 @@ pub(super) fn fade_galley(painter: &egui::Painter, pos: egui::Pos2, g: &Arc<Gall
     fade_galley_with(painter, pos, g, color, fade, Haze::NONE);
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FadeCacheKey {
+    color: Color32,
+    haze_reach_q: u16,
+    haze_spread_q: u16,
+    /// `None` when completely clear of both fade bands (scroll-invariant!),
+    /// `Some(...)` when touching a fade band (quantized to 0.25 physical px).
+    band: Option<(i32, u32, u32, u32, u32, u32)>,
+}
+
+struct FadeCacheEntry {
+    src: Arc<Galley>,
+    key: FadeCacheKey,
+    out: Arc<Galley>,
+    used_pass: u64,
+}
+
+struct FadeCache {
+    atlas_gen: u64,
+    pass: u64,
+    entries: Vec<FadeCacheEntry>,
+}
+
+impl Default for FadeCache {
+    fn default() -> Self {
+        Self {
+            atlas_gen: 0,
+            pass: u64::MAX,
+            entries: Vec::new(),
+        }
+    }
+}
+
+const FADE_CACHE_MAX: usize = 40;
+
+fn cached_faded(
+    painter: &egui::Painter,
+    pos: egui::Pos2,
+    g: &Arc<Galley>,
+    color: Color32,
+    fade: Fade,
+    haze: Haze,
+    clear_middle: bool,
+) -> Arc<Galley> {
+    let ctx = painter.ctx();
+    let pass = ctx.cumulative_pass_nr();
+    let ppp = painter.pixels_per_point().max(0.5);
+    let key = FadeCacheKey {
+        color,
+        haze_reach_q: (haze.reach * 50.0).round().clamp(0.0, f32::from(u16::MAX)) as u16,
+        haze_spread_q: (haze.spread * 200.0).round().clamp(0.0, f32::from(u16::MAX)) as u16,
+        band: (!clear_middle).then(|| {
+            (
+                (pos.y * ppp * 4.0).round() as i32,
+                fade.top.to_bits(),
+                fade.bottom.to_bits(),
+                fade.band.to_bits(),
+                fade.gamma.to_bits(),
+                fade.blur.to_bits(),
+            )
+        }),
+    };
+    let cache_id = egui::Id::new("md3e-lyrics-fade-cache");
+    let cache = ctx
+        .data(|d| d.get_temp::<Arc<std::sync::Mutex<FadeCache>>>(cache_id))
+        .unwrap_or_else(|| {
+            ctx.data_mut(|d| {
+                d.get_temp_mut_or_default::<Arc<std::sync::Mutex<FadeCache>>>(cache_id)
+                    .clone()
+            })
+        });
+    {
+        let mut c = cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if c.pass != pass {
+            c.pass = pass;
+            let atlas_gen = ctx.fonts(|f| f.font_atlas_generation());
+            if c.atlas_gen != atlas_gen {
+                c.entries.clear();
+                c.atlas_gen = atlas_gen;
+            }
+        }
+        if let Some(entry) = c
+            .entries
+            .iter_mut()
+            .find(|e| e.key == key && Arc::ptr_eq(&e.src, g))
+        {
+            entry.used_pass = pass;
+            return Arc::clone(&entry.out);
+        }
+    }
+    let out = faded_with(g, pos, Some(color), fade, haze);
+    let mut c = cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if c.entries.len() >= FADE_CACHE_MAX
+        && let Some((oldest, _)) = c.entries.iter().enumerate().min_by_key(|(_, e)| e.used_pass)
+    {
+        c.entries.swap_remove(oldest);
+    }
+    c.entries.push(FadeCacheEntry {
+        src: Arc::clone(g),
+        key,
+        out: Arc::clone(&out),
+        used_pass: pass,
+    });
+    out
+}
+
 /// [`fade_galley`] with the whole line softened by `haze` (a line far
 /// from the current one, [`Haze::far`]).
 pub(super) fn fade_galley_with(painter: &egui::Painter, pos: egui::Pos2, g: &Arc<Galley>, color: Color32, fade: Option<Fade>, haze: Haze) {
     if color.a() == 0 {
         return;
     }
-    let (pos, g) = afloat(painter, pos, g);
-    match through_with(&g, pos, Some(color), fade, haze) {
-        Some(g) => {
-            painter.galley(pos, g, color);
-        }
-        None => {
-            painter.galley_with_override_text_color(pos, g, color);
-        }
+    let Some(f) = fade else {
+        let (pos, g) = afloat(painter, pos, g);
+        painter.galley_with_override_text_color(pos, g, color);
+        return;
+    };
+    let ink = g.mesh_bounds.translate(pos.to_vec2());
+    if !haze.on() && f.clear(ink.top(), ink.bottom()) {
+        let (pos, g) = afloat(painter, pos, g);
+        painter.galley_with_override_text_color(pos, g, color);
+        return;
     }
+    let clear_middle = f.clear(ink.top() - haze.reach, ink.bottom() + haze.reach);
+    let faded = cached_faded(painter, pos, g, color, f, haze, clear_middle);
+    let (pos, draw_g) = afloat(painter, pos, &faded);
+    painter.galley(pos, draw_g, color);
 }
 
 /// `g` to be drawn at `pos` exactly, between whole pixels too: the renderer

@@ -14,7 +14,7 @@ use nikgob_core::streaming::StreamService;
 use nikgob_runtime::{NullPlayback, Playback, Runtime, RuntimeConfig, RuntimeHandle, RuntimeOptions, StreamSchedule};
 use nikgob_view::{Command, MeshKind, Prefs, ViewState};
 
-use crate::bridge::{MediaNotice, NoticeTracker, RuntimeDispatch, SystemBridge};
+use crate::bridge::{MediaNotice, NoticeTracker, PlayerSnapshot, RuntimeDispatch, SystemBridge};
 
 pub use nikgob_mesh::SocketBinder;
 
@@ -47,9 +47,10 @@ pub type LibrarySeed = Box<dyn FnOnce(&nikgob_library::Library, &Path) + Send>;
 
 /// How a phone player is configured to start.
 pub struct PhoneConfig {
-    /// Private data directory (`library.sqlite`, `prefs.json`, `settings.toml`,
-    /// stream & cover caches, mesh keys).
+    /// Persistent data directory for the library, preferences, service accounts and mesh keys.
     pub data_dir: PathBuf,
+    /// Cache directory. Defaults to `<data_dir>/cache`.
+    pub cache_dir: Option<PathBuf>,
     /// Where local music files live; defaults to `<data_dir>/Music`.
     pub music_dir: Option<PathBuf>,
     /// Friendly name shown to the owner's other devices on the mesh
@@ -83,6 +84,7 @@ impl PhoneConfig {
     pub fn new(data_dir: PathBuf) -> Self {
         Self {
             data_dir,
+            cache_dir: None,
             music_dir: None,
             device_name: None,
             enable_mesh: true,
@@ -100,6 +102,7 @@ impl PhoneConfig {
 
 struct Paths {
     data: PathBuf,
+    cache: PathBuf,
     db: PathBuf,
     prefs: PathBuf,
     settings: PathBuf,
@@ -108,13 +111,17 @@ struct Paths {
 }
 
 impl Paths {
-    fn of(data: PathBuf, music_override: Option<PathBuf>) -> Self {
+    fn of(data: PathBuf, cache_override: Option<PathBuf>, music_override: Option<PathBuf>) -> Self {
+        let cache = cache_override
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| data.join("cache"));
         let music = music_override.unwrap_or_else(|| data.join("Music"));
         Self {
             db: data.join("library.sqlite"),
             prefs: data.join("prefs.json"),
             settings: data.join("settings.toml"),
-            covers_cache: data.join("cache").join("covers"),
+            covers_cache: cache.join("covers"),
+            cache,
             music,
             data,
         }
@@ -124,8 +131,9 @@ impl Paths {
 struct HandleDispatch(RuntimeHandle);
 
 impl RuntimeDispatch for HandleDispatch {
-    fn snapshot(&self) -> ViewState {
-        self.0.state().clone()
+    fn snapshot(&self) -> PlayerSnapshot {
+        let state = self.0.state();
+        PlayerSnapshot::from_view(&state)
     }
 
     fn send_all(&self, commands: Vec<Command>) {
@@ -200,9 +208,12 @@ pub struct PhoneHost {
 impl PhoneHost {
     pub fn start(mut cfg: PhoneConfig) -> Result<Self, String> {
         let _ = rustls::crypto::ring::default_provider().install_default();
-        let paths = Paths::of(cfg.data_dir, cfg.music_dir);
-        for dir in [&paths.data, &paths.music] {
+        let paths = Paths::of(cfg.data_dir, cfg.cache_dir, cfg.music_dir);
+        for dir in [&paths.data, &paths.cache, &paths.music] {
             std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        }
+        if paths.cache != paths.data.join("cache") {
+            migrate_legacy_caches(&paths.data, &paths.cache);
         }
         log::info!("phone data in {}", paths.data.display());
 
@@ -232,6 +243,7 @@ impl PhoneHost {
         let streams = cfg.streams.unwrap_or_else(|| {
             real_streams_with(
                 &paths.data,
+                &paths.cache,
                 settings.streaming.spotify_client_id.clone(),
                 cfg.spotify_browser,
             )
@@ -299,6 +311,8 @@ impl PhoneHost {
                 // Mobile downloads directly from Spotify/YouTube streams without
                 // FLAC/Qobuz/Tidal/Soulseek/Torrent acquisition or local masters.
                 stream_only_downloads: true,
+                data_dir: Some(paths.data.clone()),
+                cache_dir: Some(paths.cache.clone()),
                 log_dir: Some(paths.data.join("logs")),
                 ..RuntimeOptions::default()
             },
@@ -414,10 +428,24 @@ impl PhoneHost {
         }
     }
 
+    /// Releases transient UI, library and thread-local allocations after an
+    /// Android memory trim notification.
+    pub fn trim_memory(&self, ctx: Option<&egui::Context>) {
+        if let Some(ctx) = ctx {
+            nikgob_md3e::covers::trim_to_current(ctx);
+            for loader in ctx.loaders().bytes.lock().iter() {
+                loader.forget_all();
+            }
+        }
+        self.library.shrink_memory();
+        nikgob_runtime::release_thread_memory();
+    }
+
     /// Detaches the UI context when a surface is destroyed while background
     /// playback stays alive.
     pub fn detach_ui(&self) {
-        *self.window.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        let prev_ctx = self.window.lock().unwrap_or_else(PoisonError::into_inner).take();
+        self.trim_memory(prev_ctx.as_ref());
         if let Some(m) = self.mesh.lock().unwrap_or_else(PoisonError::into_inner).as_ref() {
             m.set_backgrounded(true);
         }
@@ -557,23 +585,21 @@ fn spawn_notice_watcher(
                     let force = std::mem::take(&mut g.force);
                     (g.sink.clone(), force)
                 };
-                {
-                    let s = handle.state();
-                    let blocked = covers_offline_for(disabled, &s);
-                    let was_blocked = covers_offline.swap(blocked, Ordering::AcqRel);
-                    if was_blocked && !blocked {
-                        repaint();
-                    }
+                let (blocked, snapshot) = {
+                    let state = handle.state();
+                    let blocked = covers_offline_for(disabled, &state);
+                    let snapshot = sink.as_ref().map(|_| MediaNotice::capture(&state));
+                    (blocked, snapshot)
+                };
+                let was_blocked = covers_offline.swap(blocked, Ordering::AcqRel);
+                if was_blocked && !blocked {
+                    repaint();
                 }
-                let Some(sink) = sink else { continue };
+                let (Some(sink), Some(snapshot)) = (sink, snapshot) else { continue };
                 if force {
                     tracker.invalidate();
                 }
-                let maybe_notice = {
-                    let state = handle.state();
-                    tracker.update(&state, Instant::now())
-                };
-                if let Some(notice) = maybe_notice {
+                if let Some(notice) = tracker.update_snapshot(snapshot, Instant::now()) {
                     sink(&notice);
                 }
             }
@@ -589,13 +615,13 @@ fn cover_texture_budget() -> usize {
 fn cover_texture_budget_for_ram(ram_bytes: u64) -> usize {
     const GIB: u64 = 1u64 << 30;
     if ram_bytes >= 7 * GIB {
-        320 << 20
-    } else if ram_bytes >= 5 * GIB {
-        224 << 20
-    } else if ram_bytes >= 3 * GIB {
-        128 << 20
-    } else {
         96 << 20
+    } else if ram_bytes >= 5 * GIB {
+        80 << 20
+    } else if ram_bytes >= 3 * GIB {
+        64 << 20
+    } else {
+        48 << 20
     }
 }
 
@@ -613,13 +639,39 @@ fn total_ram_bytes() -> u64 {
     4u64 << 30
 }
 
+fn move_or_remove_dir(src: &Path, dst: &Path) {
+    if src == dst || !src.exists() {
+        return;
+    }
+    if !dst.exists() {
+        if let Some(parent) = dst.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if std::fs::rename(src, dst).is_ok() {
+            return;
+        }
+    }
+    let _ = std::fs::remove_dir_all(src);
+}
+
+fn migrate_legacy_caches(data_dir: &Path, cache_dir: &Path) {
+    let legacy_cache = data_dir.join("cache");
+    for name in ["covers", "streams", "stems", "remote"] {
+        move_or_remove_dir(&legacy_cache.join(name), &cache_dir.join(name));
+    }
+    move_or_remove_dir(&data_dir.join("updates"), &cache_dir.join("updates"));
+    let _ = std::fs::remove_dir_all(data_dir.join("tmp").join("cue"));
+    let _ = std::fs::remove_dir(data_dir.join("tmp"));
+    let _ = std::fs::remove_dir(legacy_cache);
+}
+
 fn read_prefs(path: &Path) -> Prefs {
-    let Ok(bytes) = std::fs::read(path) else { return Prefs::first_start() };
+    let Ok(bytes) = std::fs::read(path) else { return Prefs::first_start_mobile() };
     serde_json::from_slice::<serde_json::Value>(&bytes)
         .and_then(Prefs::from_json_lenient)
         .unwrap_or_else(|e| {
             log::warn!("{}: {e}; using first-start prefs", path.display());
-            Prefs::first_start()
+            Prefs::first_start_mobile()
         })
 }
 
@@ -661,7 +713,7 @@ fn import_setup(
     cfg.opus_bitrate_kbps = prefs.opus_bitrate;
     cfg.skip_masters = true;
     cfg.stream_downloads_permanent = true;
-    cfg.work_dir = paths.data.join("tmp").join("cue");
+    cfg.work_dir = paths.cache.join("tmp").join("cue");
     cfg.fetch_lyrics = !offline;
     cfg.fetch_cover_online = !offline;
     nikgob_runtime::ImportSetup {
@@ -676,17 +728,18 @@ fn import_setup(
 
 /// Real streaming services for the phone, without desktop capture players.
 pub fn real_streams(data: &Path) -> Vec<Arc<dyn StreamService>> {
-    real_streams_with(data, None, None)
+    real_streams_with(data, &data.join("cache"), None, None)
 }
 
 fn real_streams_with(
     data: &Path,
+    cache_root: &Path,
     spotify_client_id: Option<String>,
     spotify_browser: Option<fn(&str) -> bool>,
 ) -> Vec<Arc<dyn StreamService>> {
     let _ = rustls::crypto::ring::default_provider().install_default();
     let mut out: Vec<Arc<dyn StreamService>> = Vec::new();
-    let cache = data.join("cache").join("streams");
+    let cache = cache_root.join("streams");
     match nikgob_youtube::Youtube::new(nikgob_youtube::YoutubeConfig::new(data.join("youtube"))) {
         Ok(yt) => {
             let yt = yt.with_audio_cache(cache.join("youtube"));
@@ -723,7 +776,7 @@ mod tests {
     #[test]
     fn phone_streams_include_all_services_without_warming_youtube() {
         let dir = tempfile::tempdir().unwrap();
-        let services = real_streams_with(dir.path(), None, Some(|_| false));
+        let services = real_streams_with(dir.path(), &dir.path().join("cache"), None, Some(|_| false));
         assert_eq!(services.len(), Service::ALL.len());
         for service in Service::ALL {
             assert!(services.iter().any(|s| s.service() == *service));
@@ -862,12 +915,79 @@ mod tests {
     }
 
     #[test]
+    fn migrate_legacy_caches_moves_only_disposable_data() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let cache = dir.path().join("external-cache");
+        let legacy = ["cache/covers", "cache/streams", "cache/stems", "cache/remote", "updates"];
+        let persistent = [
+            "library.sqlite", "prefs.json", "settings.toml", "Music/track", "logs/player.log",
+            "mesh/keys", "youtube/session", "spotify/session", "soundcloud/session",
+        ];
+        for name in legacy.into_iter().chain(["tmp/cue"]) {
+            std::fs::create_dir_all(data.join(name)).unwrap();
+            std::fs::write(data.join(name).join("item"), name).unwrap();
+        }
+        for name in persistent {
+            let path = data.join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, name).unwrap();
+        }
+
+        migrate_legacy_caches(&data, &cache);
+
+        for name in legacy {
+            let dest = cache.join(name.strip_prefix("cache/").unwrap_or(name));
+            assert_eq!(std::fs::read_to_string(dest.join("item")).unwrap(), name);
+        }
+        assert!(!data.join("cache").exists());
+        assert!(!data.join("updates").exists());
+        assert!(!data.join("tmp").exists());
+        assert!(!cache.join("tmp/cue").exists());
+        for name in persistent {
+            assert_eq!(std::fs::read_to_string(data.join(name)).unwrap(), name);
+        }
+    }
+
+    #[test]
+    fn migrate_legacy_caches_removes_sources_when_destination_exists() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let cache = dir.path().join("external-cache");
+        std::fs::create_dir_all(data.join("cache").join("covers")).unwrap();
+        std::fs::write(data.join("cache").join("covers").join("old.img"), b"old").unwrap();
+        std::fs::create_dir_all(cache.join("covers")).unwrap();
+        std::fs::write(cache.join("covers").join("new.img"), b"new").unwrap();
+        std::fs::write(data.join("cache/keep"), b"keep").unwrap();
+        std::fs::create_dir_all(data.join("tmp/keep")).unwrap();
+
+        migrate_legacy_caches(&data, &cache);
+
+        assert!(!data.join("cache").join("covers").exists());
+        assert!(cache.join("covers").join("new.img").is_file());
+        assert!(!cache.join("covers").join("old.img").exists());
+        assert!(data.join("cache/keep").is_file());
+        assert!(data.join("tmp/keep").is_dir());
+    }
+
+    #[test]
+    fn missing_or_invalid_prefs_use_mobile_first_start_cache_size() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(read_prefs(&dir.path().join("missing.json")).stream_cache_mb, 250);
+        let path = dir.path().join("prefs.json");
+        std::fs::write(&path, b"not json").unwrap();
+        assert_eq!(read_prefs(&path).stream_cache_mb, 250);
+        std::fs::write(&path, br#"{"stream_cache_mb":640}"#).unwrap();
+        assert_eq!(read_prefs(&path).stream_cache_mb, 640);
+    }
+
+    #[test]
     fn cover_texture_budget_scales_with_device_ram() {
         const GIB: u64 = 1u64 << 30;
-        assert_eq!(cover_texture_budget_for_ram(2 * GIB), 96 << 20);
-        assert_eq!(cover_texture_budget_for_ram(4 * GIB), 128 << 20);
-        assert_eq!(cover_texture_budget_for_ram(6 * GIB), 224 << 20);
-        assert_eq!(cover_texture_budget_for_ram(8 * GIB), 320 << 20);
+        assert_eq!(cover_texture_budget_for_ram(3 * GIB - 1), 48 << 20);
+        assert_eq!(cover_texture_budget_for_ram(3 * GIB), 64 << 20);
+        assert_eq!(cover_texture_budget_for_ram(5 * GIB), 80 << 20);
+        assert_eq!(cover_texture_budget_for_ram(7 * GIB), 96 << 20);
     }
 
     #[test]

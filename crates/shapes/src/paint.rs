@@ -192,8 +192,12 @@ impl TexMap {
 }
 
 /// Builds a (feathered) triangle mesh filling the closed polygon `path`.
+///
+/// Uses an O(N) verified centroid triangle fan for star-convex polygons (all
+/// standard MD3E shapes and their morph intermediates), falling back to
+/// reflex-accelerated ear-clipping for arbitrary concave outlines.
 fn build_mesh(
-    path: &[Pos2],
+    mut pts: Vec<Pos2>,
     color: Color32,
     texture: Option<(TextureId, TexMap)>,
     feather: f32,
@@ -203,13 +207,16 @@ fn build_mesh(
         None => Mesh::default(),
     };
 
-    // Dedupe consecutive points so edge normals are well defined.
-    let mut pts: Vec<Pos2> = Vec::with_capacity(path.len());
-    for &p in path {
-        if pts.last().is_none_or(|l| l.distance_sq(p) > 1e-10) {
-            pts.push(p);
+    // Dedupe consecutive points in-place so edge normals are well defined.
+    let mut write = 0usize;
+    for read in 0..pts.len() {
+        let p = pts[read];
+        if write == 0 || pts[write - 1].distance_sq(p) > 1e-10 {
+            pts[write] = p;
+            write += 1;
         }
     }
+    pts.truncate(write);
     while pts.len() > 1 && pts[0].distance_sq(pts[pts.len() - 1]) <= 1e-10 {
         pts.pop();
     }
@@ -218,8 +225,24 @@ fn build_mesh(
         return mesh;
     }
 
-    let raw: Vec<[f32; 2]> = pts.iter().map(|p| [p.x, p.y]).collect();
-    let tris = triangulate(&raw);
+    // Signed double area and area-weighted centroid in one O(N) pass.
+    let (mut area2, mut cx_acc, mut cy_acc) = (0.0_f64, 0.0_f64, 0.0_f64);
+    for i in 0..n {
+        let a = pts[i];
+        let b = pts[(i + 1) % n];
+        let (ax, ay, bx, by) = (f64::from(a.x), f64::from(a.y), f64::from(b.x), f64::from(b.y));
+        let cr = ax * by - bx * ay;
+        area2 += cr;
+        cx_acc += (ax + bx) * cr;
+        cy_acc += (ay + by) * cr;
+    }
+    let sign = if area2 >= 0.0 { 1.0_f64 } else { -1.0_f64 };
+    let center = if area2.abs() > 1e-9 {
+        let inv = 1.0 / (3.0 * area2);
+        Some(pos2((cx_acc * inv) as f32, (cy_acc * inv) as f32))
+    } else {
+        None
+    };
 
     let uv_of = |p: Pos2| texture.map_or(WHITE_UV, |(_, t)| t.uv_at(p));
     let push = |mesh: &mut Mesh, pos: Pos2, color: Color32| {
@@ -231,19 +254,12 @@ fn build_mesh(
     };
 
     if feather <= 0.0 {
-        mesh.reserve_vertices(n);
+        mesh.reserve_vertices(n + 1);
         for &p in &pts {
             push(&mut mesh, p, color);
         }
     } else {
-        // Orientation decides which side the outward normal is on.
-        let area: f32 = (0..n)
-            .map(|i| {
-                let (a, b) = (pts[i], pts[(i + 1) % n]);
-                a.x * b.y - b.x * a.y
-            })
-            .sum();
-        let outward = if area >= 0.0 { 1.0 } else { -1.0 };
+        let outward = if area2 >= 0.0 { 1.0_f32 } else { -1.0_f32 };
         let edge_normal = |a: Pos2, b: Pos2| {
             let d = b - a;
             let len = d.length();
@@ -254,33 +270,65 @@ fn build_mesh(
             }
         };
         let half = feather * 0.5;
-        mesh.reserve_vertices(n * 2);
-        let mut outer = Vec::with_capacity(n);
+        mesh.reserve_vertices(n * 2 + 1);
+        let p0 = pts[0];
+        let mut prev_n = edge_normal(pts[n - 1], p0);
         for i in 0..n {
-            let n0 = edge_normal(pts[(i + n - 1) % n], pts[i]);
-            let n1 = edge_normal(pts[i], pts[(i + 1) % n]);
-            let m = n0 + n1;
+            let curr = pts[i];
+            let next = if i + 1 < n { pts[i + 1] } else { p0 };
+            let next_n = edge_normal(curr, next);
+            let m = prev_n + next_n;
+            prev_n = next_n;
             // Miter offset: moves both adjacent edges by 1 unit (length clamped for spikes).
             let offset = m * (2.0 / m.length_sq().max(0.25));
-            push(&mut mesh, pts[i] - offset * half, color);
-            outer.push(pts[i] + offset * half);
+            push(&mut mesh, curr - offset * half, color);
+            // Reuse `pts[i]` in-place for the outer fringe to avoid allocating a second Vec.
+            pts[i] = curr + offset * half;
         }
-        for p in outer {
+        for &p in &pts {
             push(&mut mesh, p, Color32::TRANSPARENT);
         }
     }
 
-    mesh.reserve_triangles(tris.len() + if feather > 0.0 { n * 2 } else { 0 });
-    // Winding is irrelevant to egui's tessellator (no culling).
-    for [a, b, c] in tris {
-        mesh.add_triangle(a, b, c);
+    // Verify strict star-convexity on the actual inner ring `mesh.vertices[0..n]`.
+    let star_center = center.filter(|c| {
+        if !c.x.is_finite() || !c.y.is_finite() {
+            return false;
+        }
+        let (cx, cy) = (f64::from(c.x), f64::from(c.y));
+        (0..n).all(|i| {
+            let a = mesh.vertices[i].pos;
+            let b = mesh.vertices[(i + 1) % n].pos;
+            let cr = (f64::from(a.x) - cx) * (f64::from(b.y) - cy)
+                - (f64::from(a.y) - cy) * (f64::from(b.x) - cx);
+            sign * cr > 1e-6
+        })
+    });
+
+    if let Some(c) = star_center {
+        let center_idx = mesh.vertices.len() as u32;
+        push(&mut mesh, c, color);
+        mesh.reserve_triangles(n + if feather > 0.0 { n * 2 } else { 0 });
+        let n_u32 = n as u32;
+        for i in 0..n_u32 {
+            let j = (i + 1) % n_u32;
+            mesh.add_triangle(center_idx, i, j);
+        }
+    } else {
+        let raw: Vec<[f32; 2]> = mesh.vertices[..n].iter().map(|v| [v.pos.x, v.pos.y]).collect();
+        let tris = triangulate(&raw);
+        mesh.reserve_triangles(tris.len() + if feather > 0.0 { n * 2 } else { 0 });
+        for [a, b, c] in tris {
+            mesh.add_triangle(a, b, c);
+        }
     }
+
     if feather > 0.0 {
-        let n = n as u32;
-        for i in 0..n {
-            let j = (i + 1) % n;
-            mesh.add_triangle(i, j, n + j);
-            mesh.add_triangle(i, n + j, n + i);
+        let n_u32 = n as u32;
+        for i in 0..n_u32 {
+            let j = (i + 1) % n_u32;
+            mesh.add_triangle(i, j, n_u32 + j);
+            mesh.add_triangle(i, n_u32 + j, n_u32 + i);
         }
     }
     mesh
@@ -714,7 +762,7 @@ pub fn fill_mesh(
         };
     }
     let path = shape_path(cubics, rect, rotation, options.tolerance);
-    build_mesh(&path, color, None, options.feather)
+    build_mesh(path, color, None, options.feather)
 }
 
 /// Mesh filling the outline with a texture. The texture is mapped onto `rect` axis-aligned
@@ -741,7 +789,7 @@ pub fn texture_mesh(
     let path = shape_path(cubics, rect, rotation, options.tolerance);
     let tex_rect = cover_bounds(rect, &path);
     build_mesh(
-        &path,
+        path,
         tint,
         Some((texture_id, TexMap { rect: tex_rect, uv })),
         options.feather,
@@ -886,6 +934,40 @@ mod uv_tests {
                     "centred {shape:?} vertex UV outside [0,1]: {:?}",
                     v.uv
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn dynamic_morphed_meshes_match_polygon_area_without_flipped_triangles() {
+        use crate::Morph;
+        use crate::triangulate::signed_area2;
+        let rect = Rect::from_min_size(pos2(0.0, 0.0), egui::vec2(200.0, 200.0));
+        let opts = FillOptions { tolerance: 0.2, feather: 0.0 };
+        for (a, b) in [
+            (MaterialShape::Cookie9Sided, MaterialShape::Sunny),
+            (MaterialShape::Clover8Leaf, MaterialShape::Burst),
+            (MaterialShape::Heart, MaterialShape::Ghostish),
+            (MaterialShape::Arch, MaterialShape::SemiCircle),
+        ] {
+            let morph = Morph::new(a.polygon(), b.polygon());
+            for progress in [0.25_f32, 0.5, 0.75] {
+                let cubics = morph.as_cubics(progress);
+                let path = shape_path(&cubics, rect, 0.3, opts.tolerance);
+                let raw: Vec<[f32; 2]> = path.iter().map(|p| [p.x, p.y]).collect();
+                let want = signed_area2(&raw).abs() / 2.0;
+                let mesh = fill_mesh(&cubics, rect, 0.3, Color32::WHITE, &opts);
+                assert!(mesh.is_valid(), "{a:?}->{b:?}@{progress}");
+                let mut got = 0.0_f64;
+                let mut signed = 0.0_f64;
+                for t in mesh.indices.chunks_exact(3) {
+                    let [va, vb, vc] = [t[0], t[1], t[2]].map(|i| mesh.vertices[i as usize].pos);
+                    let cr = f64::from((vb.x - va.x) * (vc.y - va.y) - (vb.y - va.y) * (vc.x - va.x)) / 2.0;
+                    got += cr.abs();
+                    signed += cr;
+                }
+                assert!((got - want).abs() / want.max(1.0) < 1e-3, "{a:?}->{b:?}@{progress}: {got} vs {want}");
+                assert!((signed.abs() - got).abs() / want.max(1.0) < 1e-3, "{a:?}->{b:?}@{progress}: flipped");
             }
         }
     }

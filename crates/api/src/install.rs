@@ -82,7 +82,19 @@ fn content_type(file: &str) -> &'static str {
 }
 
 /// `GET /install/{file}?k=<key>`.
-pub(crate) async fn serve(State(_sh): State<Arc<Shared>>, Path(file): Path<String>, Query(q): Query<KeyQuery>, headers: HeaderMap) -> Response {
+pub(crate) async fn serve(
+    State(sh): State<Arc<Shared>>,
+    Path(file): Path<String>,
+    Query(q): Query<KeyQuery>,
+    peer: Option<axum::extract::Extension<axum::extract::ConnectInfo<std::net::SocketAddr>>>,
+    headers: HeaderMap,
+) -> Response {
+    let peer_key = peer
+        .map(|axum::extract::Extension(axum::extract::ConnectInfo(addr))| addr.ip().to_canonical().to_string())
+        .unwrap_or_else(|| "install".to_owned());
+    if !sh.install_limiter.allow(&peer_key, std::time::Instant::now()) {
+        return ApiError::rate_limited().into_response();
+    }
     let check = CHECK.read().unwrap_or_else(PoisonError::into_inner).clone();
     if !key_ok(check.as_ref(), &q.k) {
         return not_found();

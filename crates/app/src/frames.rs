@@ -31,6 +31,7 @@ pub struct Frames {
     slow_ms: f32,
     /// What asked for the frame under way.
     why: String,
+    _prof: nikgob_md3e::prof::ProfGuard,
 }
 
 struct Row {
@@ -51,7 +52,7 @@ struct Row {
 impl Frames {
     pub fn from_env() -> Option<Self> {
         let path = std::env::var_os("NIKGOB_FRAMES")?;
-        nikgob_md3e::prof::enable();
+        let prof = nikgob_md3e::prof::guard();
         Some(Self {
             path: path.into(),
             started: Instant::now(),
@@ -60,6 +61,7 @@ impl Frames {
             rows: Vec::new(),
             slow_ms: std::env::var("NIKGOB_FRAMES_SLOW_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(SLOW_MS),
             why: String::new(),
+            _prof: prof,
         })
     }
 

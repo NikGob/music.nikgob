@@ -649,4 +649,3 @@ fn paint_top_feather(painter: &egui::Painter, band: Rect, surface: egui::Color32
     }
     painter.add(egui::Shape::mesh(mesh));
 }
-

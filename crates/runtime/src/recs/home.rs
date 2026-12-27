@@ -639,22 +639,46 @@ pub(crate) struct RecsFill {
     card: bool,
 }
 
+/// Old recommendation vectors swapped out of [`v::HomeView`] so they can be
+/// dropped outside the `ViewState` write lock.
+pub(crate) struct ReplacedRecs {
+    _hero: Option<v::MixCard>,
+    _daylist: Option<v::MixCard>,
+    _tiles: Vec<v::MixCard>,
+    _moods: Vec<v::MixCard>,
+    _style_mixes: Vec<v::MixCard>,
+    _mix: Vec<v::TrackRow>,
+    _discover: Vec<v::StreamTrackRow>,
+    _new_releases: Vec<v::StreamAlbumCard>,
+    _lanes: Vec<v::LaneCard>,
+    _blend_profiles: Vec<v::BlendProfile>,
+}
+
 impl RecsFill {
     /// Fills the recommendation fields of `home` (and drops what «Только
     /// скачанное», the rows' doubles and the card at the top leave out).
     pub(crate) fn apply(self, home: &mut v::HomeView) {
-        home.hero = self.hero;
-        home.daylist = self.daylist;
-        home.tiles = self.tiles;
-        home.moods = self.moods;
-        home.style_mixes = self.style_mixes;
-        if let Some(mix) = self.mix {
-            home.mix = mix;
-        }
-        home.discover = self.discover;
-        home.new_releases = self.new_releases;
-        home.lanes = self.lanes;
-        home.blend_profiles = self.blend_profiles;
+        let _ = self.apply_swapping(home);
+    }
+
+    /// Like [`Self::apply`], returning the replaced heap collections so the
+    /// caller can drop them after releasing `ViewState::write()`.
+    pub(crate) fn apply_swapping(self, home: &mut v::HomeView) -> ReplacedRecs {
+        let old = ReplacedRecs {
+            _hero: std::mem::replace(&mut home.hero, self.hero),
+            _daylist: std::mem::replace(&mut home.daylist, self.daylist),
+            _tiles: std::mem::replace(&mut home.tiles, self.tiles),
+            _moods: std::mem::replace(&mut home.moods, self.moods),
+            _style_mixes: std::mem::replace(&mut home.style_mixes, self.style_mixes),
+            _mix: match self.mix {
+                Some(mix) => std::mem::replace(&mut home.mix, mix),
+                None => Vec::new(),
+            },
+            _discover: std::mem::replace(&mut home.discover, self.discover),
+            _new_releases: std::mem::replace(&mut home.new_releases, self.new_releases),
+            _lanes: std::mem::replace(&mut home.lanes, self.lanes),
+            _blend_profiles: std::mem::replace(&mut home.blend_profiles, self.blend_profiles),
+        };
         home.history |= self.history;
         if self.local_only {
             only_downloaded(home, self.local_playlists.as_ref());
@@ -663,6 +687,7 @@ impl RecsFill {
         if self.card {
             card_first(home, self.locale);
         }
+        old
     }
 }
 
@@ -926,5 +951,51 @@ mod tests {
         assert!(matches!(&home.shortcuts[0], v::Shortcut::Playlist(p, _) if p.id == v::LIKED_PLAYLIST));
         assert!(matches!(&home.shortcuts[1], v::Shortcut::Playlist(p, _) if p.id == p_local.id));
         assert!(matches!(&home.shortcuts[2], v::Shortcut::Artist(a) if a.name == "LocalArtist"));
+    }
+
+    #[test]
+    fn world_release_title_handles_case_expanding_unicode() {
+        // Exercise `short_album` + trailing ASCII suffix trimming inside
+        // `card_first` on Turkish 'İ' and German 'ẞ' (case-expanding UTF-8).
+        let remote = RemoteId::new(nikgob_core::streaming::Service::Youtube, "alb-tr");
+        let mut home = v::HomeView {
+            worlds: vec![v::World {
+                key: "i\u{307}stanbul".into(),
+                title: "İstanbul".into(),
+                kind: v::WorldKind::Soundtrack,
+                release: None,
+                cover: None,
+                cover_hd: None,
+                kicker: String::new(),
+                facts: String::new(),
+                heard: 0,
+                total: 0,
+                start: v::WorldStart::default(),
+                playing: false,
+                primary: Vec::new(),
+                primary_tip: String::new(),
+                shuffled: Vec::new(),
+                albums: Vec::new(),
+                cards: Vec::new(),
+            }],
+            new_releases: vec![v::StreamAlbumCard {
+                remote: remote.clone(),
+                title: "İstanbul Straße LIVE RECORDING CD".into(),
+                artist: "Composer".into(),
+                artists: v::StreamArtistLinks::default(),
+                year: Some(2026),
+                release_type: nikgob_core::model::ReleaseType::Album,
+                cover_url: None,
+                total_tracks: None,
+                release: None,
+                have: v::AlbumHave::default(),
+            }],
+            ..v::HomeView::default()
+        };
+        card_first(&mut home, Locale::Ru);
+        let card = home.worlds[0].cards.iter().find(|c| matches!(&c.go, v::WorldGo::Stream(r) if *r == remote));
+        if let Some(c) = card {
+            assert!(!c.title.ends_with("LIVE RECORDING CD"), "unexpected suffix: {}", c.title);
+        }
     }
 }

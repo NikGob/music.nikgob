@@ -53,14 +53,14 @@ rustdoc-args = [
 ]
 
 [features]
-default = ["default-tls"]
-default-tls = ["reqwest/default-tls"]
+default = ["rustls-tls-webpki-roots"]
+default-tls = ["reqwest/rustls-no-provider"]
 native-tls = ["reqwest/native-tls"]
 native-tls-alpn = ["reqwest/native-tls-alpn"]
 native-tls-vendored = ["reqwest/native-tls-vendored"]
 rss = ["dep:quick-xml"]
-rustls-tls-native-roots = ["reqwest/rustls-tls-native-roots"]
-rustls-tls-webpki-roots = ["reqwest/rustls-tls-webpki-roots"]
+rustls-tls-native-roots = ["reqwest/rustls-no-provider"]
+rustls-tls-webpki-roots = ["reqwest/rustls-no-provider"]
 userdata = []
 
 [lib]
@@ -73,8 +73,8 @@ version = "2.0.0"
 [dependencies.fancy-regex]
 version = "0.14.0"
 
-[dependencies.localzone]
-version = "0.3.1"
+[dependencies.iana-time-zone]
+version = "0.1"
 
 [dependencies.once_cell]
 version = "1.12.0"
@@ -94,11 +94,12 @@ version = "0.9.0"
 version = "1.6.0"
 
 [dependencies.reqwest]
-version = "0.12.0"
+version = "0.13"
 features = [
     "json",
     "gzip",
     "brotli",
+    "rustls-no-provider",
 ]
 default-features = false
 

@@ -1050,7 +1050,7 @@ impl Worker {
             .discover
             .shown
             .iter()
-            .map(|(k, (n, _))| (k.clone(), (*n, snap.played_songs.contains(k))))
+            .map(|(k, (n, _))| (k.clone(), (*n, snap.played_songs.contains(&nikgob_recs::song_key_hash(k)))))
             .collect();
         // The songs the graph found beside the library's join the pass's
         // finds, each under the tracks whose radios hold it most.
@@ -1103,7 +1103,6 @@ impl Worker {
         self.publish_recs_home();
         // The daily mix of a new day takes the new discoveries.
         self.radio_snapshot_ready();
-        self.plus_ready();
         // The mixes take them now: «С новым» of the cards, «Твой микс» and
         // the daylist of the day (their day's caches know the finds were
         // older).
@@ -1130,7 +1129,7 @@ impl Worker {
             .discover
             .shown
             .iter()
-            .map(|(k, (n, _))| (k.clone(), (*n, snap.played_songs.contains(k))))
+            .map(|(k, (n, _))| (k.clone(), (*n, snap.played_songs.contains(&nikgob_recs::song_key_hash(k)))))
             .collect();
         let seeds = DiscoverySeeds {
             tracks: found.seed_tracks.clone(),

@@ -445,30 +445,46 @@ impl MediaCard {
             .or_else(|| glass_flat.map(|ct| ct.cover_radius))
             .unwrap_or(shape::MEDIUM);
         let radii = Radii::all(card_radius);
+        let layout_rect = rect;
+        let visible = ui.is_rect_visible(layout_rect);
         // While the menu of its ⋮ is open (below the card, so the pointer
         // leaves it) the card stays as under the pointer and keeps its ⋮.
         let suppress = crate::suppress_hover(&ctx);
         let more_open = self.menu_button && ctx.data(|d| d.get_temp::<bool>(id.with("more-open"))).unwrap_or(false);
         let hover = (!suppress && (response.contains_pointer() || common::focused(&response))) || more_open;
+        let pressed = response.is_pointer_button_down_on();
         // Playful feedback: the picture leans in under the pointer and the
-        // whole card squishes on press, both on springs.
-        let squish = anim::f32(
-            &ctx,
-            id.with("squish"),
-            if super::button::press_shown(&ctx, id, response.is_pointer_button_down_on()) { 0.95 } else { 1.0 },
-            motion.fast_spatial,
-        );
-        let zoom = 1.0 + 0.06 * anim::fraction(&ctx, id.with("zoom"), f32::from(u8::from(hover)), motion.default_effects);
-        let layout_rect = rect;
+        // whole card squishes on press, both on springs (keeping zero state in
+        // egui's temp map for unhovered cards scrolled past in large grids).
+        let (squish, zoom) = if !visible && !hover && !pressed {
+            (1.0, 1.0)
+        } else {
+            let squish = anim::f32_from_rest(
+                &ctx,
+                id.with("squish"),
+                1.0,
+                if super::button::press_shown(&ctx, id, pressed) { 0.95 } else { 1.0 },
+                motion.fast_spatial,
+            );
+            let zoom = 1.0 + 0.06 * anim::fraction_from_rest(
+                &ctx,
+                id.with("zoom"),
+                0.0,
+                f32::from(u8::from(hover)),
+                motion.default_effects,
+            );
+            (squish, zoom)
+        };
         let rect = Rect::from_center_size(rect.center(), rect.size() * squish);
         let w = w * squish;
 
-        if ui.is_rect_visible(layout_rect) {
+        if visible {
             let painter = ui.painter().clone();
             let pad = if let Some(ct) = glass_card {
-                let hk = anim::fraction(
+                let hk = anim::fraction_from_rest(
                     &ctx,
                     id.with("g-hover"),
+                    0.0,
                     f32::from(u8::from(hover)),
                     motion.fast_effects,
                 )
@@ -576,14 +592,18 @@ impl MediaCard {
 
         // Play button over the cover, fading in with the pointer.
         let mut play_clicked = false;
-        if self.play_button {
+        if self.play_button && (visible || hover || self.always_show_play) {
             let target = if hover || self.always_show_play {
                 1.0
             } else {
                 0.0
             };
-            let k =
-                anim::fraction(&ctx, id.with("play"), target, motion.fast_effects).clamp(0.0, 1.0);
+            let k = if self.always_show_play {
+                anim::fraction(&ctx, id.with("play"), target, motion.fast_effects).clamp(0.0, 1.0)
+            } else {
+                anim::fraction_from_rest(&ctx, id.with("play"), 0.0, target, motion.fast_effects)
+                    .clamp(0.0, 1.0)
+            };
             if k > 0.01 {
                 let size = Size::M.height();
                 let slot = Rect::from_min_size(
@@ -610,7 +630,18 @@ impl MediaCard {
         // ⬇ next to ▶, and ⋮ after the title lines, with the pointer.
         let mut download_clicked = false;
         let mut menu = None;
-        let k = anim::fraction(&ctx, id.with("extras"), f32::from(u8::from(hover)), motion.fast_effects).clamp(0.0, 1.0);
+        let k = if visible || hover {
+            anim::fraction_from_rest(
+                &ctx,
+                id.with("extras"),
+                0.0,
+                f32::from(u8::from(hover)),
+                motion.fast_effects,
+            )
+            .clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
         if k > 0.01 {
             if let Some(tip) = &self.download {
                 let play = Size::M.height();
@@ -655,11 +686,12 @@ impl MediaCard {
         }
         let extra_clicked = download_clicked || menu.as_ref().is_some_and(Response::clicked);
 
-        let label = match &self.subtitle {
-            Some(sub) => format!("{}, {sub}", self.title),
-            None => self.title.clone(),
-        };
-        response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, &label));
+        let title = self.title;
+        let subtitle = self.subtitle;
+        response.widget_info(|| match &subtitle {
+            Some(sub) => WidgetInfo::labeled(WidgetType::Button, true, format!("{title}, {sub}")),
+            None => WidgetInfo::labeled(WidgetType::Button, true, &title),
+        });
         MediaCardOutput {
             card_clicked: response.clicked() && !play_clicked && !extra_clicked,
             card_secondary_clicked: response.secondary_clicked(),

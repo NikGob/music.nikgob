@@ -265,6 +265,7 @@ pub fn show(
             let mut output_on = super::output::available(state) && state.target.is_some();
             let slider_min = if compact { 112.0 } else { 160.0 };
             let sleep_full = super::sleep_ui::chip_width(ui, state, "bar-sleep", false);
+            let karaoke_avail = state.karaoke.available && current.is_some();
             // Another device plays while nothing plays here: the pill that
             // brings its music here, smaller as room runs short (the seek
             // bar first), gone short of room for the bar.
@@ -283,7 +284,12 @@ pub fn show(
             let handoff_room = |ui: &Ui, look| {
                 let w = super::output::handoff_measure(ui, handoff.as_ref(), look);
                 let growth = (w + 4.0 - handoff_extra_now).max(0.0).min(bar_headroom);
-                ui.available_width() + growth - trailing as f32 * 44.0 - w - 4.0 - sleep_full - 8.0
+                ui.available_width() + growth
+                    - trailing as f32 * 44.0
+                    - w
+                    - 4.0
+                    - sleep_full
+                    - 8.0
             };
             let mut handoff_on = handoff.is_some();
             if handoff_on {
@@ -308,7 +314,12 @@ pub fn show(
             let handoff_room_w = if handoff_w > 0.0 { handoff_w + 4.0 } else { 0.0 };
             let room_for = |ui: &Ui, look, on| {
                 let w = super::output::slot_width(ui, state, "bar-output", look, on);
-                ui.available_width() - trailing as f32 * 44.0 - if w > 0.0 { w + 4.0 } else { 0.0 } - handoff_room_w - sleep_full - 8.0
+                ui.available_width()
+                    - trailing as f32 * 44.0
+                    - if w > 0.0 { w + 4.0 } else { 0.0 }
+                    - handoff_room_w
+                    - sleep_full
+                    - 8.0
             };
             if output_on && !output_look.collapsed && room_for(ui, output_look, true) < SLIDER_ROOMY {
                 output_look.collapsed = true;
@@ -325,8 +336,14 @@ pub fn show(
             // the slider keeps its room, else the moon alone (never a button
             // less).
             let buttons_w = trailing as f32 * 44.0 + output_room;
-            let sleep_small = !wide || ui.available_width() - buttons_w - sleep_full - 8.0 < slider_min;
-            let trailing_w = buttons_w + if sleep_small { super::sleep_ui::chip_width(ui, state, "bar-sleep", true) } else { sleep_full };
+            let sleep_small = !wide
+                || ui.available_width() - buttons_w - sleep_full - 8.0 < slider_min;
+            let trailing_w = buttons_w
+                + if sleep_small {
+                    super::sleep_ui::chip_width(ui, state, "bar-sleep", true)
+                } else {
+                    sleep_full
+                };
             let avail = ui.available_width() - trailing_w - 8.0;
             // Too narrow for the times beside it (a sleep timer's moon took
             // the room): the bare slider too.
@@ -457,8 +474,10 @@ pub fn show(
             // Placed by «Меню трека» like Now Playing's (F12 anyway).
             top.push(Act::Visualizer);
             top.push(Act::SleepMenu);
+            if karaoke_avail {
+                top.push(Act::Karaoke);
+            }
             if let Some(t) = current {
-                top.push(Act::SonicRoute);
                 // «Источник и качество»: the side pane when it is on, else its
                 // own window.
                 chrome.track_menu(&more, "bar-more", || Chrome::player_rows(ui.ctx(), t, state, &top, true, false), t, state, Where::Bar, out);
@@ -504,9 +523,20 @@ pub fn show(
         }
         common::progress_frames(ui.ctx(), p, x1 - x0);
     }
-    if matches!(p.status, Status::Playing | Status::Buffering) {
-        // Labels tick once a second; the wave asks for frames itself.
-        ui.ctx().request_repaint_after(Duration::from_millis(250));
+    match p.status {
+        Status::Playing => {
+            // Wake on the next whole-second label boundary instead of polling 4x/sec;
+            // the wave and flat progress line schedule finer frames themselves when active.
+            let pos_ms = p.position_now().as_millis() as u64;
+            let rem_ms = 1000 - (pos_ms % 1000);
+            let rate = f64::from(p.rate.max(0.25));
+            let wake_ms = ((rem_ms as f64 / rate).ceil() as u64).clamp(50, 1000);
+            ui.ctx().request_repaint_after(Duration::from_millis(wake_ms));
+        }
+        Status::Buffering => {
+            ui.ctx().request_repaint_after(Duration::from_millis(250));
+        }
+        _ => {}
     }
     result
 }

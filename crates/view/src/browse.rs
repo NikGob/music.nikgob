@@ -29,6 +29,16 @@ pub struct SearchView {
     pub torrents: TorrentSearch,
 }
 
+/// Isolated library track search state for the «Add to playlist» dialog
+/// ([`Command::SearchPlaylistTracks`]), so typing in the dialog never
+/// overwrites the main [`ViewState::search`] results.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PlaylistSearchView {
+    pub query: String,
+    pub searching: bool,
+    pub tracks: Vec<TrackRow>,
+}
+
 /// Results of [`Command::SearchTorrents`].
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct TorrentSearch {
@@ -377,6 +387,8 @@ pub struct ViewState {
     pub queue: QueueView,
     pub lyrics: LyricsView,
     pub align: AlignView,
+    /// Session-only karaoke («Караоке») playback state and stem-cache stats.
+    pub karaoke: KaraokeView,
     pub info: TrackInfo,
     /// The info of a track that need not be the one playing, asked for by
     /// [`Command::TrackInfo`] (its own window).
@@ -387,6 +399,9 @@ pub struct ViewState {
     pub artist: Option<ArtistDetail>,
     pub playlist: Option<PlaylistDetail>,
     pub search: SearchView,
+    /// Isolated library track search results for the «Add to playlist» dialog
+    /// ([`Command::SearchPlaylistTracks`]).
+    pub playlist_search: PlaylistSearchView,
     pub downloads: DownloadsView,
     /// Listening statistics page ([`Route::Stats`]).
     pub stats: StatsView,
@@ -449,8 +464,12 @@ pub struct ViewState {
     /// Real album art found for the video thumbnails of stream tracks drawn
     /// on screen ([`Command::RealCovers`]): the thumbnail's url → the art's.
     pub real_covers: std::sync::Arc<std::collections::HashMap<String, String>>,
-    /// Bumped on every change, so a UI can skip work when nothing changed.
+    /// Bumped on every structural state change, so a UI can skip work when nothing changed.
     pub revision: u64,
+    /// Bumped on playback-clock-only adjustments (`position`/`at`/`rate` slew)
+    /// without bumping [`Self::revision`], so Home/Library/Cover caches are not
+    /// invalidated by periodic playback ticks.
+    pub clock_revision: u64,
     /// The local REST API («Межсеть → API и MCP»).
     pub api: ApiView,
     /// No sound can come out: the audio engine did not start, or the
@@ -483,6 +502,9 @@ pub struct ViewState {
     /// AI clients on this computer waiting for «Разрешить» / «Отклонить»
     /// (`POST /v1/mcp/pair`), oldest first: the dialog shows the first.
     pub mcp_pair: Vec<PendingMcpClient>,
+    /// Destructive MCP / API actions waiting for explicit in-player user
+    /// approval, oldest first.
+    pub mcp_approvals: Vec<PendingMcpApproval>,
 }
 
 impl ViewState {

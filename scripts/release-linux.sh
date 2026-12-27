@@ -77,12 +77,12 @@ Run ./nikgob. To have it in the application menu, copy
 (on Arch, the .pkg.tar.zst of the same release does that system-wide).
 
 Runtime packages it needs:
-  Arch:          gtk3 webkit2gtk-4.1 alsa-lib openssl wayland libxkbcommon
+  Arch:          gtk3 webkit2gtk-4.1 alsa-lib wayland libxkbcommon
                  libglvnd libx11 libxcursor libxi libxrandr
-  Debian/Ubuntu: libgtk-3-0 libwebkit2gtk-4.1-0 libasound2 libssl3
+  Debian/Ubuntu: libgtk-3-0 libwebkit2gtk-4.1-0 libasound2
                  libwayland-client0 libxkbcommon0 libegl1 libgl1 libx11-6
                  libxcursor1 libxi6 libxrandr2
-  Fedora:        gtk3 webkit2gtk4.1 alsa-lib openssl-libs libwayland-client
+  Fedora:        gtk3 webkit2gtk4.1 alsa-lib libwayland-client
                  libxkbcommon libglvnd-egl libX11 libXcursor libXi libXrandr
 
 Sound goes through PulseAudio or PipeWire's PulseAudio service, ALSA

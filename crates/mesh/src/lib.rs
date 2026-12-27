@@ -23,6 +23,7 @@ pub mod pair;
 pub mod presence;
 pub mod ring;
 mod service;
+mod stems;
 pub mod ticket;
 pub mod tunnel;
 mod wire;
@@ -250,7 +251,7 @@ pub fn start(ctx: MeshContext) -> std::io::Result<MeshHandle> {
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).thread_name("nikgob-mesh-io").enable_all().build()?;
     let (cmd_tx, cmd_rx) = mpsc::channel::<Command>(64);
     let runtime = ctx.runtime.clone();
-    let (api, data_dir) = (ctx.api.clone(), ctx.data_dir.clone());
+    let (api, data_dir, headless) = (ctx.api.clone(), ctx.data_dir.clone(), ctx.headless);
     let sh = Arc::new(service::Shared::new(ctx)?);
     {
         let mut services = ACTIVE_SERVICES
@@ -264,7 +265,9 @@ pub fn start(ctx: MeshContext) -> std::io::Result<MeshHandle> {
     let held = Arc::downgrade(&sh);
     nikgob_api::set_install_check(Some(Arc::new(move |key: &str| held.upgrade().is_some_and(|s| s.install_key_ok(key)))));
     // Playing on another device: its network part.
-    connect::start(rt.handle(), client.clone(), api, runtime.clone(), &data_dir);
+    connect::start(rt.handle(), client.clone(), api, runtime.clone(), &data_dir, headless);
+    // Karaoke stem offload over Mesh for devices without local ONNX (e.g. phone).
+    stems::start(rt.handle(), client.clone(), runtime.clone());
     let runtime_link = runtime.clone();
     runtime_link.link_mesh(move |c| {
         if cmd_tx.try_send(c).is_err() {

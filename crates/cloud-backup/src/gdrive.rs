@@ -627,7 +627,7 @@ impl CloudTarget for GoogleDrive {
         cancel: &CancellationToken,
     ) -> Result<VerifiedReplica> {
         cancellable(cancel, async {
-            let source = master.snapshot(root).await?;
+            let source = master.source(root).await?;
             let folder = self.folder(true).await?.ok_or(CloudError::Missing)?;
             let hash = &master.hash;
             let rate = config.bytes_per_second();
@@ -644,6 +644,7 @@ impl CloudTarget for GoogleDrive {
             self.put(&folder, meta, Cursor::new(sidecar), rate, &|_| {}).await?;
             let audio = Object { name: &format!("{hash}.flac"), mime: "audio/flac", hash, size: master.size_bytes, sha: &source.sha256 };
             self.put(&folder, audio, File::open(&source.path).await?, rate, progress).await?;
+            source.verify_unchanged().await?;
             self.id().receipt(master)
         })
         .await

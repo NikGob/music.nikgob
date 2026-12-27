@@ -109,6 +109,10 @@ fn build_config(opts: &CliOptions) -> Result<PhoneConfig, String> {
         let _ = std::fs::write(data.join(demo::VERSION), b"");
     }
     let mut cfg = PhoneConfig::new(data);
+    if !opts.demo && opts.data.is_none() {
+        cfg.cache_dir = directories::ProjectDirs::from("dev", "nikgob", "music.nikgob-phone")
+            .map(|d| d.cache_dir().to_owned());
+    }
     cfg.device_name = opts.name.clone();
     // A demo shows up among the owner's devices only when asked.
     cfg.enable_mesh = !opts.no_mesh && (!opts.demo || std::env::var_os("NIKGOB_MESH").is_some());

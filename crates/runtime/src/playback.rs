@@ -86,6 +86,9 @@ impl Worker {
 
     /// Publishes only where playback is and how fast the view should move
     /// it (a position report, many a second: none of the rest changed).
+    /// Bumps `clock_revision` instead of `revision` so UI layout/cover caches
+    /// are not invalidated on periodic ticks, and avoids waking a paused or
+    /// hidden window.
     pub(super) fn publish_clock(&mut self) {
         // The view shows another device's zone.
         if self.connect.remote() {
@@ -93,11 +96,15 @@ impl Worker {
         }
         let now = Instant::now();
         let (position, rate) = (self.position_at_instant(now), self.rate);
-        self.publish(|s| {
-            s.player.position = position;
-            s.player.at = now;
-            s.player.rate = rate as f32;
-        });
+        let wake = self.status == Status::Playing && self.window_visible();
+        self.publish_clock_only(
+            |s| {
+                s.player.position = position;
+                s.player.at = now;
+                s.player.rate = rate as f32;
+            },
+            wake,
+        );
     }
 
     /// What to hand the engine for `e`: its best source that is usable and
@@ -288,6 +295,7 @@ impl Worker {
             ),
         };
         let (speed, keep_timbre) = self.fx_of(e.track);
+        let stems = self.karaoke_stems_for_request(e, src);
         PlayRequest {
             id: e.id,
             source,
@@ -295,6 +303,7 @@ impl Worker {
             duration,
             speed,
             keep_timbre,
+            stems,
         }
     }
 
@@ -453,7 +462,9 @@ impl Worker {
             return self.wait_for_youtube(e);
         };
         log::info!("playing {} from its next source ({kind})", e.track);
+        let had_stems = req.stems.is_some();
         self.play_request(e, req, source, kind);
+        self.karaoke_on_track_changed(e, had_stems);
         self.position = Duration::ZERO;
         self.position_at = Instant::now();
         self.rate = if self.status == Status::Playing { self.speed } else { 0.0 };
@@ -471,6 +482,7 @@ impl Worker {
         log::info!("{}: going on at {} s", e.track, at.as_secs());
         self.playback.seek(at);
         self.position = at;
+        self.karaoke.set_live_pos(at);
         self.position_at = Instant::now();
         self.rate = if self.status == Status::Playing { self.speed } else { 0.0 };
         self.jumped_at = Instant::now();
@@ -693,13 +705,9 @@ impl Worker {
                 return;
             }
             log::warn!("no playable source for {}", e.track);
-            // A guest of «✦ С дополнением» is passed over without a word.
-            let guest = self.plus_failed(e.id);
             if offline {
-                if !guest {
-                    offline_skipped += 1;
-                }
-            } else if attempt == 0 && !guest {
+                offline_skipped += 1;
+            } else if attempt == 0 {
                 // A stream track's last way to the sound is YouTube Music:
                 // when it is off, that is the reason, not a missing file.
                 let streamed = self
@@ -729,7 +737,9 @@ impl Worker {
     /// Plays `e` from `req` and records the start (with the service that
     /// actually plays, for a stream).
     pub(crate) fn start_with(&mut self, e: Entry, req: PlayRequest, source: SourceId, kind: SourceKind) {
+        let had_stems = req.stems.is_some();
         self.play_request(e, req, source, kind);
+        self.karaoke_on_track_changed(e, had_stems);
         self.turn.lap("play");
         self.position = Duration::ZERO;
         self.position_at = Instant::now();
@@ -806,6 +816,7 @@ impl Worker {
         // does not play, or open a second one.
         if next.is_some_and(|n| self.playback.holds_next(n.id)) {
             self.reading_ahead = None;
+            self.karaoke_sync_next();
             return;
         }
         // A clip the app queued starts once its song is known (see
@@ -820,6 +831,7 @@ impl Worker {
         let Some((next, src)) = next.and_then(|n| Some((n, self.pick_source(n, &[])?))) else {
             self.reading_ahead = None;
             self.playback.set_next(None);
+            self.karaoke_sync_next();
             return;
         };
         // While an audible-transport track is still opening (Buffering), defer
@@ -859,6 +871,7 @@ impl Worker {
         self.reading_ahead = None;
         let req = self.request_from(next, &src);
         self.playback.set_next_from(req, src.id, src.kind);
+        self.karaoke_sync_next();
     }
 
     /// Reads the tags of `path` (the next track's file) on a thread of its
@@ -1041,6 +1054,7 @@ impl Worker {
         self.status = Status::Stopped;
         self.position = Duration::ZERO;
         self.rate = 0.0;
+        self.karaoke_on_stop();
         self.scrobble_stopped();
         self.discord_update();
         self.publish_now_playing();
@@ -1081,6 +1095,7 @@ impl Worker {
             _ => self.playback.seek(p),
         }
         self.position = p;
+        self.karaoke.set_live_pos(p);
         self.position_at = Instant::now();
         self.rate = if self.status == Status::Playing { self.speed } else { 0.0 };
         self.jumped_at = Instant::now();

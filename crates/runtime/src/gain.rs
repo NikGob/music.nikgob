@@ -90,7 +90,7 @@ impl Worker {
     /// In [`nikgob_view::NormalizationMode::Auto`], uses album gain only for
     /// sequential playback of an album's own tracks — never once playback has
     /// transitioned into Autoplay/radio tracks appended after the album, or
-    /// into a Sleep Ramp / Sonic Route sequence.
+    /// into a Sleep Ramp sequence.
     pub(crate) fn prefer_album_gain_for(&self, entry_id: Option<u64>) -> bool {
         let mode = self.state.read().prefs.normalization_mode;
         match mode {
@@ -100,10 +100,7 @@ impl Worker {
                 self.queue.list_kind() == Some(nikgob_view::ListKind::Album)
                     && !self.queue.shuffle
                     && !entry_id.is_some_and(|id| self.autoplay_owns(id))
-                    && !matches!(
-                        self.queue.origin,
-                        nikgob_view::QueueOrigin::SleepRamp | nikgob_view::QueueOrigin::SonicRoute { .. }
-                    )
+                    && self.queue.origin != nikgob_view::QueueOrigin::SleepRamp
             }
         }
     }

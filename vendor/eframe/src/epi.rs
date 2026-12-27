@@ -982,3 +982,105 @@ pub fn set_value<T: serde::Serialize>(storage: &mut dyn Storage, key: &str, valu
 
 /// [`Storage`] key used for app
 pub const APP_KEY: &str = "app";
+
+/// Opt-in per-stage timings of the native glow painter (music.nikgob patch).
+///
+/// Off by default: the painter then does one relaxed atomic load a frame.
+/// While [`frame_timings::set_enabled`] is on, every painted frame records
+/// how long tessellation, painting (with texture uploads) and the buffer
+/// swap took, the geometry drawn and the texture uploads, read back with
+/// [`frame_timings::latest`] (on the thread that runs the app).
+pub mod frame_timings {
+    use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
+
+    static ON: AtomicBool = AtomicBool::new(false);
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    static TESSELLATE_US: AtomicU32 = AtomicU32::new(0);
+    static PAINT_US: AtomicU32 = AtomicU32::new(0);
+    static SWAP_US: AtomicU32 = AtomicU32::new(0);
+    static SHAPES: AtomicU32 = AtomicU32::new(0);
+    static PRIMITIVES: AtomicU32 = AtomicU32::new(0);
+    static VERTICES: AtomicU32 = AtomicU32::new(0);
+    static TRIANGLES: AtomicU32 = AtomicU32::new(0);
+    static TEXTURES_SET: AtomicU32 = AtomicU32::new(0);
+    static TEXTURES_FREED: AtomicU32 = AtomicU32::new(0);
+    static TEXTURE_BYTES: AtomicU64 = AtomicU64::new(0);
+
+    /// What one painted frame cost after the app's own code.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub struct FrameTimings {
+        /// Counts painted frames recorded so far (0: none yet).
+        pub seq: u64,
+        /// `Context::tessellate`, in microseconds.
+        pub tessellate_us: u32,
+        /// `Painter::paint_and_update_textures` (texture uploads included).
+        pub gl_paint_us: u32,
+        /// The buffer swap (and `glFinish` where it follows it).
+        pub gl_swap_us: u32,
+        /// Shapes handed to the tessellator.
+        pub shapes: u32,
+        /// Clipped primitives it made.
+        pub primitives: u32,
+        /// Vertices of their meshes.
+        pub vertices: u32,
+        /// Triangles of their meshes.
+        pub triangles: u32,
+        /// Textures created or updated in this frame.
+        pub textures_set: u32,
+        /// Textures freed in this frame.
+        pub textures_freed: u32,
+        /// Pixel bytes uploaded (RGBA) in this frame.
+        pub texture_bytes: u64,
+    }
+
+    /// Turns the recording on or off.
+    pub fn set_enabled(on: bool) {
+        ON.store(on, Relaxed);
+    }
+
+    /// Whether frames are recorded.
+    #[inline]
+    pub fn enabled() -> bool {
+        ON.load(Relaxed)
+    }
+
+    /// The last painted frame recorded, if any.
+    pub fn latest() -> Option<FrameTimings> {
+        let seq = SEQ.load(Relaxed);
+        (seq > 0).then(|| FrameTimings {
+            seq,
+            tessellate_us: TESSELLATE_US.load(Relaxed),
+            gl_paint_us: PAINT_US.load(Relaxed),
+            gl_swap_us: SWAP_US.load(Relaxed),
+            shapes: SHAPES.load(Relaxed),
+            primitives: PRIMITIVES.load(Relaxed),
+            vertices: VERTICES.load(Relaxed),
+            triangles: TRIANGLES.load(Relaxed),
+            textures_set: TEXTURES_SET.load(Relaxed),
+            textures_freed: TEXTURES_FREED.load(Relaxed),
+            texture_bytes: TEXTURE_BYTES.load(Relaxed),
+        })
+    }
+
+    /// Records a painted frame (the painter's side; `seq` is ignored).
+    #[allow(dead_code)] // Unused without the glow painter.
+    pub(crate) fn record(t: FrameTimings) {
+        TESSELLATE_US.store(t.tessellate_us, Relaxed);
+        PAINT_US.store(t.gl_paint_us, Relaxed);
+        SWAP_US.store(t.gl_swap_us, Relaxed);
+        SHAPES.store(t.shapes, Relaxed);
+        PRIMITIVES.store(t.primitives, Relaxed);
+        VERTICES.store(t.vertices, Relaxed);
+        TRIANGLES.store(t.triangles, Relaxed);
+        TEXTURES_SET.store(t.textures_set, Relaxed);
+        TEXTURES_FREED.store(t.textures_freed, Relaxed);
+        TEXTURE_BYTES.store(t.texture_bytes, Relaxed);
+        SEQ.fetch_add(1, Relaxed);
+    }
+
+    /// Microseconds of `d`, saturating.
+    #[allow(dead_code)] // Unused without the glow painter.
+    pub(crate) fn micros(d: std::time::Duration) -> u32 {
+        u32::try_from(d.as_micros()).unwrap_or(u32::MAX)
+    }
+}

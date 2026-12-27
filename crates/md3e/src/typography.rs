@@ -82,6 +82,11 @@ pub fn install_fonts(defs: &mut FontDefinitions) {
     proportional.retain(|f| !f.starts_with("roboto-flex-") && f.as_str() != HEBREW_FONT_KEY);
     proportional.insert(0, HEBREW_FONT_KEY.to_owned());
     proportional.insert(0, font_key(400));
+
+    let monospace = defs.families.entry(FontFamily::Monospace).or_default();
+    monospace.retain(|f| f != &font_key(400) && f != HEBREW_FONT_KEY);
+    monospace.push(font_key(400));
+    monospace.push(HEBREW_FONT_KEY.to_owned());
 }
 
 /// Fast-path check for Hebrew/Arabic or explicit RTL directional codepoints.
@@ -354,7 +359,6 @@ pub fn render_epoch(painter: &egui::Painter) -> (u32, u64) {
     )
 }
 
-#[derive(Default)]
 struct Kept {
     galleys: std::collections::HashMap<u64, (Arc<egui::Galley>, f64)>,
     /// Monotonic font-atlas generation when these galleys were laid out:
@@ -362,65 +366,166 @@ struct Kept {
     /// atlas bumps it so cached UVs are never reused against a new atlas.
     atlas_gen: u64,
     pass: u64,
+    /// Pass timestamp cached once per pass to avoid locking `ctx.input` per string.
+    now: f64,
     swept: f64,
+}
+
+impl Default for Kept {
+    fn default() -> Self {
+        Self {
+            galleys: std::collections::HashMap::new(),
+            atlas_gen: 0,
+            pass: u64::MAX,
+            now: 0.0,
+            swept: 0.0,
+        }
+    }
 }
 
 /// How long a galley nobody laid out stays kept, and how many are.
 const KEEP_S: f64 = 120.0;
 const KEEP_MAX: usize = 4096;
 
-/// `painter.layout_job(job)`, from the galleys kept across frames when the
-/// same job was laid out lately (the same galley egui would make).
-pub fn layout(painter: &egui::Painter, job: LayoutJob) -> Arc<egui::Galley> {
-    use std::hash::{Hash, Hasher};
-    let ctx = painter.ctx();
+fn kept_cache(ctx: &egui::Context) -> Arc<std::sync::Mutex<Kept>> {
     let id = egui::Id::new("md3e-kept-galleys");
-    let kept = ctx
-        .data(|d| d.get_temp::<Arc<std::sync::Mutex<Kept>>>(id))
+    ctx.data(|d| d.get_temp::<Arc<std::sync::Mutex<Kept>>>(id))
         .unwrap_or_else(|| {
             ctx.data_mut(|d| {
                 d.get_temp_mut_or_default::<Arc<std::sync::Mutex<Kept>>>(id)
                     .clone()
             })
-        });
-    let (now, pass) = (ctx.input(|i| i.time), ctx.cumulative_pass_nr());
-    let key = {
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        job.hash(&mut h);
-        painter.pixels_per_point().to_bits().hash(&mut h);
-        h.finish()
-    };
-    let atlas_gen = ctx.fonts(|f| f.font_atlas_generation());
-    {
-        let mut k = kept.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        })
+}
+
+fn sync_kept_pass(ctx: &egui::Context, k: &mut Kept, pass: u64) -> f64 {
+    if k.pass != pass {
+        k.pass = pass;
+        let now = ctx.input(|i| i.time);
+        let atlas_gen = ctx.fonts(|f| f.font_atlas_generation());
+        k.now = now;
         if k.atlas_gen != atlas_gen {
             k.galleys.clear();
             k.atlas_gen = atlas_gen;
         }
-        if k.pass != pass {
-            k.pass = pass;
-            if now - k.swept > 1.0 {
-                k.swept = now;
-                k.galleys.retain(|_, (_, used)| now - *used < KEEP_S);
-                if k.galleys.len() > KEEP_MAX {
-                    let mut ages: Vec<f64> = k.galleys.values().map(|(_, used)| *used).collect();
-                    ages.sort_by(|a, b| b.total_cmp(a));
-                    let oldest_kept = ages[KEEP_MAX - 1];
-                    k.galleys.retain(|_, (_, used)| *used >= oldest_kept);
-                }
+        if now - k.swept > 1.0 {
+            k.swept = now;
+            k.galleys.retain(|_, (_, used)| now - *used < KEEP_S);
+            if k.galleys.len() > KEEP_MAX {
+                let mut ages: Vec<f64> = k.galleys.values().map(|(_, used)| *used).collect();
+                ages.sort_by(|a, b| b.total_cmp(a));
+                let oldest_kept = ages[KEEP_MAX - 1];
+                k.galleys.retain(|_, (_, used)| *used >= oldest_kept);
             }
         }
+    }
+    k.now
+}
+
+/// `painter.layout_job(job)`, from the galleys kept across frames when the
+/// same job was laid out lately (the same galley egui would make).
+pub fn layout(painter: &egui::Painter, job: LayoutJob) -> Arc<egui::Galley> {
+    use std::hash::{Hash, Hasher};
+    let ctx = painter.ctx();
+    let kept = kept_cache(ctx);
+    let pass = ctx.cumulative_pass_nr();
+    let key = {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        0x4A0B_u64.hash(&mut h);
+        job.hash(&mut h);
+        painter.pixels_per_point().to_bits().hash(&mut h);
+        h.finish()
+    };
+    let now = {
+        let mut k = kept.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let now = sync_kept_pass(ctx, &mut k, pass);
         if let Some((g, used)) = k.galleys.get_mut(&key) {
             *used = now;
             return g.clone();
         }
+        now
+    };
+    let g = painter.layout_job(job);
+    let atlas_gen = ctx.fonts(|f| f.font_atlas_generation());
+    let mut k = kept.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if k.atlas_gen != atlas_gen {
+        k.galleys.clear();
+        k.atlas_gen = atlas_gen;
+    }
+    k.galleys.insert(key, (g.clone(), now));
+    g
+}
+
+fn layout_one_line_whole(
+    painter: &egui::Painter,
+    text: &str,
+    style: TypeStyle,
+    color: Color32,
+    max_width: Option<f32>,
+) -> Arc<egui::Galley> {
+    use std::hash::{Hash, Hasher};
+    let ctx = painter.ctx();
+    let kept = kept_cache(ctx);
+    let pass = ctx.cumulative_pass_nr();
+    let key = {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        0x51A9_u64.hash(&mut h);
+        text.hash(&mut h);
+        style.size.to_bits().hash(&mut h);
+        style.line_height.to_bits().hash(&mut h);
+        style.weight.hash(&mut h);
+        style.tracking.to_bits().hash(&mut h);
+        color.hash(&mut h);
+        max_width.map(f32::to_bits).hash(&mut h);
+        painter.pixels_per_point().to_bits().hash(&mut h);
+        h.finish()
+    };
+    let now = {
+        let mut k = kept.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let now = sync_kept_pass(ctx, &mut k, pass);
+        if let Some((g, used)) = k.galleys.get_mut(&key) {
+            *used = now;
+            return g.clone();
+        }
+        now
+    };
+    let mut job = style.job(text, color);
+    if let Some(w) = max_width {
+        job.wrap = egui::text::TextWrapping::truncate_at_width(w.max(1.0));
     }
     let g = painter.layout_job(job);
-    kept.lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .galleys
-        .insert(key, (g.clone(), now));
+    let atlas_gen = ctx.fonts(|f| f.font_atlas_generation());
+    let mut k = kept.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if k.atlas_gen != atlas_gen {
+        k.galleys.clear();
+        k.atlas_gen = atlas_gen;
+    }
+    k.galleys.insert(key, (g.clone(), now));
     g
+}
+
+/// Zero-allocation cache-hit single-line galley lookup (matches `style.job` +
+/// optional `TextWrapping::truncate_at_width` and [`layout_sized`]).
+pub fn layout_one_line(
+    painter: &egui::Painter,
+    text: &str,
+    style: TypeStyle,
+    color: Color32,
+    max_width: Option<f32>,
+) -> Arc<egui::Galley> {
+    let base = style.size.round().max(1.0);
+    if (style.size - base).abs() >= 1e-3 && style.size.is_finite() {
+        let k = base / style.size;
+        let at = TypeStyle {
+            size: base,
+            line_height: style.line_height * k,
+            tracking: style.tracking * k,
+            weight: style.weight,
+        };
+        let scaled_max = max_width.map(|w| (w * k).max(1.0));
+        return scale_galley(&layout_one_line_whole(painter, text, at, color, scaled_max), 1.0 / k);
+    }
+    layout_one_line_whole(painter, text, style, color, max_width.map(|w| w.max(1.0)))
 }
 
 /// Lays out text whose size animates (a collapsing title, a floating label,
@@ -681,6 +786,19 @@ mod tests {
         assert_eq!(prop[0], "roboto-flex-400");
         assert_eq!(prop[1], HEBREW_FONT_KEY);
         assert_eq!(prop.len(), 2 + before.len());
+    }
+
+    #[test]
+    fn install_populates_monospace_fallback_stack() {
+        let mut defs = FontDefinitions::empty();
+        install_fonts(&mut defs);
+        let stack = defs
+            .families
+            .get(&FontFamily::Monospace)
+            .expect("monospace family");
+        assert!(!stack.is_empty());
+        assert!(stack.iter().any(|key| key == "roboto-flex-400"));
+        assert!(stack.iter().any(|key| key == HEBREW_FONT_KEY));
     }
 
     #[test]

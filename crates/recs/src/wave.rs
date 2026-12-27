@@ -111,17 +111,17 @@ const SERVED_KEEP: usize = 64;
 /// A run of rejections of one cluster, none heard out between, leaves it
 /// at this weight while its vibe is not settled (the last song heard out
 /// was of another, or none was)…
-pub const LEAVE_UNSETTLED: f32 = 3.0;
+pub const LEAVE_UNSETTLED: f32 = 2.0;
 /// …and at this weight, of two artists at least, once it is (the songs of
 /// unknown artists one artist, «unknown»)…
-pub const LEAVE_SETTLED: f32 = 4.0;
+pub const LEAVE_SETTLED: f32 = 2.5;
 /// …or at this weight when every song of the run is of an unknown artist.
-pub const LEAVE_UNKNOWN: f32 = 5.0;
+pub const LEAVE_UNKNOWN: f32 = 3.0;
 /// A rejection of a known song weighs 1 in the run; of an unfamiliar one
 /// («did not land») this (1 where the wave plays new music alone)…
-pub const MISSED_WEIGHT: f32 = 0.5;
+pub const MISSED_WEIGHT: f32 = 0.75;
 /// …and «not now» of a loved one this while the vibe is not settled
-/// (settled, nothing).
+/// (settled, nothing once per block/arm, then [`MISSED_WEIGHT`]).
 pub const NOT_NOW_WEIGHT: f32 = 1.5;
 /// At this many rejections running of the cluster being picked its block
 /// plays half the share of new music.
@@ -297,6 +297,11 @@ pub struct Bandit {
     /// longer.
     #[serde(default)]
     stay: Option<usize>,
+    /// Cluster that already used its one free settled «not now» stay; a
+    /// repeated «not now» without an approval, neutral play, or arm switch
+    /// weighs [`MISSED_WEIGHT`] so repeated skips eventually leave.
+    #[serde(default)]
+    stayed_arm: Option<usize>,
     /// Each arm's β as the wave found it (or as it was restored, for a
     /// wave saved before; [`BETA_KEEP`]).
     #[serde(default)]
@@ -549,6 +554,7 @@ impl Bandit {
         self.run = None;
         self.heard_in = None;
         self.stay = None;
+        self.stayed_arm = None;
         self.served.clear();
     }
 
@@ -665,6 +671,9 @@ impl Bandit {
             self.current = None;
             return false;
         };
+        if self.current != Some(k) {
+            self.stayed_arm = None;
+        }
         self.current = Some(k);
         self.block = self.block.wrapping_add(1).max(1);
         self.halved = std::mem::take(&mut self.halve_next);
@@ -729,11 +738,12 @@ impl Bandit {
                     // land is a rejection like any.
                     Verdict::Missed if self.only_new => 1.0,
                     Verdict::Missed => MISSED_WEIGHT,
-                    Verdict::NotNow if self.heard_in == Some(k) => 0.0,
+                    Verdict::NotNow if self.heard_in == Some(k) && self.stayed_arm != Some(k) => 0.0,
+                    Verdict::NotNow if self.heard_in == Some(k) => MISSED_WEIGHT,
                     Verdict::NotNow => NOT_NOW_WEIGHT,
                     _ => 1.0,
                 };
-                // «Not now» in a settled vibe: the song is worn, not the
+                // First «not now» in a settled vibe: the song is worn, not the
                 // vibe; the cluster is not told, a run before it holds the
                 // cluster no more, and the next song stays in it, once.
                 if weight <= 0.0 {
@@ -741,6 +751,7 @@ impl Bandit {
                         r.released = true;
                     }
                     self.stay = Some(k);
+                    self.stayed_arm = Some(k);
                     return;
                 }
                 self.approved_run = 0;
@@ -757,7 +768,10 @@ impl Bandit {
             }
             // Heard past its half (or on after a drag): the rejections
             // running end there (nothing else is told).
-            Verdict::Neutral => self.run = None,
+            Verdict::Neutral => {
+                self.run = None;
+                self.stayed_arm = None;
+            }
             _ => {}
         }
     }
@@ -773,6 +787,7 @@ impl Bandit {
         self.approved_run = self.approved_run.saturating_add(1);
         self.run = None;
         self.stay = None;
+        self.stayed_arm = None;
         self.heard_in = Some(k);
         for (a, base) in self.arms.iter_mut().zip(&self.base_beta) {
             if a.beta > *base {
@@ -857,10 +872,19 @@ impl Bandit {
 
     /// After a skip, whether the queue keeps its `next` pick of the radio
     /// (`None`: the next is none, or the user's own): one skip running keeps
-    /// it, unless a cluster is held ([`Self::held`]) and it is of another;
-    /// two running replace the whole tail.
+    /// it when it is of the held (or active) cluster and not of an avoided
+    /// cluster after a cluster switch; two running replace the whole tail.
     pub fn keep_next(&self, next: Option<&Item>) -> bool {
-        self.skips_running() < crate::radio::SKIP_SHIFT && next.is_none_or(|i| self.kept().is_none_or(|h| self.arm_of(i) == Some(h)))
+        if self.skips_running() >= crate::radio::SKIP_SHIFT {
+            return false;
+        }
+        if let Some(av) = self.avoid
+            && next.is_some_and(|i| self.arm_of(i) == Some(av))
+        {
+            return false;
+        }
+        let want = self.kept().or(self.current);
+        next.is_none_or(|i| want.is_none_or(|h| self.arm_of(i) == Some(h)))
     }
 
     /// A song liked while it played: approved at once, once (its end tells
@@ -910,6 +934,7 @@ impl Bandit {
             r.released = true;
         }
         self.stay = None;
+        self.stayed_arm = None;
         let from = playing.and_then(|i| self.arm_of(i)).or(self.current);
         let ahead: Vec<usize> = self.current.filter(|c| Some(*c) != from && self.arms.len() > 2).into_iter().collect();
         self.avoid = from;

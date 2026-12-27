@@ -498,7 +498,7 @@ impl Weigher {
                     return false;
                 }
                 match pos {
-                    Some(p) if p < EARLY_SKIP_MS => {
+                    Some(p) if crate::session::skip_ended(p, duration) == crate::session::Ended::Early => {
                         self.streak += 1;
                         let leafing = self.streak >= SKIP_STREAK_FROM && matches!(context, EventContext::Playlist | EventContext::Library);
                         add(i, ts, w * if leafing { W_SKIP_EARLY * SKIP_STREAK_FACTOR } else { W_SKIP_EARLY });

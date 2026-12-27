@@ -187,22 +187,23 @@ pub struct ChildArgs {
     pub loc: Option<Locale>,
 }
 
-/// `None` when this is not a child run (no `--youtube-login` or
+/// `None` when this is not a child run (first arg is not `--youtube-login` or
 /// `--soundcloud-login`).
 pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> Option<Result<ChildArgs, String>> {
     let mut it = args.into_iter().skip(1);
-    let mut out = None;
+    let first = it.next()?;
+    let site = match first.to_str() {
+        Some("--youtube-login") => Site::Youtube,
+        Some("--soundcloud-login") => Site::Soundcloud,
+        _ => return None,
+    };
+    let out = it.next().map(PathBuf::from);
     let mut profile = None;
     let mut timeout = TIMEOUT;
     let mut watch_stdin = false;
     let mut loc = None;
-    let mut child = None;
     while let Some(a) = it.next() {
         match a.to_str() {
-            Some(flag @ ("--youtube-login" | "--soundcloud-login")) => {
-                child = Some(if flag == "--youtube-login" { Site::Youtube } else { Site::Soundcloud });
-                out = it.next().map(PathBuf::from);
-            }
             Some("--profile") => profile = it.next().map(PathBuf::from),
             Some("--timeout") => match it.next().and_then(|s| s.to_str()?.parse::<u64>().ok()) {
                 Some(s) if s > 0 => timeout = Duration::from_secs(s),
@@ -213,7 +214,6 @@ pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> Option<Result<Chi
             _ => {}
         }
     }
-    let site = child?;
     let Some(out) = out.filter(|o| !o.as_os_str().is_empty()) else {
         return Some(Err(format!("{} needs the file to write the cookies to", site.flag())));
     };
@@ -655,6 +655,7 @@ mod tests {
         assert!(matches!(args(&["--youtube-login"]), Some(Err(_))));
         assert_eq!(args(&["--soundcloud-login", "o.txt", "--profile", "p"]).unwrap().unwrap().site, Site::Soundcloud);
         assert!(matches!(args(&["--youtube-login", "o", "--timeout", "x"]), Some(Err(_))));
+        assert_eq!(args(&["--open-url", "nikgob://x", "--youtube-login", "o.txt"]), None);
     }
 
     #[test]

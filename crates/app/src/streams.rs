@@ -102,15 +102,16 @@ fn demo_soloist(base: FakeService) -> FakeService {
     base.with_soloist(phase, mode == "offer")
 }
 
-/// The real services, their state under `data_dir`.
-pub fn real(data_dir: &Path, secrets: &StreamingSettings) -> Services {
+/// The real services: small session state under `data_dir`, heavy stream
+/// caches and WebView profiles under `cache_dir`.
+pub fn real(data_dir: &Path, cache_dir: &Path, secrets: &StreamingSettings) -> Services {
     let mut out: Services = Vec::new();
     let mut sp = nikgob_spotify::SpotifyConfig::new(data_dir.join("spotify"));
     sp.personal_client_id = secrets.spotify_client_id.clone();
     // Recently played audio: YouTube's files as they came, Spotify's
     // encrypted by librespot (never decrypted on disk). Bounded by
     // `Prefs::stream_cache_mb`, set by the runtime at start.
-    let cache = data_dir.join("cache").join("streams");
+    let cache = cache_dir.join("streams");
     let spotify = nikgob_spotify::Spotify::new(sp)
         .with_audio_cache(cache.join("spotify"))
         .with_soloist(data_dir.join("spotify").join("soloist"));
@@ -147,7 +148,7 @@ pub fn real(data_dir: &Path, secrets: &StreamingSettings) -> Services {
     {
         let _ = SC_WIDGET.set(nikgob_sc_widget::ScWidget::new(nikgob_sc_widget::Config {
             exe,
-            profile: data_dir.join("soundcloud").join("widget"),
+            profile: cache_dir.join("soundcloud").join("widget"),
         }));
     }
     out
@@ -167,9 +168,9 @@ pub fn real_in_demo() -> bool {
 /// What the demo runs: the fakes (accounts per `NIKGOB_DEMO_ACCOUNTS`) or,
 /// with `NIKGOB_DEMO_REAL_STREAMS`, the real services in `demo_dir`.
 #[cfg(any(feature = "dev", test))]
-pub fn demo(demo_dir: &Path, secrets: &StreamingSettings) -> Services {
+pub fn demo(demo_dir: &Path, cache_dir: &Path, secrets: &StreamingSettings) -> Services {
     if real_in_demo() {
-        return real(demo_dir, secrets);
+        return real(demo_dir, cache_dir, secrets);
     }
     let accounts = std::env::var("NIKGOB_DEMO_ACCOUNTS").unwrap_or_default();
     let mode = |name: &str| {

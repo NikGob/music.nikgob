@@ -243,21 +243,27 @@ fn fix_places(tx: &Transaction<'_>) -> Result<((), usize)> {
 /// A track of an album as [`plan_editions`] compares it.
 struct Tune {
     id: String,
+    title: String,
     key: String,
-    voiceless: String,
+    /// Computed lazily only when `self.key != o.key` on close-duration pairs.
+    voiceless: std::cell::OnceCell<String>,
     duration: Option<i64>,
     isrc: Option<String>,
     recording: Option<String>,
 }
 
 impl Tune {
+    fn voiceless_key(&self) -> &str {
+        self.voiceless.get_or_init(|| song_key(&voiceless(&self.title)))
+    }
+
     fn same(&self, o: &Tune) -> bool {
         let eq = |a: &Option<String>, b: &Option<String>| a.is_some() && a == b;
         if eq(&self.recording, &o.recording) || eq(&self.isrc, &o.isrc) {
             return true;
         }
         let close = self.duration.zip(o.duration).is_some_and(|(a, b)| (a - b).abs() <= crate::streams::SLACK_MS);
-        close && !self.key.is_empty() && (self.key == o.key || self.voiceless == o.voiceless)
+        close && !self.key.is_empty() && (self.key == o.key || self.voiceless_key() == o.voiceless_key())
     }
 }
 
@@ -271,7 +277,9 @@ struct Album {
 }
 
 /// Albums to fold: `(from, into, [(track, into track)])` (see the module
-/// docs).
+/// docs). Pre-filters to same-artist album pairs whose titles agree before
+/// loading tracks or normalizing track titles, so non-candidate albums do
+/// zero track queries and zero string normalization.
 fn plan_editions(conn: &Connection) -> Result<Vec<(String, String, Vec<(String, String)>)>> {
     let mut albums: Vec<Album> = {
         let mut stmt = conn.prepare_cached(
@@ -296,50 +304,121 @@ fn plan_editions(conn: &Connection) -> Result<Vec<(String, String, Vec<(String, 
         })?;
         rows.collect::<rusqlite::Result<_>>()?
     };
-    let mut stmt = conn.prepare_cached(
-        "SELECT id, title, duration_ms, isrc, recording_mbid FROM track
-          WHERE release_id = ?1 AND deleted_at IS NULL ORDER BY max(disc_no, 1), track_no = 0, track_no, seq",
-    )?;
-    for a in &mut albums {
-        let rows = stmt.query_map([&a.id], |r| {
-            let title: String = r.get(1)?;
-            Ok(Tune {
-                id: r.get(0)?,
-                key: song_key(&title),
-                voiceless: song_key(&voiceless(&title)),
-                duration: r.get(2)?,
-                isrc: r.get(3)?,
-                recording: r.get(4)?,
-            })
-        })?;
-        a.tunes = rows.collect::<rusqlite::Result<_>>()?;
+    if albums.len() < 2 {
+        return Ok(Vec::new());
     }
-    let mut out = Vec::new();
-    let mut gone: HashSet<&str> = HashSet::new();
-    for a in &albums {
-        let mut best: Option<(&Album, Vec<(String, String)>)> = None;
-        for b in &albums {
-            let fuller = b.tunes.len() > a.tunes.len() || (b.tunes.len() == a.tunes.len() && b.seq < a.seq);
-            if a.id == b.id
-                || gone.contains(b.id.as_str())
-                || !fuller
-                || a.total.max(a.tunes.len()) > b.tunes.len()
-                || a.artists.is_disjoint(&b.artists)
-                || a.key.is_empty()
-                || !albums_agree(&a.key, &b.key)
-            {
+
+    // Identify only albums that share a credited artist with another album
+    // whose normalized title agrees (`albums_agree`).
+    let mut needed: HashSet<usize> = HashSet::new();
+    {
+        let mut by_artist: HashMap<&str, Vec<usize>> = HashMap::new();
+        for (idx, a) in albums.iter().enumerate() {
+            if a.key.is_empty() || a.artists.is_empty() {
                 continue;
             }
-            // Every song of `a` is a song of `b`, each a song of its own.
-            let mut used: HashSet<&str> = HashSet::new();
-            let mut pairs = Vec::new();
-            for t in &a.tunes {
-                let Some(m) = b.tunes.iter().find(|u| !used.contains(u.id.as_str()) && t.same(u)) else { break };
-                used.insert(&m.id);
-                pairs.push((t.id.clone(), m.id.clone()));
+            for artist_id in &a.artists {
+                by_artist.entry(artist_id.as_str()).or_default().push(idx);
             }
-            if pairs.len() == a.tunes.len() && best.as_ref().is_none_or(|(x, _)| b.tunes.len() > x.tunes.len()) {
-                best = Some((b, pairs));
+        }
+        for peers in by_artist.values() {
+            if peers.len() < 2 {
+                continue;
+            }
+            for &ai in peers {
+                for &bi in peers {
+                    if ai != bi && albums_agree(&albums[ai].key, &albums[bi].key) {
+                        needed.insert(ai);
+                        needed.insert(bi);
+                    }
+                }
+            }
+        }
+    }
+    if needed.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    // Load tracks only for candidate edition albums (uses `track_release` index).
+    {
+        let mut stmt = conn.prepare_cached(
+            "SELECT t.id, t.title, t.duration_ms, t.isrc, t.recording_mbid
+               FROM track t
+              WHERE t.release_id = ?1
+                AND t.deleted_at IS NULL
+              ORDER BY max(t.disc_no, 1), t.track_no = 0, t.track_no, t.seq",
+        )?;
+        for &idx in &needed {
+            let rows = stmt.query_map([albums[idx].id.as_str()], |r| {
+                let title: String = r.get(1)?;
+                let key = song_key(&title);
+                Ok(Tune {
+                    id: r.get(0)?,
+                    title,
+                    key,
+                    voiceless: std::cell::OnceCell::new(),
+                    duration: r.get(2)?,
+                    isrc: r.get(3)?,
+                    recording: r.get(4)?,
+                })
+            })?;
+            albums[idx].tunes = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+        }
+    }
+
+    // Group candidate album indices by each credited artist.
+    let mut by_artist: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (idx, a) in albums.iter().enumerate() {
+        if !needed.contains(&idx) {
+            continue;
+        }
+        for artist_id in &a.artists {
+            by_artist.entry(artist_id.as_str()).or_default().push(idx);
+        }
+    }
+
+    let mut out = Vec::new();
+    let mut gone: HashSet<&str> = HashSet::new();
+    let mut checked: HashSet<usize> = HashSet::new();
+    for (ai, a) in albums.iter().enumerate() {
+        if !needed.contains(&ai) || a.key.is_empty() || a.artists.is_empty() {
+            continue;
+        }
+        let mut best: Option<(&Album, Vec<(String, String)>)> = None;
+        let single_artist = a.artists.len() == 1;
+        if !single_artist {
+            checked.clear();
+        }
+        for artist_id in &a.artists {
+            let Some(peers) = by_artist.get(artist_id.as_str()) else {
+                continue;
+            };
+            for &bi in peers {
+                if bi == ai || (!single_artist && !checked.insert(bi)) {
+                    continue;
+                }
+                let b = &albums[bi];
+                let fuller = b.tunes.len() > a.tunes.len() || (b.tunes.len() == a.tunes.len() && b.seq < a.seq);
+                if gone.contains(b.id.as_str())
+                    || !fuller
+                    || a.total.max(a.tunes.len()) > b.tunes.len()
+                    || !albums_agree(&a.key, &b.key)
+                {
+                    continue;
+                }
+                // Every song of `a` is a song of `b`, each a song of its own.
+                let mut used: HashSet<&str> = HashSet::new();
+                let mut pairs = Vec::new();
+                for t in &a.tunes {
+                    let Some(m) = b.tunes.iter().find(|u| !used.contains(u.id.as_str()) && t.same(u)) else {
+                        break;
+                    };
+                    used.insert(&m.id);
+                    pairs.push((t.id.clone(), m.id.clone()));
+                }
+                if pairs.len() == a.tunes.len() && best.as_ref().is_none_or(|(x, _)| b.tunes.len() > x.tunes.len()) {
+                    best = Some((b, pairs));
+                }
             }
         }
         if let Some((b, pairs)) = best {
@@ -350,9 +429,14 @@ fn plan_editions(conn: &Connection) -> Result<Vec<(String, String, Vec<(String, 
     Ok(out)
 }
 
-fn fold_editions(tx: &Transaction<'_>, device: &str, now: i64) -> Result<((), usize)> {
+fn apply_editions(
+    tx: &Transaction<'_>,
+    plan: Vec<(String, String, Vec<(String, String)>)>,
+    device: &str,
+    now: i64,
+) -> Result<((), usize)> {
     let mut n = 0;
-    for (from, into, pairs) in plan_editions(tx)? {
+    for (from, into, pairs) in plan {
         let title = |id: &str| -> Result<String> { Ok(tx.query_row("SELECT title FROM release WHERE id = ?1", [id], |r| r.get(0))?) };
         let (a, b) = (title(&from)?, title(&into)?);
         for (t, u) in &pairs {
@@ -416,7 +500,91 @@ impl Library {
     pub fn fold_album_editions(&self) -> Result<bool> {
         let device = self.device_id();
         let now = self.tick();
-        Ok(self.repair(EDITIONS_KEY, |tx| fold_editions(tx, device.as_str(), now))?.is_some())
+        Ok(self
+            .repair_with_plan(
+                EDITIONS_KEY,
+                |conn| {
+                    let plan = plan_editions(conn)?;
+                    let n = plan.len();
+                    Ok((plan, n))
+                },
+                |tx, plan| apply_editions(tx, plan, device.as_str(), now),
+            )?
+            .is_some())
+    }
+
+    /// Read-only wrapper around [`plan_editions`] for `perf_bench`: computes
+    /// candidate edition folds on a read-only pooled connection without
+    /// mutating the database, returning the number of planned folds.
+    #[cfg(feature = "perf-bench")]
+    #[doc(hidden)]
+    pub fn bench_plan_editions(&self) -> Result<usize> {
+        self.read(|c| Ok(plan_editions(c)?.len()))
+    }
+
+    /// Seeds a synthetic benchmark catalog in one SQLite write transaction so
+    /// 5k/25k-track fixtures build quickly while firing all real triggers
+    /// (FTS5, `node_file`, `lyrics_text_meta`, `stats_daily`) and maintaining
+    /// denormalised track columns.
+    #[cfg(feature = "perf-bench")]
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    pub fn bench_seed_catalog(
+        &self,
+        artists: &[Artist],
+        releases: &[nikgob_core::model::Release],
+        tracks: &[nikgob_core::model::Track],
+        sources: &[nikgob_core::model::Source],
+        lyrics: &[(nikgob_core::model::TrackId, Option<&str>, Option<&str>, bool, nikgob_core::model::UnixMs)],
+        lyrics_texts: &[(nikgob_core::model::TrackId, &str, Option<&str>, nikgob_core::model::UnixMs)],
+        likes: &[(nikgob_core::model::LikeTarget, nikgob_core::model::UnixMs)],
+        events: &[nikgob_core::model::Event],
+    ) -> Result<()> {
+        let device = self.device_id();
+        self.write(|tx| {
+            for a in artists {
+                upsert_artist_in(tx, a)?;
+            }
+            for r in releases {
+                crate::catalog::upsert_release_in(tx, r)?;
+            }
+            for t in tracks {
+                crate::catalog::upsert_track_in(tx, t)?;
+            }
+            for s in sources {
+                crate::catalog::add_source_in(tx, s)?;
+            }
+            {
+                let mut stmt = tx.prepare_cached(
+                    "INSERT INTO lyrics(track_id, synced, plain, instrumental, fetched_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5)
+                     ON CONFLICT(track_id) DO UPDATE SET synced = excluded.synced,
+                        plain = excluded.plain, instrumental = excluded.instrumental,
+                        fetched_at = excluded.fetched_at",
+                )?;
+                for &(track_id, synced, plain, instrumental, fetched_at) in lyrics {
+                    stmt.execute(params![track_id.to_string(), synced, plain, instrumental, fetched_at])?;
+                }
+            }
+            {
+                let mut stmt = tx.prepare_cached(
+                    "INSERT INTO lyrics_text(track_id, source, body, fetched_at)
+                     VALUES (?1, ?2, ?3, ?4)
+                     ON CONFLICT(track_id, source) DO UPDATE SET body = excluded.body,
+                        fetched_at = excluded.fetched_at",
+                )?;
+                for &(track_id, source, body, fetched_at) in lyrics_texts {
+                    stmt.execute(params![track_id.to_string(), source, body, fetched_at])?;
+                }
+            }
+            for &(target, at) in likes {
+                crate::playlists::set_like_in(tx, target, false, at, &device)?;
+            }
+            for e in events {
+                crate::events::insert_event(tx, e)?;
+            }
+            Ok(())
+        })
     }
 
     /// Once (`tracklists_reidentified.v1`, see the module docs).

@@ -351,6 +351,10 @@ impl Md3eUi {
     /// Whether a full-spectrum consumer (visualizer, or Now Playing's ring /
     /// reactive background shapes) is visible and needs 64-band FFT analysis.
     pub fn wants_bands(&self, state: &ViewState) -> bool {
+        let playing = state.player.status == nikgob_view::Status::Playing;
+        if !playing && self.pages.levels_bass <= 0.005 && !self.chrome.bands.iter().any(|&v| v > 0.005) {
+            return false;
+        }
         let ring_on = state.prefs.ring && state.prefs.cover_shape != nikgob_view::CoverShape::Original;
         let np_bands = ring_on || state.prefs.bg_shapes != nikgob_view::BgShapes::Off;
         let np_open = self.now_playing || self.chrome.np_covering || self.np_anim.target() > 0.5;
@@ -360,7 +364,10 @@ impl Md3eUi {
     /// Whether an ambient glow, lyrics pulse, or reactive card (Now Playing,
     /// the visualizer, the pane's lyrics, the settings' stage, or the
     /// «Любимые» heart while playing on Home) wants lightweight bass energy.
-    pub fn wants_bass(&self, _state: &ViewState) -> bool {
+    pub fn wants_bass(&self, state: &ViewState) -> bool {
+        if state.player.status != nikgob_view::Status::Playing && self.pages.levels_bass <= 0.005 {
+            return false;
+        }
         self.now_playing
             || self.chrome.np_covering
             || self.np_anim.target() > 0.5
@@ -599,7 +606,17 @@ mod tests {
         assert!(!ui.wants_bands(&state));
         assert!(!ui.wants_bass(&state));
 
-        // Home «Любимые» heart only needs bass, never a full 4096-pt FFT.
+        // While paused/stopped with settled levels, no consumer requests analysis.
+        state.player.status = nikgob_view::Status::Paused;
+        ui.now_playing = true;
+        state.prefs.ring = true;
+        state.prefs.cover_shape = nikgob_view::CoverShape::Circle;
+        assert!(!ui.wants_bands(&state));
+        assert!(!ui.wants_bass(&state));
+        ui.now_playing = false;
+
+        // While playing: Home «Любимые» heart only needs bass, never a full 4096-pt FFT.
+        state.player.status = nikgob_view::Status::Playing;
         ui.pages.wants_bass = true;
         assert!(!ui.wants_bands(&state));
         assert!(ui.wants_bass(&state));

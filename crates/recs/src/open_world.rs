@@ -44,14 +44,21 @@ use serde::{Deserialize, Serialize};
 use crate::analysis::Vector;
 use crate::embedding::Compact;
 use crate::index::{NICHE_FITS, NicheProbe, VectorIndex, euclid};
-use crate::model::{F_ALBUM_FIRST, F_IN_SESSION, F_IS_PREV, F_NEXT_ALBUM, F_SAME_ALBUM, Moment, UserModel, Weights};
+use crate::model::{
+    F_AFF_LONG, F_ALBUM_FIRST, F_IN_SESSION, F_INTERLUDE, F_IS_PREV, F_NEXT_ALBUM, F_RECENT3H, F_SAME_ALBUM,
+    F_SAME_LANE, F_SESS_CO, F_SKIP_PUSH, F_SOUND, HAND, Moment, UserModel, Weights,
+};
 use crate::pick::{Diversity, Item, Seen};
 use crate::profiles::LaneKey;
 use crate::rng::Rng;
 use crate::session::{Ended, Session};
 use crate::taste::HOUR_MS;
 use nikgob_core::model::{EventContext, EventOrigin, UnixMs};
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{OnceLock, RwLock};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
+
+/// Feature index of `"liked"` in [`crate::model::FEATURES`].
+const F_LIKED: usize = 2;
 
 /// A filter with fewer fitting library tracks than this is a niche…
 pub const NICHE_TRACKS: usize = 25;
@@ -77,7 +84,9 @@ const DARK_Z: f32 = -0.5;
 /// by this much at most (z units; sad words darker, happy ones brighter,
 /// a song without lyrics where its sound puts it).
 pub const VALENCE_NUDGE: f32 = 0.3;
-const BACKGROUND_Z: f32 = 0.6;
+/// Sliding window of recent releases/OSTs kept apart on the pull path so
+/// tracks from the same soundtrack or compilation do not play back-to-back.
+const RELEASE_WINDOW: usize = 4;
 /// The session's tracks the walk starts from, and the niche's best loved
 /// when the session has none.
 const WALK_SEEDS: usize = 5;
@@ -104,13 +113,25 @@ pub const WAVE_MODEL_RANKING: bool = false;
 /// [`WAVE_MODEL_RANKING`] as set for this process ([`set_model_ranking`]):
 /// 0 the constant, 1 off, 2 on.
 static MODEL_RANKING: AtomicU8 = AtomicU8::new(0);
+/// Weight of [`library_value`] beside the wave's un-penalized base pull in
+/// [`LibStepper`]: matches the model's logit spread to the pull scale.
+pub const WAVE_MODEL_BLEND: f32 = 0.35;
+/// Process override for [`WAVE_MODEL_BLEND`] (`u32::MAX` = unset).
+static MODEL_BLEND_BITS: AtomicU32 = AtomicU32::new(u32::MAX);
+/// Additive artist-fatigue weight in [`LibStepper`] (scales `artist_damp`
+/// to the blended score spread so repeated artists rotate cleanly within
+/// and across batches).
+const MODEL_ARTIST_FATIGUE: f32 = 3.0;
+/// Additive skipped-artist cooldown weight in [`LibStepper`].
+const MODEL_SKIP_ARTIST: f32 = 1.4;
 /// The model's candidates of the moment are gathered with this many of the
 /// filter's songs best by the wave's own pull (a wave starting with no
 /// session has the user's loves, the walk of the graph from them).
 const GATHER: usize = 200;
-/// The seeded jitter of a pick's value ([`WaveTurn::seed`]), as a radio
-/// picked by the model has: a wave started again does not open the same.
-const WAVE_JITTER: f32 = 0.15;
+/// The seeded jitter of a pick's value ([`WaveTurn::seed`]), applied once on
+/// the model path (±half this width): a wave started again does not open the
+/// same.
+const WAVE_JITTER: f32 = 0.20;
 /// Relative seeded tie-break jitter (±half this share) on the pull path when
 /// [`WaveTurn::seed`] is set.
 const PULL_JITTER: f32 = 0.18;
@@ -213,6 +234,123 @@ pub fn model_ranking() -> bool {
 /// offline evaluation measures both ways in one run.
 pub fn set_model_ranking(on: Option<bool>) {
     MODEL_RANKING.store(on.map_or(0, |o| if o { 2 } else { 1 }), Ordering::Relaxed);
+}
+
+/// Active [`WAVE_MODEL_BLEND`] (process override via [`set_model_blend`],
+/// else `NIKGOB_WAVE_MODEL_BLEND` env var when finite and non-negative, else
+/// [`WAVE_MODEL_BLEND`]).
+pub fn model_blend() -> f32 {
+    let bits = MODEL_BLEND_BITS.load(Ordering::Relaxed);
+    if bits != u32::MAX {
+        return f32::from_bits(bits);
+    }
+    static ENV: OnceLock<Option<f32>> = OnceLock::new();
+    ENV.get_or_init(|| {
+        std::env::var("NIKGOB_WAVE_MODEL_BLEND")
+            .ok()
+            .and_then(|s| s.trim().parse::<f32>().ok())
+            .filter(|v| v.is_finite() && *v >= 0.0)
+    })
+    .unwrap_or(WAVE_MODEL_BLEND)
+}
+
+/// Sets [`model_blend`] for this process (`None`: constant / env var).
+pub fn set_model_blend(blend: Option<f32>) {
+    let bits = blend.filter(|v| v.is_finite() && *v >= 0.0).map_or(u32::MAX, f32::to_bits);
+    MODEL_BLEND_BITS.store(bits, Ordering::Relaxed);
+}
+
+/// Process-overridable calibration knobs for «Моя волна» offline sweeps.
+///
+/// Defaults match the compiled constants verbatim so production behavior is
+/// unchanged until calibration results justify promoting new defaults. When
+/// unset, [`wave_tuning`] takes a single relaxed atomic check with zero lock
+/// contention.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct WaveTuning {
+    /// Clamp `weights.next.w[F_LIKED] >= 0.0` inside [`LibStepper`] so noisy
+    /// bulk-like drift never penalizes liked tracks.
+    pub guard_liked: bool,
+    /// Clamp `weights.next.w[F_SESS_CO] >= 0.0` inside [`LibStepper`].
+    pub guard_sess_co: bool,
+    /// Skip-risk penalty scale in [`library_value`] (default [`crate::radio::SKIP_VALUE`]).
+    pub skip_value: f32,
+    /// Saturation penalty scale in [`library_value`] (default [`crate::radio::COOL`]).
+    pub cool: f32,
+    /// Early-skip damping factor on the pull path (`(1 - w * p_skip).max(0.50)`).
+    pub pull_skip_weight: f32,
+    /// Repulsion strength around rejected sounds for library tracks.
+    pub new_push_lib: f32,
+    /// Penalty per unit of [`UserModel::worn`] on the pull path.
+    pub worn_pull: f32,
+    /// Additive artist-fatigue weight in [`LibStepper`].
+    pub model_artist_fatigue: f32,
+    /// Additive skipped-artist cooldown weight in [`LibStepper`].
+    pub model_skip_artist: f32,
+    /// Base slope of [`artist_damp_with`].
+    pub artist_fatigue_base: f32,
+    /// Extra progressive slope of [`artist_damp_with`] above [`ARTIST_FATIGUE_KNEE`].
+    pub artist_fatigue_extra: f32,
+    /// Temporary relative damping for a skipped artist on the pull/new path.
+    pub skip_artist_penalty: f32,
+    /// Seeded jitter width on the model path (`±half`).
+    pub wave_jitter: f32,
+    /// Relative seeded tie-break jitter width on the pull path (`±half`).
+    pub pull_jitter: f32,
+    /// Minimum `weights.next.seen` required to activate model ranking when
+    /// [`model_ranking`] is enabled (`0` = always active when enabled).
+    pub min_model_seen: u32,
+    /// Evaluate [`LibStepper`] using prior [`HAND`] weights instead of learned
+    /// `weights.next` (for offline learned-vs-hand ablation).
+    pub use_hand_next: bool,
+}
+
+impl WaveTuning {
+    pub const DEFAULT: Self = Self {
+        guard_liked: true,
+        guard_sess_co: true,
+        skip_value: crate::radio::SKIP_VALUE,
+        cool: crate::radio::COOL,
+        pull_skip_weight: 0.30,
+        new_push_lib: NEW_PUSH_LIB,
+        worn_pull: WORN_PULL,
+        model_artist_fatigue: MODEL_ARTIST_FATIGUE,
+        model_skip_artist: MODEL_SKIP_ARTIST,
+        artist_fatigue_base: ARTIST_FATIGUE_BASE,
+        artist_fatigue_extra: ARTIST_FATIGUE_EXTRA,
+        skip_artist_penalty: SKIP_ARTIST_PENALTY,
+        wave_jitter: WAVE_JITTER,
+        pull_jitter: PULL_JITTER,
+        min_model_seen: 0,
+        use_hand_next: false,
+    };
+}
+
+impl Default for WaveTuning {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
+static TUNING_ACTIVE: AtomicBool = AtomicBool::new(false);
+static TUNING: OnceLock<RwLock<Option<WaveTuning>>> = OnceLock::new();
+
+/// Active [`WaveTuning`] for this process (`WaveTuning::DEFAULT` unless set via
+/// [`set_wave_tuning`]).
+pub fn wave_tuning() -> WaveTuning {
+    if !TUNING_ACTIVE.load(Ordering::Relaxed) {
+        return WaveTuning::DEFAULT;
+    }
+    TUNING.get().and_then(|lock| lock.read().ok().and_then(|g| *g)).unwrap_or(WaveTuning::DEFAULT)
+}
+
+/// Overrides [`wave_tuning`] for this process (`None` restores defaults).
+pub fn set_wave_tuning(tuning: Option<WaveTuning>) {
+    let lock = TUNING.get_or_init(|| RwLock::new(None));
+    if let Ok(mut g) = lock.write() {
+        *g = tuning;
+        TUNING_ACTIVE.store(tuning.is_some(), Ordering::Relaxed);
+    }
 }
 
 /// Who a song is by, one identity for the library's songs and the
@@ -586,11 +724,7 @@ pub fn fits_filter(ctx: &WaveContext<'_>, filter: &WaveFilter, i: usize) -> bool
         }
         Character::Lively => m.axes_at(i).is_some_and(|a| a.energy >= LIVELY_Z),
         Character::Dark => m.axes_at(i).is_some_and(|a| a.brightness + VALENCE_NUDGE * m.song_type_at(i).lyric_valence() <= DARK_Z),
-        Character::Background => {
-            let t = m.song_type_at(i);
-            (ctx.background)(i)
-                || (t.lane() == crate::songtype::SongLane::Instrumental && t.background_dynamics() && m.axes_at(i).is_some_and(|a| a.energy.abs() <= BACKGROUND_Z))
-        }
+        Character::Background => m.background().score_with_basic(i, (ctx.background)(i)) >= crate::background::SUITS,
     };
     let scene = match filter.scene {
         Scene::All => true,
@@ -601,13 +735,21 @@ pub fn fits_filter(ctx: &WaveContext<'_>, filter: &WaveFilter, i: usize) -> bool
     character && scene
 }
 
-/// Whether a new song of the analysed preview `v` (raw) is of `character`
-/// (an unknown sound says nothing).
-fn character_of_new(m: &UserModel, character: Character, v: Option<&Vector>) -> bool {
-    let Some(v) = v else { return true };
-    let a = m.axes_of(&m.embed(v));
+/// Whether a new song of the analysed preview `v` (raw) and optional `lane`
+/// is of `character` (an unknown sound says nothing except for conservative
+/// cold-start vocal rejection on [`Character::Background`]).
+fn character_of_new(m: &UserModel, character: Character, v: Option<&Vector>, lane: Option<LaneKey>) -> bool {
+    let Some(v) = v else {
+        if character == Character::Background && !m.has_behavioral_background() && matches!(lane, Some(LaneKey::Sung(_))) {
+            return false;
+        }
+        return true;
+    };
+    let e = m.embed(v);
+    let a = m.axes_of(&e);
     match character {
-        Character::Any | Character::Background => true,
+        Character::Any => true,
+        Character::Background => m.background().suits_preview(&e, a.energy, a.steadiness, v[crate::mood::LOUDNESS], lane),
         Character::Calm => a.energy <= CALM_Z + NICHE_ENERGY_SLACK && v[crate::mood::LOUDNESS] <= CALM_LOUDNESS,
         Character::Lively => a.energy >= LIVELY_Z - NICHE_ENERGY_SLACK,
         Character::Dark => a.brightness <= DARK_Z + NICHE_ENERGY_SLACK,
@@ -654,7 +796,7 @@ pub fn still_fits(ctx: &WaveContext<'_>, filter: &WaveFilter, c: &OpenCandidate)
     if m.dislike_near_of(&m.embed(v)) >= MISFIT_DISLIKE {
         return false;
     }
-    if !character_of_new(m, filter.character, Some(v)) {
+    if !character_of_new(m, filter.character, Some(v), c.lane) {
         return false;
     }
     let artist_tracks = (ctx.artist_tracks)(&c.track);
@@ -762,7 +904,10 @@ pub fn next(ctx: &WaveContext<'_>, pool: &[OpenCandidate], filter: &WaveFilter, 
 
 /// [`next`] knowing the wave's `turn`: what is queued, its seed.
 pub fn next_turn(ctx: &WaveContext<'_>, pool: &[OpenCandidate], filter: &WaveFilter, session: &Session, n: usize, served: &HashSet<String>, turn: WaveTurn<'_>) -> WaveNext {
-    next_ranked(ctx, pool, filter, session, n, served, model_ranking(), turn)
+    let tuning = wave_tuning();
+    let seen = ctx.learned.unwrap_or(&ctx.model.weights).next.seen;
+    let by_model = model_ranking() && seen >= tuning.min_model_seen;
+    next_ranked(ctx, pool, filter, session, n, served, by_model, turn)
 }
 
 /// [`next`], the library ranked `by_model` ([`WAVE_MODEL_RANKING`]) or by
@@ -777,6 +922,23 @@ fn next_ranked(
     served: &HashSet<String>,
     by_model: bool,
     turn: WaveTurn<'_>,
+) -> WaveNext {
+    next_with(ctx, pool, filter, session, n, served, by_model, turn, wave_tuning())
+}
+
+/// [`next_ranked`] with explicit [`WaveTuning`] (avoids mutating global state
+/// during parallel unit tests).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn next_with(
+    ctx: &WaveContext<'_>,
+    pool: &[OpenCandidate],
+    filter: &WaveFilter,
+    session: &Session,
+    n: usize,
+    served: &HashSet<String>,
+    by_model: bool,
+    turn: WaveTurn<'_>,
+    tuning: WaveTuning,
 ) -> WaveNext {
     let m = ctx.model;
     let now = m.now();
@@ -824,10 +986,18 @@ fn next_ranked(
     // ([`ArtistKey`]).
     let lib_artist = |i: usize| ArtistKey::of_track(m, i).label(|| format!("track:{i}"));
     let mut order: Vec<String> = session.tracks().filter_map(|p| m.position(p.track)).map(lib_artist).collect();
+    let mut release_order: Vec<Option<u64>> = session.tracks().map(|p| m.position(p.track).and_then(|i| m.release_at(i))).collect();
     for (k, q) in turn.queued.iter().enumerate() {
         match q {
-            Ahead::Track(t) => order.extend(m.position(*t).map(lib_artist)),
-            Ahead::New(a) => order.push(a.label(|| format!("queued:{k}"))),
+            Ahead::Track(t) => {
+                let pos = m.position(*t);
+                order.extend(pos.map(lib_artist));
+                release_order.push(pos.and_then(|i| m.release_at(i)));
+            }
+            Ahead::New(a) => {
+                order.push(a.label(|| format!("queued:{k}")));
+                release_order.push(None);
+            }
         }
     }
     // Smooth cross-call artist fatigue from artists served by this wave so far
@@ -873,6 +1043,8 @@ fn next_ranked(
             }
         }
     }
+    let new_rejected_at_len = rejected_at.len();
+    let new_rejected_emb_len = rejected_emb.len();
     if part_on(Part::Rejected) {
         for (t, w) in session.pushed(m) {
             if let Some(e) = m.position(t).and_then(|i| m.embedded_at(i)) {
@@ -937,8 +1109,10 @@ fn next_ranked(
             .fold(0.0f32, f32::max)
     };
     let pull = |i: usize| {
-        let aff = (m.tracks[i].aff_long(now).max(0.0) / 3.0).tanh();
-        let hot = (m.tracks[i].aff_hot(now).max(0.0) / 2.0).tanh();
+        // `aff_long` and `aff_hot` are already `tanh`-squashed inside
+        // `TrackStats`; keep them linear in `[0, 1]` here.
+        let aff = m.tracks[i].aff_long(now).max(0.0);
+        let hot = m.tracks[i].aff_hot(now).max(0.0);
         let link = walk.get(&i).copied().unwrap_or(0.0).min(1.0);
         let near = match (m.embedded_at(i), anchor.as_ref()) {
             (Some(e), Some(a)) => (-euclid(e, a) / scale).exp(),
@@ -979,7 +1153,7 @@ fn next_ranked(
         }
         c
     };
-    let artist_damp = |load: f32| ARTIST_FATIGUE_BASE * load + ARTIST_FATIGUE_EXTRA * (load - ARTIST_FATIGUE_KNEE).max(0.0);
+    let pull_base = |i: usize| pull(i) + moment(i);
     // On the pull path, apply the learned early-skip predictor (with any online
     // attuned weights) lightly so high-skip-risk songs step back naturally.
     let pull_skip = (!by_model).then(|| (m.moment_light(session, now), ctx.learned.copied().unwrap_or(m.weights)));
@@ -989,28 +1163,29 @@ fn next_ranked(
     // pull multiplicatively so loved artists rotate cleanly without dropping
     // below unheard filler.
     let pulled = |i: usize| {
-        let base = pull(i) + moment(i);
+        let base = pull_base(i);
         let scaled = if base > 0.0 {
             let ak = lib_artist(i);
             let load = artist_load.get(ak.as_str()).copied().unwrap_or(0.0);
             let skip_art = skipped_artists.get(ak.as_str()).copied().unwrap_or(0.0);
-            let fatigue_factor = 1.0 / (1.0 + fatigue_scale * artist_damp(load) + breadth * SKIP_ARTIST_PENALTY * skip_art);
-            let bliss_p = m.embedded_at(i).map_or(0.0, |e| pushed(e));
+            let damp = artist_damp_with(load, tuning.artist_fatigue_base, tuning.artist_fatigue_extra);
+            let fatigue_factor = 1.0 / (1.0 + fatigue_scale * damp + breadth * tuning.skip_artist_penalty * skip_art);
+            let bliss_p = m.embedded_at(i).map_or(0.0, pushed);
             let neural_p = if !rejected_emb.is_empty() {
                 ctx.index.and_then(|idx| idx.embedding(m.id(i))).map_or(0.0, |c| neural_pushed(&c))
             } else {
                 0.0
             };
-            let push_factor = 1.0 - NEW_PUSH_LIB * bliss_p.max(neural_p);
+            let push_factor = 1.0 - tuning.new_push_lib * bliss_p.max(neural_p);
             let dislike_factor = 1.0 - 0.5 * m.taste.dislike_near_at(i);
             let skip_factor = if let Some((mo, w)) = pull_skip.as_ref() {
                 let p_skip = m.skip_risk(i, w.skip.p(&m.skip_features(mo, i, EventContext::Radio))).clamp(0.0, 0.92);
-                (1.0 - 0.30 * p_skip).max(0.50)
+                (1.0 - tuning.pull_skip_weight * p_skip).max(0.50)
             } else {
                 1.0
             };
             let jitter_factor = if turn.seed != 0 {
-                1.0 + PULL_JITTER * (Rng::derive(turn.seed, i as u64).f32() - 0.5)
+                1.0 + tuning.pull_jitter * (Rng::derive(turn.seed, i as u64).f32() - 0.5)
             } else {
                 1.0
             };
@@ -1018,7 +1193,7 @@ fn next_ranked(
         } else {
             base
         };
-        scaled - WORN_PULL * m.worn(i)
+        scaled - tuning.worn_pull * m.worn(i)
     };
     // One version of a song a session ([`UserModel::work_at`]: an off
     // vocal or a TV size of a song played, queued or served is that song).
@@ -1041,10 +1216,28 @@ fn next_ranked(
         new_works.clear();
     }
     // A recording let in again may play; another version of its song not.
-    let mut lib: Vec<(f32, usize)> =
-        fitting.iter().copied().filter(|&i| free(i) && (!works.contains(&m.work_at(i)) || again.contains(m.id(i).to_string().as_str()))).map(|i| (pulled(i), i)).collect();
+    // On the model path, pass un-penalized base pull into [`LibStepper`] so
+    // fatigue, dislikes, skip risk, and jitter are applied once (never double-
+    // counted).
+    let mut lib: Vec<(f32, usize)> = fitting
+        .iter()
+        .copied()
+        .filter(|&i| free(i) && (!works.contains(&m.work_at(i)) || again.contains(m.id(i).to_string().as_str())))
+        .map(|i| (if by_model { pull_base(i) } else { pulled(i) }, i))
+        .collect();
     lib.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
-    let mut stepper = by_model.then(|| LibStepper::new(ctx, session, turn, &lib, avoid));
+    let mut stepper = by_model.then(|| {
+        let penalty = StepperPenalty {
+            artist_load: artist_load.iter().map(|(&k, &v)| (k.to_owned(), v)).collect(),
+            skipped_artists: skipped_artists.clone(),
+            fatigue_scale,
+            breadth,
+            rejected_new_at: rejected_at[..new_rejected_at_len].to_vec(),
+            rejected_new_emb: rejected_emb[..new_rejected_emb_len].to_vec(),
+            scale,
+        };
+        LibStepper::new(ctx, session, turn, &lib, avoid, penalty, tuning)
+    });
 
     // The pool's: its weight and its links, times the independent seeds
     // that reach it (its linked songs' distinct artists among the seeds).
@@ -1062,7 +1255,7 @@ fn next_ranked(
         if dislike >= MISFIT_DISLIKE {
             continue;
         }
-        if !character_of_new(m, filter.character, c.vector.as_ref()) {
+        if !character_of_new(m, filter.character, c.vector.as_ref(), c.lane) {
             continue;
         }
         let artist_tracks = (ctx.artist_tracks)(&c.track);
@@ -1128,7 +1321,8 @@ fn next_ranked(
             let label = ak.label(String::new);
             let load = artist_load.get(label.as_str()).copied().unwrap_or(0.0);
             let skip_load = skipped_artists.get(label.as_str()).copied().unwrap_or(0.0);
-            let damp = fatigue_scale * artist_damp(load) + breadth * SKIP_ARTIST_PENALTY * skip_load;
+            let damp = fatigue_scale * artist_damp_with(load, tuning.artist_fatigue_base, tuning.artist_fatigue_extra)
+                + breadth * tuning.skip_artist_penalty * skip_load;
             if damp > 0.0 {
                 score /= 1.0 + damp;
             }
@@ -1162,6 +1356,15 @@ fn next_ranked(
         (want_lib, (n - want_lib).min(ext.len()))
     };
     let ext_artist = |k: usize| ArtistKey::of_new(ctx, &pool[k]).label(|| format!("new:{}", pool[k].key));
+    let lib_release = |i: usize| m.release_at(i);
+    let ext_release = |k: usize| -> Option<u64> {
+        let album = pool[k].track.album.as_ref()?;
+        if let Some(id) = album.id.as_ref() {
+            return Some(crate::pick::token(id.to_string().as_bytes()));
+        }
+        let key = album.title.trim().to_lowercase();
+        (!key.is_empty()).then(|| crate::pick::token(key.as_bytes()))
+    };
     let mut picks: Vec<WavePick> = Vec::with_capacity(want_lib + want_new);
     let (mut took_lib, mut took_new) = (0usize, 0usize);
     let mut per_artist: HashMap<String, usize> = HashMap::new();
@@ -1175,19 +1378,21 @@ fn next_ranked(
             && took_new < want_new
             && (took_lib >= want_lib || (took_new as f32 + 0.5) * (want_lib + want_new) as f32 <= want_new as f32 * (took_lib + took_new + 1) as f32);
         let recent: Vec<String> = order.iter().rev().take(avoid).cloned().collect();
+        let recent_releases: Vec<u64> = release_order.iter().rev().take(RELEASE_WINDOW).flatten().copied().collect();
         let pick = if new_turn {
-            take_next(&mut ext, &ext_artist, &recent, &per_artist, cap).map(|(s, k, a)| {
+            take_next(&mut ext, &ext_artist, &ext_release, &recent, &recent_releases, &per_artist, cap).map(|(s, k, a)| {
                 if let Some(st) = stepper.as_mut() {
-                    st.play_new(Ahead::of_new(ctx, &pool[k]));
+                    st.play_new(Ahead::of_new(ctx, &pool[k]), true);
                 }
-                WavePick { item: Item::Stream(pool[k].track.id.clone()), score: s, new: true, artist: a }
+                (WavePick { item: Item::Stream(pool[k].track.id.clone()), score: s, new: true, artist: a }, ext_release(k))
             })
         } else if let Some(st) = stepper.as_mut() {
-            st.pick(&per_artist, cap, &lib_artist).map(|(s, i, a)| WavePick { item: Item::Track(m.id(i)), score: s, new: false, artist: a })
+            st.pick(&per_artist, cap, &lib_artist).map(|(s, i, a)| (WavePick { item: Item::Track(m.id(i)), score: s, new: false, artist: a }, lib_release(i)))
         } else {
-            take_next(&mut lib, &lib_artist, &recent, &per_artist, cap).map(|(s, i, a)| WavePick { item: Item::Track(m.id(i)), score: s, new: false, artist: a })
+            take_next(&mut lib, &lib_artist, &lib_release, &recent, &recent_releases, &per_artist, cap)
+                .map(|(s, i, a)| (WavePick { item: Item::Track(m.id(i)), score: s, new: false, artist: a }, lib_release(i)))
         };
-        let Some(p) = pick else {
+        let Some((p, picked_release)) = pick else {
             if new_turn {
                 took_new = want_new;
             } else {
@@ -1232,6 +1437,7 @@ fn next_ranked(
         }
         *per_artist.entry(p.artist.clone()).or_default() += 1;
         order.push(p.artist.clone());
+        release_order.push(picked_release);
         picks.push(p);
     }
     // The new songs it is about to play without a preview: the picked, and
@@ -1297,50 +1503,89 @@ fn picks_work(p: &WavePick, pool: &[OpenCandidate], known: &HashMap<usize, Strin
     Some(known.get(&k).cloned().unwrap_or_else(|| crate::discover::stream_work_key(&pool[k].track)))
 }
 
+/// Progressive relative fatigue curve for repeated wave plays of an artist:
+/// light after a single play, steeper on repeated plays to break ping-pong.
+fn artist_damp_with(load: f32, base: f32, extra: f32) -> f32 {
+    base * load + extra * (load - ARTIST_FATIGUE_KNEE).max(0.0)
+}
+
+/// Cross-call and intra-batch penalty state carried by [`LibStepper`].
+struct StepperPenalty {
+    artist_load: HashMap<String, f32>,
+    skipped_artists: HashMap<String, f32>,
+    fatigue_scale: f32,
+    breadth: f32,
+    /// Rejected new stream songs (not in `session.pushed`) so library picks
+    /// near them still step back without double-counting library rejections.
+    rejected_new_at: Vec<(Vector, f32)>,
+    rejected_new_emb: Vec<(Compact, f32)>,
+    scale: f32,
+}
+
 /// The library's picks of a wave by the user model ([`WAVE_MODEL_RANKING`]),
 /// one at a time as a radio picked by the model takes them
-/// ([`crate::radio`]): each the best by its value ([`library_value`]) at the
-/// moment of the session as if the songs queued and the picks before it
-/// played to the end, plus the wave's own pull (the love, the walk of the
-/// graph, the sound of the session: measured on the owner's history, the
-/// model's value alone lost a tenth of what the wave's picks are listened
-/// to, and with the pull beside it most of that came back). The model's
-/// candidates of each moment are gathered with the filter's best by the
-/// pull ([`GATHER`]), and all are ranked by the one value; the rules of a radio keep them apart (an
-/// artist within three, an album twice within ten, a world thrice running)
-/// beside the wave's own artist cap. The album's own pull (the next on it,
-/// another's first, the same album, the same song, a song of the session)
-/// is left out: a wave is no album. A new song placed between them counts
-/// as played (its time goes by, the rules see its artist when the library
-/// knows it); an artist comes back after one other for a user who often
-/// plays an artist twice running ([`ARTIST_AGAIN`]).
+/// ([`crate::radio`]): each the best by its calibrated blend of the wave's
+/// un-penalized base pull plus [`model_blend`] × [`library_value`] at the
+/// session's moment as if the songs queued and the picks before it played to
+/// the end, minus smooth cross-call and intra-batch artist fatigue, skipped-
+/// artist cooldown, and single seeded jitter. The model's candidates of each
+/// moment are gathered with the filter's best by the pull ([`GATHER`]), and
+/// the rules of a radio keep them apart (an artist within three, an album
+/// twice within ten, a world thrice running) beside the wave's own artist
+/// cap. Album continuity and short-rest recency features are zeroed and
+/// domain-invariant signs (skip repulsion, sound coherence, long affinity,
+/// liked, session co-occurrence, lane coherence, interlude penalty) are
+/// guarded so noisy history never inverts them.
 struct LibStepper<'a> {
     m: &'a UserModel,
     index: Option<&'a VectorIndex<TrackId>>,
     weights: Weights,
+    blend: f32,
     sim: Session,
     ts: UnixMs,
     /// What the rules see placed before: its artist, album, world.
     seq: Vec<([u64; 1], Option<u64>, Option<u64>)>,
     rules: Diversity,
-    /// The filter's free songs by the wave's own pull, the best first.
+    /// The filter's free songs by the wave's un-penalized base pull, best first.
     by_pull: Vec<usize>,
-    /// Each one's pull.
+    /// Each one's un-penalized base pull.
     pull: HashMap<usize, f32>,
     free: HashSet<usize>,
     taken: HashSet<usize>,
     seed: u64,
     /// New songs placed with no artist the library knows.
     unknown: u64,
+    penalty: StepperPenalty,
+    tuning: WaveTuning,
 }
 
 impl<'a> LibStepper<'a> {
     /// `avoid`: the last this many artists are kept out of a pick.
-    fn new(ctx: &WaveContext<'a>, session: &Session, turn: WaveTurn<'_>, lib: &[(f32, usize)], avoid: usize) -> Self {
+    fn new(ctx: &WaveContext<'a>, session: &Session, turn: WaveTurn<'_>, lib: &[(f32, usize)], avoid: usize, penalty: StepperPenalty, tuning: WaveTuning) -> Self {
         let m = ctx.model;
         let mut weights = ctx.learned.copied().unwrap_or(m.weights);
-        for f in [F_NEXT_ALBUM, F_ALBUM_FIRST, F_IS_PREV, F_IN_SESSION, F_SAME_ALBUM] {
+        if tuning.use_hand_next {
+            weights.next.w = HAND;
+        }
+        // Album continuity, exact repeats, and short-rest recency do not
+        // belong in a wave (the wave rests songs via `rest_of`).
+        for f in [F_NEXT_ALBUM, F_ALBUM_FIRST, F_IS_PREV, F_IN_SESSION, F_SAME_ALBUM, F_RECENT3H] {
             weights.next.w[f] = 0.0;
+        }
+        // Domain-invariant sign guards: noisy listening history must never
+        // invert skip repulsion, sound coherence, long affinity, lane
+        // coherence, or interlude avoidance.
+        weights.next.w[F_AFF_LONG] = weights.next.w[F_AFF_LONG].max(0.0);
+        weights.next.w[F_SOUND] = weights.next.w[F_SOUND].max(0.0);
+        weights.next.w[F_SKIP_PUSH] = weights.next.w[F_SKIP_PUSH].max(HAND[F_SKIP_PUSH]);
+        weights.next.w[F_SAME_LANE] = weights.next.w[F_SAME_LANE].max(0.0);
+        weights.next.w[F_INTERLUDE] = weights.next.w[F_INTERLUDE].min(0.0);
+        if tuning.guard_liked {
+            debug_assert_eq!(crate::model::FEATURES[F_LIKED], "liked");
+            weights.next.w[F_LIKED] = weights.next.w[F_LIKED].max(0.0);
+        }
+        if tuning.guard_sess_co {
+            weights.next.w[F_SESS_CO] = weights.next.w[F_SESS_CO].max(0.0);
         }
         let sim = session.clone();
         let ts = sim.last_ts().unwrap_or(m.now());
@@ -1348,15 +1593,43 @@ impl<'a> LibStepper<'a> {
         let free = by_pull.iter().copied().collect();
         let pull = lib.iter().map(|&(p, i)| (i, p)).collect();
         let rules = Diversity { artist_window: avoid + 1, ..Diversity::default() };
-        let mut s = Self { m, index: ctx.index, weights, sim, ts, seq: Vec::new(), rules, by_pull, pull, free, taken: HashSet::new(), seed: turn.seed, unknown: 0 };
+        let mut s = Self {
+            m,
+            index: ctx.index,
+            weights,
+            blend: model_blend(),
+            sim,
+            ts,
+            seq: Vec::new(),
+            rules,
+            by_pull,
+            pull,
+            free,
+            taken: HashSet::new(),
+            seed: turn.seed,
+            unknown: 0,
+            penalty,
+            tuning,
+        };
         let placed: Vec<usize> = s.sim.tracks().filter_map(|p| m.position(p.track)).collect();
         for i in placed {
             s.seq.push(s.seen_of(i));
         }
+        // Queued items are already represented in `turn.recent_artists` when
+        // served by `Bandit`; seed `artist_load` from `turn.queued` when
+        // `recent_artists` is empty (direct callers or pre-queued items).
+        let seed_fatigue = turn.recent_artists.is_empty();
         for &q in turn.queued {
             match q {
-                Ahead::Track(t) => s.play(t),
-                Ahead::New(_) => s.play_new(q),
+                Ahead::Track(t) => {
+                    s.play(t);
+                    if seed_fatigue
+                        && let Some(i) = m.position(t)
+                    {
+                        s.note_artist(ArtistKey::of_track(m, i).label(String::new));
+                    }
+                }
+                Ahead::New(_) => s.play_new(q, seed_fatigue),
             }
         }
         s
@@ -1379,13 +1652,56 @@ impl<'a> LibStepper<'a> {
         h.finish()
     }
 
+    /// Advances smooth artist fatigue by one pick inside this batch.
+    fn note_artist(&mut self, label: String) {
+        let decay = 0.5f32.powf(1.0 / ARTIST_FATIGUE_HALF);
+        for v in self.penalty.artist_load.values_mut() {
+            *v *= decay;
+        }
+        self.penalty.artist_load.retain(|_, v| *v >= 1e-3);
+        if !label.is_empty() {
+            *self.penalty.artist_load.entry(label).or_default() += 1.0;
+        }
+    }
+
+    /// Repulsion (`0..=1`) from rejected new stream songs (not in
+    /// `session.pushed`).
+    fn rejected_new_push(&self, i: usize) -> f32 {
+        if self.penalty.rejected_new_at.is_empty() && self.penalty.rejected_new_emb.is_empty() {
+            return 0.0;
+        }
+        let bliss_p = self.m.embedded_at(i).map_or(0.0, |e| {
+            self.penalty
+                .rejected_new_at
+                .iter()
+                .map(|(r, w)| w * (-(euclid(e, r) / (0.75 * self.penalty.scale)).powi(2)).exp())
+                .fold(0.0f32, f32::max)
+        });
+        let neural_p = if !self.penalty.rejected_new_emb.is_empty() {
+            self.index.and_then(|idx| idx.embedding(self.m.id(i))).map_or(0.0, |c| {
+                self.penalty
+                    .rejected_new_emb
+                    .iter()
+                    .map(|(r, w)| w * ((c.cosine(r) - 0.72) / 0.28).clamp(0.0, 1.0))
+                    .fold(0.0f32, f32::max)
+            })
+        } else {
+            0.0
+        };
+        bliss_p.max(neural_p)
+    }
+
     /// A new song of the services plays in the simulated session: its time
-    /// goes by, and the rules see its artist ([`ArtistKey`]).
-    fn play_new(&mut self, q: Ahead) {
+    /// goes by, and the rules (and intra-batch fatigue when `count_fatigue`)
+    /// see its artist ([`ArtistKey`]).
+    fn play_new(&mut self, q: Ahead, count_fatigue: bool) {
         let Ahead::New(a) = q else { return };
         self.ts += SIM_MS;
         self.unknown += 1;
         self.seq.push(([Self::artist_hash(a, (1, self.unknown))], None, None));
+        if count_fatigue {
+            self.note_artist(a.label(String::new));
+        }
     }
 
     /// `t` plays to its end in the simulated session.
@@ -1418,7 +1734,21 @@ impl<'a> LibStepper<'a> {
         let seen: Vec<Seen<'_>> = self.seq[from..].iter().map(|(a, b, w)| (&a[..], *b, *w)).collect();
         let mut best: Option<(usize, f32, usize)> = None;
         for c in cands {
-            let value = library_value(m, &mo, &self.weights, c, push.as_ref()) + self.pull.get(&c).copied().unwrap_or(0.0) + WAVE_JITTER * Rng::derive(self.seed, c as u64).f32();
+            let base_pull = self.pull.get(&c).copied().unwrap_or(0.0);
+            let model_val = library_value_with(m, &mo, &self.weights, c, push.as_ref(), self.tuning);
+            let ak = ArtistKey::of_track(m, c).label(String::new);
+            let load = if ak.is_empty() { 0.0 } else { self.penalty.artist_load.get(ak.as_str()).copied().unwrap_or(0.0) };
+            let skip_art = if ak.is_empty() { 0.0 } else { self.penalty.skipped_artists.get(ak.as_str()).copied().unwrap_or(0.0) };
+            let damp = artist_damp_with(load, self.tuning.artist_fatigue_base, self.tuning.artist_fatigue_extra);
+            let artist_penalty = self.penalty.fatigue_scale * self.tuning.model_artist_fatigue * damp
+                + self.penalty.breadth * self.tuning.model_skip_artist * skip_art;
+            let new_push = self.rejected_new_push(c);
+            let jitter = if self.seed != 0 {
+                self.tuning.wave_jitter * (Rng::derive(self.seed, c as u64).f32() - 0.5)
+            } else {
+                0.0
+            };
+            let value = base_pull + self.blend * model_val - artist_penalty - self.tuning.new_push_lib * new_push + jitter;
             let (a, b, w) = self.seen_of(c);
             let over = per.get(&artist(c)).copied().unwrap_or(0) >= cap;
             let broken = self.rules.weighted(&seen, (&a[..], b, w)) + 2 * usize::from(over);
@@ -1429,6 +1759,7 @@ impl<'a> LibStepper<'a> {
         let (_, value, c) = best?;
         self.taken.insert(c);
         self.play(m.id(c));
+        self.note_artist(ArtistKey::of_track(m, c).label(String::new));
         Some((value, c, artist(c)))
     }
 }
@@ -1442,27 +1773,45 @@ impl<'a> LibStepper<'a> {
 /// holds them. A radio's bonus for a song rested long is left out:
 /// the wave rests a song by its own rule ([`rest_of`]), and the bonus
 /// took the songs the user plays again over the ones the user loves now.
+#[allow(dead_code)]
 pub(crate) fn library_value(m: &UserModel, moment: &Moment, weights: &Weights, i: usize, push: Option<&crate::model::PushProbe<'_>>) -> f32 {
-    use crate::radio::{COOL, SKIP_VALUE};
+    library_value_with(m, moment, weights, i, push, wave_tuning())
+}
+
+fn library_value_with(m: &UserModel, moment: &Moment, weights: &Weights, i: usize, push: Option<&crate::model::PushProbe<'_>>, tuning: WaveTuning) -> f32 {
     let mut f = m.features(moment, i);
     if let Some(p) = push {
         f[crate::model::F_SKIP_PUSH] = m.skip_push_by(p, i);
     }
     let relevance = weights.next.score(&f);
     let p_skip = m.skip_risk(i, weights.skip.p(&m.skip_features(moment, i, EventContext::Radio))).min(0.99);
-    relevance + SKIP_VALUE * (1.0 - p_skip).ln() - m.taste.dislike_near_at(i) - COOL * m.taste.saturation_at(i)
+    relevance + tuning.skip_value * (1.0 - p_skip).ln() - m.taste.dislike_near_at(i) - tuning.cool * m.taste.saturation_at(i)
 }
 
 /// Takes the best of `list` (best first) whose artist is not among the
-/// last two picks (`recent`) nor at `cap`, looking a little way down;
-/// else the best whose artist is under `cap`; else the best.
-fn take_next(list: &mut Vec<(f32, usize)>, artist: &dyn Fn(usize) -> String, recent: &[String], per: &HashMap<String, usize>, cap: usize) -> Option<(f32, usize, String)> {
+/// last two picks (`recent`), whose release is not among the last
+/// [`RELEASE_WINDOW`] picks (`recent_releases`), and whose artist is under
+/// `cap`, looking a little way down; falling back cleanly when the pool is
+/// narrow (e.g. a single-album filter).
+fn take_next(
+    list: &mut Vec<(f32, usize)>,
+    artist: &dyn Fn(usize) -> String,
+    release: &dyn Fn(usize) -> Option<u64>,
+    recent: &[String],
+    recent_releases: &[u64],
+    per: &HashMap<String, usize>,
+    cap: usize,
+) -> Option<(f32, usize, String)> {
     const LOOK: usize = 48;
     let under = |k: usize| per.get(&artist(k)).copied().unwrap_or(0) < cap;
+    let fresh_artist = |k: usize| !recent.contains(&artist(k));
+    let fresh_release = |k: usize| release(k).is_none_or(|r| !recent_releases.contains(&r));
     let at = list
         .iter()
         .take(LOOK)
-        .position(|&(_, k)| !recent.contains(&artist(k)) && under(k))
+        .position(|&(_, k)| fresh_artist(k) && fresh_release(k) && under(k))
+        .or_else(|| list.iter().take(LOOK).position(|&(_, k)| fresh_artist(k) && under(k)))
+        .or_else(|| list.iter().take(LOOK).position(|&(_, k)| fresh_release(k) && under(k)))
         .or_else(|| list.iter().take(LOOK).position(|&(_, k)| under(k)))
         .or_else(|| (!list.is_empty()).then_some(0))?;
     let (s, k) = list.remove(at);

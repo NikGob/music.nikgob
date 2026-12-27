@@ -15,7 +15,7 @@ use egui::{
     Stroke, Ui, Vec2, WidgetInfo, WidgetType, pos2, vec2,
 };
 
-use super::{anim, common, paint, paint::Radii};
+use super::{anim, button::Glyph, common, paint, paint::Radii};
 use crate::{
     Icon, Theme, TypeRole,
     tokens::{Elevation, shape, state},
@@ -50,6 +50,11 @@ const PHONE_LABEL_HEIGHT: f32 = 30.0;
 pub struct MenuItem {
     pub label: String,
     pub icon: Option<Icon>,
+    /// Optional custom leading content.  Like [`IconButton::glyph`], this
+    /// paints in the icon slot while keeping the row's label and semantics.
+    /// It is useful for a small expressive mark that has no Material Symbol
+    /// (the karaoke microphone, for example).
+    pub glyph: Option<Glyph>,
     pub shortcut: Option<String>,
     pub enabled: bool,
     pub selected: bool,
@@ -62,6 +67,7 @@ impl MenuItem {
         Self {
             label: label.into(),
             icon: None,
+            glyph: None,
             shortcut: None,
             enabled: true,
             selected: false,
@@ -72,6 +78,15 @@ impl MenuItem {
 
     pub fn icon(mut self, icon: Icon) -> Self {
         self.icon = Some(icon);
+        self.glyph = None;
+        self
+    }
+
+    /// Draw custom leading content in the row's 24 dp icon slot.  Setting a
+    /// glyph clears an icon previously supplied with [`Self::icon`].
+    pub fn glyph(mut self, glyph: Glyph) -> Self {
+        self.glyph = Some(glyph);
+        self.icon = None;
         self
     }
 
@@ -889,15 +904,12 @@ impl Menu {
                         }
 
                         let mut x = row.left() + 16.0;
-                        if let Some(icon) = item.icon {
-                            icon.widget(item.selected, icon_ink.gamma_multiply(alpha), 24.0)
-                                .paint_at(
-                                    ui,
-                                    Rect::from_center_size(
-                                        pos2(x + 12.0, row.center().y),
-                                        Vec2::splat(24.0),
-                                    ),
-                                );
+                        let icon_rect = Rect::from_center_size(pos2(x + 12.0, row.center().y), Vec2::splat(24.0));
+                        if let Some(glyph) = item.glyph {
+                            glyph(ui.painter(), icon_rect, icon_ink.gamma_multiply(alpha));
+                            x += 24.0 + 16.0;
+                        } else if let Some(icon) = item.icon {
+                            icon.widget(item.selected, icon_ink.gamma_multiply(alpha), 24.0).paint_at(ui, icon_rect);
                             x += 24.0 + 16.0;
                         }
                         let mut right = row.right() - 16.0;
@@ -974,7 +986,7 @@ fn measure(painter: &Painter, entries: &[Entry], ink: Color32) -> Vec2 {
         match entry {
             Entry::Item(item) => {
                 let mut w = 12.0 + 12.0;
-                if item.icon.is_some() {
+                if item.icon.is_some() || item.glyph.is_some() {
                     w += 24.0 + 12.0;
                 }
                 w += common::plain(painter, &item.label, label_style, ink).size().x;
@@ -1141,11 +1153,12 @@ fn paint_item(ui: &Ui, row: Rect, item: &MenuItem, r: &Response, highlighted: bo
     paint::state_layer(ui.painter(), row, radii, if glass { ink } else { content }, layer);
 
     let mut x = row.left() + 12.0;
-    if let Some(icon) = item.icon {
-        icon.widget(item.selected, variant, 24.0).paint_at(
-            ui,
-            Rect::from_center_size(pos2(x + 12.0, row.center().y), Vec2::splat(24.0)),
-        );
+    let icon_rect = Rect::from_center_size(pos2(x + 12.0, row.center().y), Vec2::splat(24.0));
+    if let Some(glyph) = item.glyph {
+        glyph(ui.painter(), icon_rect, variant);
+        x += 24.0 + 12.0;
+    } else if let Some(icon) = item.icon {
+        icon.widget(item.selected, variant, 24.0).paint_at(ui, icon_rect);
         x += 24.0 + 12.0;
     }
     let mut right = row.right() - 12.0;

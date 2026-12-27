@@ -196,7 +196,7 @@ pub(crate) fn accepts(w: &Want, artist: &str, title: &str, album: Option<&str>) 
 /// The kind an album title says it is: iTunes and others end a single's
 /// with « - Single», an EP's with « - EP».
 fn titled_kind(title: &str) -> Option<nikgob_core::model::ReleaseType> {
-    let t = title.trim_end().to_lowercase();
+    let t = title.trim_end().to_ascii_lowercase();
     if t.ends_with(" - single") || t.ends_with("(single)") {
         Some(nikgob_core::model::ReleaseType::Single)
     } else if t.ends_with(" - ep") || t.ends_with("(ep)") {
@@ -208,7 +208,7 @@ fn titled_kind(title: &str) -> Option<nikgob_core::model::ReleaseType> {
 
 fn strip_titled_kind(title: &str) -> &str {
     let trimmed = title.trim_end();
-    let lower = trimmed.to_lowercase();
+    let lower = trimmed.to_ascii_lowercase();
     for suffix in [" - single", "(single)", " - ep", "(ep)"] {
         if lower.ends_with(suffix) {
             return trimmed[..trimmed.len() - suffix.len()].trim_end();
@@ -660,13 +660,23 @@ fn release_want(lib: &Library, root: &Path, id: ReleaseId, row: &TrackRow, now: 
     Some(want)
 }
 
-/// The lookups `rows` (tracks of the library, or the one that started)
-/// need, skipping what `asked` looked at already.
-fn wants(lib: &Library, root: &Path, rows: &[TrackRow], asked: &Asked) -> Vec<Want> {
-    let now = now_ms();
-    let mut spellings = None;
-    let mut seen_releases = HashSet::new();
-    let mut out = Vec::new();
+/// Batch size for library-wide better-cover sweeps (avoids hydrating 50k+
+/// `TrackRow` records into RAM at once).
+const SWEEP_BATCH: u32 = 500;
+
+/// Accumulates lookups needed for `rows` into `out`, reusing `spellings` and
+/// `seen_releases` across paginated batches.
+#[allow(clippy::too_many_arguments)]
+fn wants_into(
+    lib: &Library,
+    root: &Path,
+    rows: &[TrackRow],
+    asked: &Asked,
+    now: i64,
+    spellings: &mut Option<Spellings>,
+    seen_releases: &mut HashSet<ReleaseId>,
+    out: &mut Vec<Want>,
+) {
     for row in rows {
         match row.release_id {
             Some(id) => {
@@ -686,7 +696,7 @@ fn wants(lib: &Library, root: &Path, rows: &[TrackRow], asked: &Asked) -> Vec<Wa
                     continue;
                 }
                 if asked.first(target)
-                    && let Some(w) = release_want(lib, root, id, row, now, &mut spellings)
+                    && let Some(w) = release_want(lib, root, id, row, now, spellings)
                 {
                     out.push(w);
                 }
@@ -701,6 +711,41 @@ fn wants(lib: &Library, root: &Path, rows: &[TrackRow], asked: &Asked) -> Vec<Wa
             }
             None => {}
         }
+    }
+}
+
+/// The lookups `rows` (tracks of the library, or the one that started)
+/// need, skipping what `asked` looked at already.
+fn wants(lib: &Library, root: &Path, rows: &[TrackRow], asked: &Asked) -> Vec<Want> {
+    let now = now_ms();
+    let mut spellings = None;
+    let mut seen_releases = HashSet::new();
+    let mut out = Vec::new();
+    wants_into(lib, root, rows, asked, now, &mut spellings, &mut seen_releases, &mut out);
+    out
+}
+
+/// Paginated library-wide better-cover scan (`SWEEP_BATCH` rows at a time).
+fn sweep_wants(lib: &Library, root: &Path, asked: &Asked) -> Vec<Want> {
+    let now = now_ms();
+    let mut spellings = None;
+    let mut seen_releases = HashSet::new();
+    let mut out = Vec::new();
+    let sort = nikgob_library::Sort::asc(nikgob_library::TrackSortKey::Album);
+    let mut offset = 0u32;
+    loop {
+        let batch = match lib.tracks(offset, SWEEP_BATCH, sort) {
+            Ok(b) if !b.is_empty() => b,
+            _ => break,
+        };
+        let got = batch.len() as u32;
+        wants_into(lib, root, &batch, asked, now, &mut spellings, &mut seen_releases, &mut out);
+        drop(batch);
+        if got < SWEEP_BATCH {
+            break;
+        }
+        let Some(next) = offset.checked_add(got) else { break };
+        offset = next;
     }
     out
 }
@@ -833,12 +878,13 @@ impl Worker {
             let wants = {
                 let (lib, root, asked) = (lib.clone(), root.clone(), asked.clone());
                 tokio::task::spawn_blocking(move || {
-                    let rows = if sweep_run {
-                        lib.tracks(0, 50_000, nikgob_library::Sort::asc(nikgob_library::TrackSortKey::Album)).unwrap_or_default()
+                    let out = if sweep_run {
+                        sweep_wants(&lib, &root, &asked)
                     } else {
-                        rows
+                        wants(&lib, &root, &rows, &asked)
                     };
-                    wants(&lib, &root, &rows, &asked)
+                    crate::release_thread_memory();
+                    out
                 })
                 .await
                 .unwrap_or_default()

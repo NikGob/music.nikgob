@@ -31,6 +31,22 @@ pub enum PlaySource {
     Stream { service: StreamKind, id: String },
 }
 
+/// Synchronized instrumental and vocal stem files for dual-stem karaoke playback.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlayStems {
+    pub inst: PathBuf,
+    pub vocals: PathBuf,
+}
+
+impl PlayStems {
+    pub fn new(inst: impl Into<PathBuf>, vocals: impl Into<PathBuf>) -> Self {
+        Self {
+            inst: inst.into(),
+            vocals: vocals.into(),
+        }
+    }
+}
+
 /// What the playback backend should play: a queue entry id and its audio.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PlayRequest {
@@ -45,6 +61,9 @@ pub struct PlayRequest {
     pub speed: nikgob_view::SpeedVariant,
     /// A version other than `Normal` keeps the timbre of its voices.
     pub keep_timbre: bool,
+    /// Optional pre-attached instrumental + vocal stem pair so the item starts
+    /// directly in dual-stem karaoke mode (including across gapless joins).
+    pub stems: Option<PlayStems>,
 }
 
 /// What a playing item really is, as data: the words are made when the
@@ -156,6 +175,21 @@ pub trait Playback: Send {
     /// holds whatever plays next, across gapless joins and device switches,
     /// until it is changed.
     fn set_duck(&mut self, _gain: f32, _fade: Duration) {}
+    /// Real-time karaoke vocal mix level (`0.0` = pure instrumental,
+    /// `1.0` = full vocals). Glides smoothly in the audio callback.
+    fn set_vocal_level(&mut self, _level: f32) {}
+    /// Real-time karaoke vocal-solo (acapella) mode (`true`: instrumental
+    /// muted, vocals at `1.0`). Glides smoothly in the audio callback.
+    fn set_vocal_solo(&mut self, _solo: bool) {}
+    /// Hot-attaches synchronized instrumental and vocal stem files to item `id`
+    /// without restarting playback or emitting track-change events.
+    fn attach_stems(&mut self, _id: u64, _inst: PathBuf, _vocals: PathBuf) {}
+    /// Hot-attaches progressive chunk-streaming instrumental and vocal stems to
+    /// item `id` without restarting playback or emitting track-change events.
+    fn attach_progressive_stems(&mut self, _id: u64, _stems: Arc<nikgob_audio::ProgressiveStems>) {}
+    /// Hot-detaches dual-stem playback from item `id`, returning cleanly to its
+    /// original single-source audio.
+    fn detach_stems(&mut self, _id: u64) {}
     /// Whether sound can come out at all (false: a stand-in for an engine
     /// that did not start).
     fn available(&self) -> bool {
@@ -248,6 +282,13 @@ pub struct RuntimeOptions {
     /// Directory containing `nikgob.log`, `nikgob.log.1`, and `crash.log`.
     /// When `None`, diagnostic log export falls back to `<config_dir>/logs`.
     pub log_dir: Option<PathBuf>,
+    /// Explicit persistent application data directory (e.g. `models/`).
+    /// When `None`, falls back to `<library_dir>/.musiclib` (never
+    /// `prefs_path.parent()` which is `config/` on desktop).
+    pub data_dir: Option<PathBuf>,
+    /// Explicit ephemeral cache directory (e.g. `stems/`, `updates/`,
+    /// `home.json`). When `None`, falls back to `<data_dir>/cache`.
+    pub cache_dir: Option<PathBuf>,
 }
 
 impl Default for RuntimeOptions {
@@ -260,6 +301,8 @@ impl Default for RuntimeOptions {
             autostart: false,
             stream_only_downloads: false,
             log_dir: None,
+            data_dir: None,
+            cache_dir: None,
         }
     }
 }
@@ -525,6 +568,12 @@ impl RuntimeHandle {
     /// files fetched); `f` must not block, and says whether it took the job.
     pub fn link_connect(&self, f: impl Fn(nikgob_view::ConnectJob) -> bool + Send + Sync + 'static) {
         let _ = self.tx.send(Msg::ConnectLink(Arc::new(f)));
+    }
+
+    /// The mesh service takes karaoke stem offload requests from devices
+    /// without local ONNX separation (e.g. Android) from now on.
+    pub fn link_stems(&self, f: impl Fn(nikgob_view::StemOffloadJob) -> bool + Send + Sync + 'static) {
+        let _ = self.tx.send(Msg::StemLink(Arc::new(f)));
     }
 
     /// Before the mesh stops: the devices still being forgotten are passed

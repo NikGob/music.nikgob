@@ -10,7 +10,8 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use nikgob_core::indexer::TorrentPayload;
 use nikgob_core::model::{Download, DownloadStatus, SeedPolicy, SourceOrigin, WishlistId};
-use nikgob_torrent::{TorrentClient, TorrentConfig, TorrentMeta, TorrentState, TorrentStatus};
+use nikgob_torrent::{TorrentClient, TorrentConfig, TorrentState, TorrentStatus};
+pub(crate) use nikgob_torrent::TorrentMeta;
 use nikgob_view::{self as v, Command};
 
 use crate::Worker;
@@ -971,14 +972,24 @@ impl Worker {
             self.torrents.last_view = Some(view);
             let loc = self.locale();
             let history: Vec<v::Job> = self.torrents.history.iter().map(|j| crate::import::shown_job_in(loc, j)).collect();
+            let (next_active, next_history) = {
+                let s = self.state.read();
+                let mut a = s.downloads.active.clone();
+                crate::running::put_jobs(&mut a, crate::running::JobKind::Torrent, active);
+                let mut h = history;
+                h.extend(s.downloads.history.iter().filter(|j| j.id & crate::IMPORT_ID != 0).cloned());
+                crate::import::sort_history(&mut h);
+                (a, h)
+            };
+            let mut old = None;
             self.publish(|s| {
-                crate::running::put_jobs(&mut s.downloads.active, crate::running::JobKind::Torrent, active);
-                s.downloads.seeding = seeding;
+                let oa = std::mem::replace(&mut s.downloads.active, next_active);
+                let os = std::mem::replace(&mut s.downloads.seeding, seeding);
                 s.downloads.seeded_bytes = seeded;
-                s.downloads.history.retain(|j| j.id & crate::IMPORT_ID != 0);
-                s.downloads.history.splice(0..0, history);
-                crate::import::sort_history(&mut s.downloads.history);
+                let oh = std::mem::replace(&mut s.downloads.history, next_history);
+                old = Some((oa, os, oh));
             });
+            drop(old);
         }
 
         if !list.is_empty() && self.torrents.last_policy.elapsed() > Duration::from_secs(60) {

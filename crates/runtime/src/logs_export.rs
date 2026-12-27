@@ -8,7 +8,7 @@ use std::time::{Duration, SystemTime};
 use flate2::Compression;
 use flate2::write::GzEncoder;
 use nikgob_core::i18n::Locale;
-use nikgob_core::log_scrub::{ScrubOptions, scrub_line, utc_parts};
+use nikgob_core::log_scrub::{ScrubOptions, current_home_spellings, scrub_line, utc_parts};
 use nikgob_core::settings::Settings;
 use nikgob_view::{LogExportStatus, MeshKind};
 use serde::Deserialize;
@@ -27,15 +27,45 @@ const TRUNCATION_NOTICE: &str = "... [truncated older logs to fit 10 MB limit] .
 const NO_LOG_ENTRIES: &str = "(no log entries)\n";
 /// Maximum raw bytes read from the tail of a single log file before scrubbing.
 const MAX_RAW_READ_BYTES: usize = MAX_EXPORT_BYTES + 2 * 1024 * 1024;
+/// Maximum auto-named exported `music-nikgob-log-*.log` files retained in `log_dir`.
+const MAX_EXPORTED_LOG_FILES: usize = 2;
+
+/// True when `url` is `https://` or loopback `http://` (`127.0.0.1`, `[::1]`, `localhost`).
+fn is_safe_logs_api_base(url: &str) -> bool {
+    if url.is_empty() || url.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return false;
+    }
+    if url.starts_with("https://") {
+        return true;
+    }
+    let Some(rest) = url.strip_prefix("http://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.contains('@') {
+        return false;
+    }
+    let host = if let Some(after_open) = authority.strip_prefix('[') {
+        after_open.split(']').next().unwrap_or("")
+    } else {
+        authority.split(':').next().unwrap_or("")
+    };
+    host == "127.0.0.1" || host == "::1" || host.eq_ignore_ascii_case("localhost")
+}
 
 /// Resolves the share/logs API base URL (`NIKGOB_SHARE_API` override or
-/// [`crate::streams::DEFAULT_SHARE_API`]).
+/// [`crate::streams::DEFAULT_SHARE_API`]). Rejects non-loopback `http://` so
+/// `X-Log-Key` is never transmitted over plaintext network links.
 pub(crate) fn logs_api_base() -> String {
     std::env::var("NIKGOB_SHARE_API")
         .ok()
         .map(|s| s.trim().trim_end_matches('/').to_owned())
-        .filter(|s| s.starts_with("https://") || s.starts_with("http://"))
+        .filter(|s| is_safe_logs_api_base(s))
         .unwrap_or_else(|| crate::streams::DEFAULT_SHARE_API.to_owned())
+}
+
+fn current_user_homes() -> Vec<String> {
+    current_home_spellings()
 }
 
 /// Formats `now` as `YYYY-MM-DDTHH:MM:SSZ`.
@@ -61,6 +91,7 @@ pub(crate) struct CollectedLog {
 /// Collects `crash.log` (up to 512 KiB tail) and `nikgob.log.1` + `nikgob.log`,
 /// scrubs secrets and personal identifiers, and keeps the newest tail on clean
 /// UTF-8 line boundaries so total output is strictly `<= max_bytes`.
+#[cfg(test)]
 pub(crate) fn collect_diagnostic_log(
     log_dir: Option<&Path>,
     device_type: &str,
@@ -69,8 +100,21 @@ pub(crate) fn collect_diagnostic_log(
     now: SystemTime,
     max_bytes: usize,
 ) -> CollectedLog {
+    let secrets: Vec<String> = upload_key.into_iter().map(str::to_owned).collect();
+    collect_diagnostic_log_with_secrets(log_dir, device_type, device_name, &secrets, &[], now, max_bytes)
+}
+
+pub(crate) fn collect_diagnostic_log_with_secrets(
+    log_dir: Option<&Path>,
+    device_type: &str,
+    device_name: &str,
+    literal_secrets: &[String],
+    homes: &[String],
+    now: SystemTime,
+    max_bytes: usize,
+) -> CollectedLog {
     let dev_type = if device_type == "mobile" { "mobile" } else { "desktop" };
-    let clean_device: String = scrub_diagnostic_text(device_name, upload_key)
+    let clean_device: String = scrub_diagnostic_text_with(device_name, literal_secrets, homes)
         .replace(['\r', '\n', '\t'], " ")
         .trim()
         .chars()
@@ -100,7 +144,7 @@ pub(crate) fn collect_diagnostic_log(
     if let Some(dir) = log_dir {
         let crash_raw = read_crash_logs(dir);
         if !crash_raw.trim().is_empty() {
-            let scrubbed_crash = scrub_diagnostic_text(&crash_raw, upload_key);
+            let scrubbed_crash = scrub_diagnostic_text_with(&crash_raw, literal_secrets, homes);
             if !scrubbed_crash.trim().is_empty() {
                 let crash_header = "\n--- crash.log ---\n";
                 let crash_cap = MAX_CRASH_BYTES.min(max_bytes / 4);
@@ -132,7 +176,7 @@ pub(crate) fn collect_diagnostic_log(
     let scrubbed_main = if combined_raw.is_empty() {
         String::new()
     } else {
-        scrub_diagnostic_text(&combined_raw, upload_key)
+        scrub_diagnostic_text_with(&combined_raw, literal_secrets, homes)
     };
 
     let remaining = max_bytes.saturating_sub(out.len());
@@ -267,10 +311,16 @@ pub(crate) fn tail_lines_within(text: &str, max_bytes: usize) -> (&str, bool) {
 // ------------------------------------------------------------------ scrubbing
 
 /// Defense-in-depth scrubbing and server-compatibility sanitization for diagnostic logs.
+#[cfg(test)]
 pub(crate) fn scrub_diagnostic_text(raw: &str, upload_key: Option<&str>) -> String {
-    let mut opts = ScrubOptions::diagnostic(None);
-    if let Some(key) = upload_key {
-        opts = opts.with_literal_secret(key);
+    let secrets: Vec<String> = upload_key.into_iter().map(str::to_owned).collect();
+    scrub_diagnostic_text_with(raw, &secrets, &[])
+}
+
+pub(crate) fn scrub_diagnostic_text_with(raw: &str, literal_secrets: &[String], homes: &[String]) -> String {
+    let mut opts = ScrubOptions::diagnostic(None).with_homes(homes.to_vec());
+    for secret in literal_secrets {
+        opts = opts.with_literal_secret(secret);
     }
     scrub_line(raw, &opts)
 }
@@ -404,6 +454,46 @@ fn write_log_file(path: &Path, text: &str) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Keeps at most `keep` newest `music-nikgob-log-*.log` files in `dir`, deleting older exports.
+pub(crate) fn prune_exported_logs(dir: &Path, keep: usize) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut files: Vec<(SystemTime, String, PathBuf)> = entries
+        .flatten()
+        .filter_map(|e| {
+            let path = e.path();
+            if !path.is_file() {
+                return None;
+            }
+            let name = path.file_name()?.to_str()?.to_owned();
+            if !(name.starts_with("music-nikgob-log-") && name.ends_with(".log")) {
+                return None;
+            }
+            let mtime = e.metadata().ok().and_then(|m| m.modified().ok()).unwrap_or(SystemTime::UNIX_EPOCH);
+            Some((mtime, name, path))
+        })
+        .collect();
+    if files.len() <= keep {
+        return;
+    }
+    // Newest first (mtime, then timestamped filename tiebreaker).
+    files.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    for (_, _, old) in files.into_iter().skip(keep) {
+        let _ = std::fs::remove_file(old);
+    }
+}
+
+fn build_upload_client() -> Result<reqwest::Client, reqwest::Error> {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    // Never follow redirects when sending `X-Log-Key` so a redirect cannot
+    // leak the upload key to another origin.
+    reqwest::Client::builder()
+        .timeout(UPLOAD_TIMEOUT)
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+}
+
 // ------------------------------------------------------------------ Worker integration
 
 impl Worker {
@@ -426,6 +516,14 @@ impl Worker {
         let settings = Settings::load(path).ok()?;
         let key = settings.diagnostics.log_upload_key.trim();
         (!key.is_empty()).then(|| key.to_owned())
+    }
+
+    fn saved_secrets_for_scrub(&self) -> Vec<String> {
+        self.settings_path
+            .as_deref()
+            .and_then(|p| Settings::load(p).ok())
+            .map(|s| s.secret_values())
+            .unwrap_or_default()
     }
 
     /// Populates `state.log_export.has_key` and `state.log_export.log_dir` on startup.
@@ -529,16 +627,21 @@ impl Worker {
         let log_dir = self.resolved_log_dir();
         let (device_type, device_name) = self.device_meta_for_logs();
         let api_base = logs_api_base();
+        let mut secrets = self.saved_secrets_for_scrub();
+        if !secrets.iter().any(|s| s == &upload_key) {
+            secrets.push(upload_key.clone());
+        }
+        let homes = current_user_homes();
         let later = self.later_tx.clone();
 
         self.streaming.rt.spawn(async move {
-            let key_for_scrub = upload_key.clone();
             let collected = tokio::task::spawn_blocking(move || {
-                collect_diagnostic_log(
+                collect_diagnostic_log_with_secrets(
                     log_dir.as_deref(),
                     device_type,
                     &device_name,
-                    Some(&key_for_scrub),
+                    &secrets,
+                    &homes,
                     SystemTime::now(),
                     MAX_EXPORT_BYTES,
                 )
@@ -561,8 +664,7 @@ impl Worker {
                 }
             };
 
-            let _ = rustls::crypto::ring::default_provider().install_default();
-            let client = match reqwest::Client::builder().timeout(UPLOAD_TIMEOUT).build() {
+            let client = match build_upload_client() {
                 Ok(c) => c,
                 Err(e) => {
                     log::error!("logs_export: http client build failed: {e}");
@@ -610,24 +712,32 @@ impl Worker {
 
         let log_dir = self.resolved_log_dir();
         let (device_type, device_name) = self.device_meta_for_logs();
-        let upload_key = self.saved_log_upload_key();
+        let secrets = self.saved_secrets_for_scrub();
+        let homes = current_user_homes();
         let later = self.later_tx.clone();
 
         self.streaming.rt.spawn_blocking(move || {
             let now = SystemTime::now();
-            let collected = collect_diagnostic_log(
+            let collected = collect_diagnostic_log_with_secrets(
                 log_dir.as_deref(),
                 device_type,
                 &device_name,
-                upload_key.as_deref(),
+                &secrets,
+                &homes,
                 now,
                 MAX_EXPORT_BYTES,
             );
+            let auto_named = target.is_none();
             let dest = target.unwrap_or_else(|| {
-                let dir = log_dir.unwrap_or_else(std::env::temp_dir);
+                let dir = log_dir.clone().unwrap_or_else(std::env::temp_dir);
                 dir.join(format!("music-nikgob-log-{}.log", format_utc_compact(now)))
             });
             let write_res = write_log_file(&dest, &collected.text);
+            if write_res.is_ok() && auto_named
+                && let Some(dir) = dest.parent()
+            {
+                prune_exported_logs(dir, MAX_EXPORTED_LOG_FILES);
+            }
             let _ = later.send(Later::new("logs save done", move |w| match write_res {
                 Ok(()) => {
                     let bytes = collected.bytes;
@@ -866,5 +976,60 @@ mod tests {
             assert!(!got.message_in(Locale::Ru).is_empty());
             assert!(!got.message_in(Locale::En).is_empty());
         }
+    }
+
+    #[test]
+    fn logs_api_base_rejects_non_loopback_http_and_prune_keeps_two_newest() {
+        assert!(is_safe_logs_api_base("https://share.nikgob.com"));
+        assert!(is_safe_logs_api_base("http://127.0.0.1:8787"));
+        assert!(is_safe_logs_api_base("http://localhost:8787"));
+        assert!(is_safe_logs_api_base("http://[::1]:8787"));
+        assert!(!is_safe_logs_api_base("http://share.nikgob.com"));
+        assert!(!is_safe_logs_api_base("http://192.168.1.50:8787"));
+        assert!(!is_safe_logs_api_base("ftp://share.nikgob.com"));
+
+        let dir = tempfile::tempdir().unwrap();
+        let names = [
+            "music-nikgob-log-20260101-010101.log",
+            "music-nikgob-log-20260102-020202.log",
+            "music-nikgob-log-20260103-030303.log",
+            "music-nikgob-log-20260104-040404.log",
+        ];
+        for n in names {
+            std::fs::write(dir.path().join(n), b"log").unwrap();
+        }
+        std::fs::write(dir.path().join("nikgob.log"), b"live").unwrap();
+        prune_exported_logs(dir.path(), MAX_EXPORTED_LOG_FILES);
+        let remaining_exports: Vec<String> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .filter_map(|e| e.file_name().into_string().ok())
+            .filter(|n| n.starts_with("music-nikgob-log-"))
+            .collect();
+        assert_eq!(remaining_exports.len(), 2, "{remaining_exports:?}");
+        assert!(dir.path().join("nikgob.log").is_file(), "live log untouched");
+    }
+
+    #[test]
+    fn diagnostic_collector_scrubs_configured_secrets_and_homes() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = nikgob_core::log_scrub::home_spellings(r"C:\Users\Alice");
+        std::fs::write(
+            dir.path().join("nikgob.log"),
+            "token=abc_secret_12345 home=C:\\Users\\Alice\\Music\\a.flac raw=custom_pass_999\n",
+        )
+        .unwrap();
+        let collected = collect_diagnostic_log_with_secrets(
+            Some(dir.path()),
+            "desktop",
+            "Desktop",
+            &["custom_pass_999".to_owned()],
+            &home,
+            UNIX_EPOCH,
+            MAX_EXPORT_BYTES,
+        );
+        assert!(!collected.text.contains("custom_pass_999"));
+        assert!(!collected.text.contains("Alice"));
+        assert!(collected.text.contains("~\\Music\\a.flac"), "{}", collected.text);
     }
 }

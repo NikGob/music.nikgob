@@ -4,6 +4,10 @@
     <string name="channel_playback_desc">Now playing controls and lock-screen artwork</string>
     <string name="channel_sync_name">Library sync</string>
     <string name="channel_sync_desc">Background downloads from your other devices</string>
+    <string name="channel_updates_name">App updates</string>
+    <string name="channel_updates_desc">Confirmation required to install an app update</string>
+    <string name="update_confirm_title">Confirm app update</string>
+    <string name="update_confirm_text">Tap to finish installing the downloaded update</string>
     <string name="sync_title">Syncing library</string>
     <string name="action_prev">Previous</string>
     <string name="action_play">Play</string>

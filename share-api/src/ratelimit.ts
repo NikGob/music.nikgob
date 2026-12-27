@@ -1,110 +1,41 @@
+import { isIP } from 'node:net';
+
 interface Bucket {
 	timestamps: number[];
 }
 
-function expandIpv6Hextets(addr: string): number[] | null {
-	let cleaned = addr.toLowerCase().trim();
-	const zoneIdx = cleaned.indexOf('%');
-	if (zoneIdx !== -1) cleaned = cleaned.slice(0, zoneIdx);
-
-	// Handle embedded IPv4 suffix (e.g. ::ffff:192.0.2.128)
-	const lastColon = cleaned.lastIndexOf(':');
-	if (lastColon !== -1 && cleaned.slice(lastColon + 1).includes('.')) {
-		const v4Part = cleaned.slice(lastColon + 1);
-		const octets = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(v4Part);
-		if (!octets) return null;
-		const nums = [Number(octets[1]), Number(octets[2]), Number(octets[3]), Number(octets[4])];
-		if (nums.some((n) => n > 255)) return null;
-		const hi = ((nums[0] << 8) | nums[1]).toString(16);
-		const lo = ((nums[2] << 8) | nums[3]).toString(16);
-		cleaned = `${cleaned.slice(0, lastColon)}:${hi}:${lo}`;
-	}
-
-	const doubleColonParts = cleaned.split('::');
-	if (doubleColonParts.length > 2) return null;
-
-	const left = doubleColonParts[0] ? doubleColonParts[0].split(':') : [];
-	const right = doubleColonParts.length === 2 && doubleColonParts[1] ? doubleColonParts[1].split(':') : [];
-
-	const missing = 8 - (left.length + right.length);
-	if (doubleColonParts.length === 1 && missing !== 0) return null;
-	if (doubleColonParts.length === 2 && missing < 0) return null;
-
-	const full = [...left, ...Array.from({ length: Math.max(0, missing) }, () => '0'), ...right];
-	if (full.length !== 8) return null;
-
-	const out: number[] = [];
-	for (const part of full) {
-		if (!/^[0-9a-f]{1,4}$/.test(part)) return null;
-		out.push(Number.parseInt(part, 16));
-	}
-	return out;
+/** Expand a canonical IPv6 address, including the zero hextets hidden by ::. */
+export function expandIpv6Hextets(address: string): number[] {
+	const [left, right] = address.split('::');
+	const head = left ? left.split(':') : [];
+	const tail = right ? right.split(':') : [];
+	return [...head, ...Array(8 - head.length - tail.length).fill('0'), ...tail].map((h) => Number.parseInt(h, 16));
 }
 
-/**
- * Strictly parses and normalizes a client IP address for rate limiting:
- * - Unwraps IPv4-mapped IPv6 (`::ffff:1.2.3.4` or `::ffff:0102:0304`) to canonical IPv4.
- * - Masks IPv6 addresses to their `/64` subnet prefix (`h0:h1:h2:h3::/64`) so rotating
- *   interface identifiers within a residential/VPS `/64` cannot bypass rate limits.
- * - Returns `null` for any invalid/unparseable string so spoofed headers never allocate
- *   arbitrary rate-limit buckets.
- */
+export function parseClientIp(raw: unknown): string | null {
+	if (typeof raw !== 'string' || !raw || raw.length > 64 || /[\s%\x00-\x1f\x7f]/.test(raw)) return null;
+	const endpoint = /^\[([^\]]+)\](?::(\d{1,5}))?$/.exec(raw) ?? /^([\d.]+):(\d{1,5})$/.exec(raw);
+	if (endpoint && Number(endpoint[2]) > 65535) return null;
+	const ip = endpoint?.[1] ?? raw;
+	const family = isIP(ip);
+	if (family === 4) return ip;
+	if (family !== 6) return null;
+
+	// URL canonicalizes both dotted and hexadecimal IPv4-mapped IPv6 suffixes.
+	const canonical = new URL('http://[' + ip + ']').hostname.slice(1, -1);
+	const mapped = /^::ffff:([\da-f]+):([\da-f]+)$/.exec(canonical);
+	if (!mapped) return canonical;
+	const hi = Number.parseInt(mapped[1], 16);
+	const lo = Number.parseInt(mapped[2], 16);
+	return [hi >> 8, hi & 255, lo >> 8, lo & 255].join('.');
+}
+
+/** Group IPv6 visitors by subnet only after checking the exact proxy peer. */
 export function parseNormalizedIp(rawIp: string): string | null {
-	let ip = (rawIp || '').trim().toLowerCase();
-	if (!ip || ip === 'unknown' || ip.length > 64) return null;
-
-	// Strip brackets and optional port: "[2001:db8::1]:443" or "1.2.3.4:12345"
-	if (ip.startsWith('[')) {
-		const end = ip.indexOf(']');
-		if (end === -1) return null;
-		const rest = ip.slice(end + 1);
-		if (rest && !/^:\d{1,5}$/.test(rest)) return null;
-		ip = ip.slice(1, end);
-	} else if (ip.includes('.') && ip.includes(':') && ip.indexOf(':') === ip.lastIndexOf(':')) {
-		const colon = ip.indexOf(':');
-		const port = ip.slice(colon + 1);
-		if (!/^\d{1,5}$/.test(port)) return null;
-		ip = ip.slice(0, colon);
-	}
-
-	const v4Match = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(ip);
-	if (v4Match) {
-		const octets = [Number(v4Match[1]), Number(v4Match[2]), Number(v4Match[3]), Number(v4Match[4])];
-		if (octets.every((n) => n <= 255)) {
-			return octets.join('.');
-		}
-		return null;
-	}
-
-	if (ip.includes(':')) {
-		const hextets = expandIpv6Hextets(ip);
-		if (!hextets) return null;
-
-		// IPv4-mapped IPv6 (::ffff:a.b.c.d) -> canonical IPv4
-		if (
-			hextets[0] === 0 &&
-			hextets[1] === 0 &&
-			hextets[2] === 0 &&
-			hextets[3] === 0 &&
-			hextets[4] === 0 &&
-			hextets[5] === 0xffff
-		) {
-			const a = (hextets[6] >> 8) & 0xff;
-			const b = hextets[6] & 0xff;
-			const c = (hextets[7] >> 8) & 0xff;
-			const d = hextets[7] & 0xff;
-			return `${a}.${b}.${c}.${d}`;
-		}
-
-		// Mask to /64 subnet prefix (first 4 hextets)
-		const prefix = hextets
-			.slice(0, 4)
-			.map((h) => h.toString(16))
-			.join(':');
-		return `${prefix}::/64`;
-	}
-
-	return null;
+	const ip = parseClientIp(rawIp);
+	if (!ip?.includes(':')) return ip;
+	const prefix = expandIpv6Hextets(ip).slice(0, 4).map((h) => h.toString(16)).join(':');
+	return prefix + '::/64';
 }
 
 export function normalizeClientIp(rawIp: string): string {
@@ -130,6 +61,11 @@ export class SlidingWindowLimiter {
 
 	get size(): number {
 		return this.buckets.size;
+	}
+
+	utilization(key: string): number {
+		if (this.maxRequests <= 0) return 1;
+		return (this.maxRequests - this.peek(key).remaining) / this.maxRequests;
 	}
 
 	peek(key: string): { allowed: boolean; retryAfterSec: number; remaining: number } {
@@ -263,6 +199,7 @@ export const tvPairStartLimiter = new SlidingWindowLimiter(15, 10 * 60 * 1000);
 export const tvPairInfoLimiter = new SlidingWindowLimiter(30, 5 * 60 * 1000);
 export const tvPairApproveLimiter = new SlidingWindowLimiter(15, 10 * 60 * 1000);
 export const tvPairPollLimiter = new SlidingWindowLimiter(240, 5 * 60 * 1000);
+export const tvPairCodeMissLimiter = new SlidingWindowLimiter(5, 10 * 60 * 1000);
 
 // Diagnostic log upload limits (`POST /api/logs/upload`)
 export const logUploadAuthFailLimiter = new SlidingWindowLimiter(20, 15 * 60 * 1000);

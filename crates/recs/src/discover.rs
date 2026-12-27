@@ -248,6 +248,17 @@ pub fn song_key(title: &str, artist: &str) -> String {
     format!("{}\u{1f}{}", artist_key(artist), title_key(title))
 }
 
+/// Compact 64-bit hash of a [`song_key`] (or [`stream_song_key`] /
+/// [`stream_work_key`]) for in-memory membership sets (`HashSet<u64>`
+/// instead of `HashSet<String>`, avoiding per-track heap allocations at 50k+
+/// scale).
+pub fn song_key_hash(key: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    key.hash(&mut h);
+    h.finish()
+}
+
 /// One album across services.
 pub fn album_key(title: &str, artist: &str) -> String {
     song_key(title, artist)
@@ -319,8 +330,8 @@ pub struct SeedFinds {
 pub struct DiscoveryFilter {
     /// Remote ids of library sources.
     pub known_ids: HashSet<RemoteId>,
-    /// [`song_key`]s of library tracks.
-    pub known_songs: HashSet<String>,
+    /// [`song_key_hash`]es of library tracks' [`song_key`]s and work keys.
+    pub known_songs: HashSet<u64>,
     /// [`artist_key`]s of library artists (the others are new to the user).
     pub known_artists: HashSet<String>,
     /// [`song_key`]s and [`artist_key`]s of «Не рекомендовать».
@@ -328,6 +339,18 @@ pub struct DiscoveryFilter {
     pub disliked_artists: HashSet<String>,
     /// [`song_key`] → (times shown, ever played) of earlier discoveries.
     pub shown: HashMap<String, (u32, bool)>,
+}
+
+impl DiscoveryFilter {
+    /// Marks a [`song_key`] (or work key) as known.
+    pub fn insert_known_song(&mut self, key: &str) {
+        self.known_songs.insert(song_key_hash(key));
+    }
+
+    /// Whether a [`song_key`] (or work key) is already known.
+    pub fn is_known_song(&self, key: &str) -> bool {
+        self.known_songs.contains(&song_key_hash(key))
+    }
 }
 
 /// What scores a discovery beyond its votes: the user
@@ -718,8 +741,8 @@ pub fn rank_discoveries_upto(
             let key = stream_song_key(t);
             let artist = t.artists.first().map(|a| artist_key(&a.name)).unwrap_or_default();
             if filter.known_ids.contains(&t.id)
-                || filter.known_songs.contains(&key)
-                || filter.known_songs.contains(&stream_work_key(t))
+                || filter.is_known_song(&key)
+                || filter.is_known_song(&stream_work_key(t))
                 || filter.disliked_songs.contains(&key)
                 || t.artists.iter().any(|a| filter.disliked_artists.contains(&artist_key(&a.name)))
                 || filter.shown.get(&key).is_some_and(|(n, played)| *n >= IGNORED_AFTER && !played)
@@ -950,7 +973,7 @@ mod tests {
             },
         ];
         let filter = DiscoveryFilter {
-            known_songs: [song_key("Known Song", "Known Artist")].into(),
+            known_songs: [song_key_hash(&song_key("Known Song", "Known Artist"))].into(),
             known_artists: ["known artist".to_owned(), "known artist b".to_owned()].into(),
             disliked_artists: ["disliked one".to_owned()].into(),
             shown: [(song_key("Ignored", "Someone"), (3, false))].into(),

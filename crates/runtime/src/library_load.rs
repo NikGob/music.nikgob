@@ -26,7 +26,7 @@ use nikgob_library::{Library, ReleaseSortKey, Sort, TrackSortKey};
 use nikgob_view as v;
 
 use crate::convert::Resolver;
-use crate::{Later, Worker, home};
+use crate::{Later, Worker};
 
 /// What a load reads.
 struct Job {
@@ -187,10 +187,8 @@ fn read(res: &mut Resolver, job: &Job) -> Loaded {
     };
     let count = lib.count_tracks(crate::track_filter(only_local)).unwrap_or(0) as usize;
     // The overview's rows: the latest albums in and the most played.
-    let tracks = lib.rec_tracks().unwrap_or_default();
-    let stats = lib.all_track_stats().unwrap_or_default();
-    let per_artist = home::artist_track_counts(&tracks, only_local);
-    let often = home::often_played(&tracks, &stats, 12);
+    let per_artist = lib.artist_library_track_counts(only_local).unwrap_or_default();
+    let often = lib.often_played_releases(12).unwrap_or_default();
     let mut recent: Vec<&nikgob_library::ReleaseRow> = releases.iter().collect();
     recent.sort_by_key(|r| std::cmp::Reverse(r.release.added_at));
     let brought = lib.releases_of_imported_playlists().unwrap_or_default();

@@ -1,4 +1,3 @@
-
 use nikgob_core::i18n::Locale;
 use nikgob_view::{self as v, Prefs};
 use nikgob_core::i18n::settings::{
@@ -33,6 +32,9 @@ pub const ALL: &[SettingId] = {
         LyricsGlow, LyricsSoftEdges, LyricsSoftDepth, LyricsSoftStrength, LyricsSoftFade, LyricsGap, LyricsGapWavesAuto, LyricsGapWaves, LyricsGapHeight,
         LyricsGapSize, LyricsCountdown, WaveFallback, LyricsReturn, LyricsFromStreams, LyricsGenius, SaveLyrics, LyricsCheck, LyricsKeepMisfits, LyricsWordsPlaying,
         LyricsLinesAuto, LyricsStreams, LyricsStreamKeep, LyricsRecognize, LyricsModels,
+        KaraokeModel,
+        KaraokeCache,
+        KaraokeShowButton,
         // Вид.
         Language, Theme, Scheme, Contrast, DesignStyle, GlassVariant, ReduceTransparency, Preset(Area::Track), SettingId::CoverShape, ShapeRange, ShapePick, CoverSpin, CoverDir,
         CoverSpinSpeed, CoverPulse, CoverPulseStrength, CoverPauseMorph, Ring, RingStyle,
@@ -139,6 +141,21 @@ static LANG_CHOICES_RU: [Choice; nikgob_core::i18n::LangPref::ALL.len()] = lang_
 
 static LANG_CHOICES_EN: [Choice; nikgob_core::i18n::LangPref::ALL.len()] = lang_choices(nikgob_core::i18n::Locale::En);
 
+const fn karaoke_model_choices(loc: Locale) -> [Choice; 3] {
+    let s = nikgob_core::i18n::karaoke_in(loc);
+    [
+        c!(s.model_auto, s.model_auto_help),
+        c!(s.model_roformer, s.model_roformer_help),
+        c!(s.model_kim, s.model_kim_help),
+    ]
+}
+
+static KARAOKE_MODEL_CHOICES_RU: [Choice; 3] = karaoke_model_choices(Locale::Ru);
+static KARAOKE_MODEL_CHOICES_EN: [Choice; 3] = karaoke_model_choices(Locale::En);
+
+const KARAOKE_MODEL_HELP_RU: &str = "Какая модель отделяет вокал для караоке. Авто выбирает качество или скорость по доступной памяти.";
+const KARAOKE_MODEL_HELP_EN: &str = "Which model separates vocals for Karaoke. Auto chooses quality or speed based on available memory.";
+
 const OPUS: [u32; 4] = [128, 160, 192, 256];
 /// «Уведомления на экране», seconds; 0 = until closed.
 const TOAST_TIMES: [u8; 4] = [4, 6, 10, 0];
@@ -170,7 +187,7 @@ impl SettingId {
             | LyricsDim | LyricsCascade | LyricsGlow | LyricsSoftEdges | LyricsSoftDepth | LyricsSoftStrength | LyricsSoftFade | LyricsGap
             | LyricsGapWavesAuto | LyricsGapWaves | LyricsGapHeight | LyricsGapSize | LyricsCountdown | WaveFallback | LyricsReturn | LyricsFromStreams | LyricsGenius
             | SaveLyrics | LyricsCheck | LyricsWordsPlaying | LyricsLinesAuto | LyricsStreams | LyricsStreamKeep | LyricsRecognize
-            | LyricsModels | LyricsKeepMisfits => TAB_LYRICS,
+            | LyricsModels | LyricsKeepMisfits | KaraokeModel | KaraokeCache | KaraokeShowButton => TAB_LYRICS,
             Language | Theme | Scheme | Contrast | DesignStyle | GlassVariant | ReduceTransparency | CoverShape | ShapeRange | ShapePick
             | CoverSpin | CoverDir | CoverPulse | CoverPauseMorph
             | CoverSpinSpeed | CoverPulseStrength | HomeSections
@@ -221,7 +238,7 @@ impl SettingId {
             | MixesDownloadedOnly | DislikeButton | Marks
             // Тексты: preset, core highlight look/step/size/sync, search/save, voice models.
             | LyricsStyle | LyricsUnit | LyricsScale | LyricsLead | LyricsGlow
-            | LyricsFromStreams | LyricsGenius | SaveLyrics | LyricsWordsPlaying | LyricsModels
+            | LyricsFromStreams | LyricsGenius | SaveLyrics | LyricsWordsPlaying | LyricsModels | KaraokeModel | KaraokeCache | KaraokeShowButton
             // Вид: language, theme, palette, track-screen preset + core toggles, bitrate, scale, sidebar.
             | Language | Theme | Scheme | CoverShape | Ambient | BgShapes | ShowBitrate | NpVolume
             | HiddenMixes | UiScale | RailCompact | ReducedMotion
@@ -401,6 +418,9 @@ impl SettingId {
             LyricsStreams => l.lyrics_streams,
             LyricsStreamKeep => l.lyrics_stream_keep,
             LyricsModels => l.lyrics_models,
+            KaraokeModel => nikgob_core::i18n::karaoke_in(loc).model_label,
+            KaraokeCache => nikgob_core::i18n::karaoke_in(loc).cache_label,
+            KaraokeShowButton => nikgob_core::i18n::karaoke_in(loc).show_button_label,
             ListShuffle(v::ListKind::Mix) => l.list_shuffle_mix,
             ListShuffle(v::ListKind::OwnPlaylist) => l.list_shuffle_own,
             ListShuffle(v::ListKind::Album) => l.list_shuffle_albums,
@@ -660,6 +680,12 @@ impl SettingId {
             LyricsStreams => h.lyrics_streams,
             LyricsStreamKeep => h.lyrics_stream_keep,
             LyricsModels => h.lyrics_models,
+            KaraokeModel => match loc {
+                Locale::Ru => KARAOKE_MODEL_HELP_RU,
+                Locale::En => KARAOKE_MODEL_HELP_EN,
+            },
+            KaraokeCache => nikgob_core::i18n::karaoke_in(loc).cache_help,
+            KaraokeShowButton => nikgob_core::i18n::karaoke_in(loc).show_button_help,
             OutputDevice => h.output_device,
             ListShuffle(v::ListKind::Mix) => h.list_shuffle_mix,
             ListShuffle(v::ListKind::OwnPlaylist) => h.list_shuffle_own,
@@ -882,6 +908,10 @@ impl SettingId {
             Self::OpusBitrate => &c.opus_bitrate,
             Self::NormalizationMode => &c.normalization_mode,
             Self::VolumeBoost => &c.volume_boost,
+            Self::KaraokeModel => match loc {
+                Locale::Ru => &KARAOKE_MODEL_CHOICES_RU,
+                Locale::En => &KARAOKE_MODEL_CHOICES_EN,
+            },
             _ => &[],
         }
     }
@@ -989,6 +1019,11 @@ impl SettingId {
             Self::ListShuffle(kind) => v::ListShuffle::ALL.iter().position(|r| *r == p.list_shuffle.of(kind)).unwrap_or(2),
             Self::NormalizationMode => v::NormalizationMode::ALL.iter().position(|m| *m == p.normalization_mode).unwrap_or(0),
             Self::VolumeBoost => v::VolumeBoost::ALL.iter().position(|b| *b == p.volume_boost).unwrap_or(0),
+            Self::KaraokeModel => match p.karaoke_model {
+                v::StemModelPref::Auto => 0,
+                v::StemModelPref::RoFormerOnly => 1,
+                v::StemModelPref::KimOnly => 2,
+            },
             _ => 0,
         }
     }
@@ -1101,6 +1136,13 @@ impl SettingId {
             Self::ListShuffle(kind) => p.list_shuffle.set(kind, v::ListShuffle::ALL[i.min(v::ListShuffle::ALL.len() - 1)]),
             Self::NormalizationMode => p.normalization_mode = v::NormalizationMode::ALL[i.min(v::NormalizationMode::ALL.len() - 1)],
             Self::VolumeBoost => p.volume_boost = v::VolumeBoost::ALL[i.min(v::VolumeBoost::ALL.len() - 1)],
+            Self::KaraokeModel => {
+                p.karaoke_model = [
+                    v::StemModelPref::Auto,
+                    v::StemModelPref::RoFormerOnly,
+                    v::StemModelPref::KimOnly,
+                ][i.min(2)]
+            }
             _ => {}
         }
     }

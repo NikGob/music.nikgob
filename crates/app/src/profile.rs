@@ -82,6 +82,8 @@ pub(crate) fn paths(dir: &Path) -> crate::Paths {
         root: dir.to_owned(),
         prefs: dir.join("prefs.json"),
         settings: Some(dir.join("settings.toml")),
+        local_data: dir.to_owned(),
+        cache: dir.join("cache"),
     }
 }
 
@@ -204,7 +206,14 @@ fn reset() {
 /// Only the profile's own folder is ever deleted: by its name, and holding
 /// none of the real player's places nor inside them.
 fn deletable(dir: &Path, real: &crate::Paths) -> bool {
-    let places = [Some(real.db.as_path()), Some(real.prefs.as_path()), Some(real.root.as_path()), real.settings.as_deref()];
+    let places = [
+        Some(real.db.as_path()),
+        Some(real.prefs.as_path()),
+        Some(real.root.as_path()),
+        real.settings.as_deref(),
+        Some(real.local_data.as_path()),
+        Some(real.cache.as_path()),
+    ];
     dir.file_name().is_some_and(|n| n == DIR_NAME)
         && dir.is_absolute()
         && places.into_iter().flatten().all(|p| {

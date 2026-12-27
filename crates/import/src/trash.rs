@@ -128,6 +128,13 @@ pub(crate) fn trash_file_with_lrc(trash_dir: &Path, audio: &Path) -> Result<(Pat
     Ok((audio_target, moved_lrc))
 }
 
+/// Resolves a stored source locator against `library_dir` when it is relative
+/// (never against the process working directory).
+pub fn resolve_locator(library_dir: &Path, locator: &str) -> PathBuf {
+    let p = Path::new(locator);
+    if p.is_absolute() { p.to_path_buf() } else { library_dir.join(p) }
+}
+
 /// Deletes a track into Trash: every live local file moves there, the sources
 /// are marked trashed and the track deleted, all with one timestamp, so the
 /// track leaves the library and [`restore_track`] knows what to bring back.
@@ -144,7 +151,7 @@ pub fn delete_track_to_trash(
 ) -> Result<Vec<PathBuf>> {
     let at = nikgob_library::now_ms();
     let sources = library.sources_of_track(track)?;
-    for path in trash_touches(&sources) {
+    for path in trash_touches_in(library_dir, &sources) {
         check_inside(&path, &[library_dir])?;
     }
     let mut moved = Vec::new();
@@ -152,7 +159,7 @@ pub fn delete_track_to_trash(
         if !source.kind.is_local() {
             continue;
         }
-        let path = PathBuf::from(&source.locator);
+        let path = resolve_locator(library_dir, &source.locator);
         let dest = if long_path(&path).exists() {
             let (dest, _) = trash_file_with_lrc(trash_dir, &path)?;
             Some(dest)
@@ -188,6 +195,23 @@ pub fn trash_touches(sources: &[nikgob_core::model::Source]) -> Vec<PathBuf> {
     out
 }
 
+/// Like [`trash_touches`], resolving relative locators against `library_dir`.
+pub fn trash_touches_in(library_dir: &Path, sources: &[nikgob_core::model::Source]) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for source in sources.iter().filter(|s| s.kind.is_local()) {
+        let path = resolve_locator(library_dir, &source.locator);
+        if !long_path(&path).exists() {
+            continue;
+        }
+        let lrc = path.with_extension("lrc");
+        if long_path(&lrc).exists() {
+            out.push(lrc);
+        }
+        out.push(path);
+    }
+    out
+}
+
 /// What [`restore_track`] did.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct RestoreReport {
@@ -197,39 +221,100 @@ pub struct RestoreReport {
     pub files_failed: usize,
 }
 
+fn has_parent_dir(path: &Path) -> bool {
+    path.components().any(|c| matches!(c, std::path::Component::ParentDir))
+}
+
+fn is_plain_file(path: &Path) -> bool {
+    std::fs::symlink_metadata(long_path(path)).is_ok_and(|m| m.file_type().is_file())
+}
+
 /// Takes a deleted track out of Trash: its files go back where they were and
 /// the track shows up in the library again (without a file, if none could
 /// return).
 pub fn restore_track(library: &Library, track: TrackId) -> Result<RestoreReport> {
+    restore_track_bounded(library, None, None, track)
+}
+
+/// Like [`restore_track`], additionally enforcing that restored files come from
+/// inside `trash_dir` and return strictly inside `library_dir` (canonicalized).
+pub fn restore_track_in(
+    library: &Library,
+    trash_dir: &Path,
+    library_dir: &Path,
+    track: TrackId,
+) -> Result<RestoreReport> {
+    restore_track_bounded(library, Some(trash_dir), Some(library_dir), track)
+}
+
+fn restore_track_bounded(
+    library: &Library,
+    trash_dir: Option<&Path>,
+    library_dir: Option<&Path>,
+    track: TrackId,
+) -> Result<RestoreReport> {
     let mut report = RestoreReport::default();
     for entry in library.deleted_track_sources(track)? {
-        let Some(in_trash) = entry.trash_path.as_deref().map(PathBuf::from) else {
+        let Some(in_trash_path) = entry.trash_path.as_deref().map(PathBuf::from) else {
             // The file was already missing when it was deleted.
             continue;
         };
-        let orig = PathBuf::from(&entry.source.locator);
-        if let Some(dir) = orig.parent() {
-            let _ = create_dir_all(dir);
-        }
-        // Something new took the old path (an upgrade or concurrent import):
-        // move atomically without replacing any existing destination file.
-        if let Err(e) = move_new(&in_trash, &orig) {
-            log::warn!("restore_track: cannot restore {} to {}: {e}", in_trash.display(), orig.display());
+        let src_ok = match trash_dir {
+            Some(td) => in_trash(&in_trash_path, td),
+            None => is_trash_name(&in_trash_path) && is_plain_file(&in_trash_path),
+        };
+        if !src_ok {
+            log::warn!("restore_track: refusing unsafe trash source {}", in_trash_path.display());
             report.files_failed += 1;
             continue;
         }
-        let lrc = in_trash.with_extension("lrc");
-        let orig_lrc = orig.with_extension("lrc");
-        let lrc_restored = match move_new(&lrc, &orig_lrc) {
-            Ok(()) => true,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
-            Err(e) => {
-                log::warn!("restore_track: lyrics {} stayed in Trash ({e})", lrc.display());
-                false
+        let orig = match library_dir {
+            Some(lib_dir) => resolve_locator(lib_dir, &entry.source.locator),
+            None => PathBuf::from(&entry.source.locator),
+        };
+        if has_parent_dir(&orig) {
+            log::warn!("restore_track: refusing traversal destination {}", orig.display());
+            report.files_failed += 1;
+            continue;
+        }
+        if let Some(dir) = orig.parent() {
+            if let Some(lib_dir) = library_dir {
+                if let Err(e) = crate::fsutil::create_dir_inside(dir, lib_dir) {
+                    log::warn!("restore_track: destination {} outside library: {e}", orig.display());
+                    report.files_failed += 1;
+                    continue;
+                }
+            } else {
+                let _ = create_dir_all(dir);
             }
+        }
+        // Something new took the old path (an upgrade or concurrent import):
+        // move atomically without replacing any existing destination file.
+        if let Err(e) = move_new(&in_trash_path, &orig) {
+            log::warn!("restore_track: cannot restore {} to {}: {e}", in_trash_path.display(), orig.display());
+            report.files_failed += 1;
+            continue;
+        }
+        let lrc = in_trash_path.with_extension("lrc");
+        let orig_lrc = orig.with_extension("lrc");
+        let lrc_ok = match trash_dir {
+            Some(td) => in_trash_dir(&lrc, td),
+            None => is_plain_file(&lrc),
+        };
+        let lrc_restored = if lrc_ok {
+            match move_new(&lrc, &orig_lrc) {
+                Ok(()) => true,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+                Err(e) => {
+                    log::warn!("restore_track: lyrics {} stayed in Trash ({e})", lrc.display());
+                    false
+                }
+            }
+        } else {
+            false
         };
         if let Err(e) = library.restore_source(entry.source.id) {
-            let _ = move_new(&orig, &in_trash);
+            let _ = move_new(&orig, &in_trash_path);
             if lrc_restored {
                 let _ = move_new(&orig_lrc, &lrc);
             }
@@ -260,34 +345,37 @@ pub fn purge_track(library: &Library, cfg: &ImportConfig, track: TrackId) -> Res
     };
     for p in &purged.trash_files {
         let path = Path::new(p);
-        if !is_trash_name(path) {
-            log::warn!("not deleting {p}: it is not a Trash file");
+        if !in_trash(path, &cfg.trash_dir) {
+            log::warn!("not deleting {p}: it is not a plain file inside the Trash folder");
             continue;
         }
         delete(path, &mut report);
         let lrc = path.with_extension("lrc");
-        if long_path(&lrc).exists() {
+        if in_trash_dir(&lrc, &cfg.trash_dir) {
             let _ = std::fs::remove_file(long_path(&lrc));
         }
     }
     for p in &purged.live_files {
-        let path = Path::new(p);
-        if !path.starts_with(&cfg.library_dir) {
-            log::warn!("not deleting {p}: it is outside the library folder");
+        let path = resolve_locator(&cfg.library_dir, p);
+        if !crate::fsutil::plain_file_inside(&path, &cfg.library_dir) {
+            log::warn!("not deleting {p}: it is not a plain file inside the library folder");
             continue;
         }
-        delete(path, &mut report);
+        delete(&path, &mut report);
         let lrc = path.with_extension("lrc");
-        if long_path(&lrc).exists() {
+        if crate::fsutil::plain_file_inside(&lrc, &cfg.library_dir) {
             let _ = std::fs::remove_file(long_path(&lrc));
         }
     }
     // Album folders left without music (cover and lyrics only) go too.
+    let real_lib = std::fs::canonicalize(long_path(&cfg.library_dir)).ok();
     for p in &purged.places {
-        if let Some(dir) = Path::new(p).parent()
-            && dir.starts_with(&cfg.library_dir)
+        let path = resolve_locator(&cfg.library_dir, p);
+        if let (Some(dir), Some(lib_root)) = (path.parent(), real_lib.as_deref())
+            && let Ok(real_dir) = std::fs::canonicalize(long_path(dir))
+            && real_dir.starts_with(lib_root)
         {
-            prune_empty_dirs(dir, &cfg.library_dir);
+            prune_empty_dirs(&real_dir, lib_root);
         }
     }
     if let Some(hash) = &purged.master_hash {
@@ -312,6 +400,9 @@ pub fn purge_track(library: &Library, cfg: &ImportConfig, track: TrackId) -> Res
                 if !path.file_stem().is_some_and(|s| s.to_string_lossy() == hash.as_str()) {
                     continue;
                 }
+                if !crate::fsutil::plain_file_inside(&path, &masters) {
+                    continue;
+                }
                 let ext = path.extension().map(|x| x.to_string_lossy().to_lowercase()).unwrap_or_default();
                 if ext == "json" || (purged.master_file.is_none() && ext == "cue") {
                     delete(&path, &mut report);
@@ -324,20 +415,23 @@ pub fn purge_track(library: &Library, cfg: &ImportConfig, track: TrackId) -> Res
                 }
             }
         }
-        // A master kept by name: only inside the masters folder and only
-        // while it is still this very file; its album folder goes when
-        // nothing but its cover is left.
+        // A master kept by name: only a plain file canonicalizing inside the
+        // masters folder and still matching this hash; its album folder goes
+        // when nothing but its cover is left.
         if let Some(file) = purged.master_file.as_deref().map(Path::new) {
-            if !file.starts_with(&masters) {
-                log::warn!("not deleting {}: it is outside the masters folder", file.display());
-            } else if !long_path(file).exists() {
+            if !long_path(file).exists() {
                 report.files_missing += 1;
+            } else if !crate::fsutil::plain_file_inside(file, &masters) {
+                log::warn!("not deleting {}: it is not a plain file inside the masters folder", file.display());
             } else if !same_file(file) {
                 log::warn!("not deleting {}: it is not the master it was", file.display());
             } else {
                 delete(file, &mut report);
-                if let Some(dir) = file.parent() {
-                    prune_empty_dirs(dir, &masters);
+                if let (Some(dir), Ok(real_masters)) = (file.parent(), std::fs::canonicalize(long_path(&masters)))
+                    && let Ok(real_dir) = std::fs::canonicalize(long_path(dir))
+                    && real_dir.starts_with(&real_masters)
+                {
+                    prune_empty_dirs(&real_dir, &real_masters);
                 }
             }
         }
@@ -646,6 +740,10 @@ pub fn restore_trashed_master(library: &Library, id: i64) -> Result<bool> {
         library.remove_master_trash(id)?;
         return Ok(false);
     }
+    if !is_trash_name(&from) || !is_plain_file(&from) || has_parent_dir(&to) {
+        log::warn!("restore_trashed_master: refusing unsafe path {} -> {}", from.display(), to.display());
+        return Ok(false);
+    }
     if let Some(dir) = to.parent() {
         create_dir_all(dir)?;
     }
@@ -730,11 +828,12 @@ pub fn trash_purge(library: &Library, days: u32) -> Result<PurgeReport> {
         let Some(path) = p.path else {
             continue;
         };
-        if !is_trash_name(Path::new(&path)) {
-            log::warn!("not deleting {path}: it is not a Trash file");
+        let target = Path::new(&path);
+        if !is_trash_name(target) || !is_plain_file(target) {
+            log::warn!("not deleting {path}: it is not a plain Trash file");
             continue;
         }
-        match std::fs::remove_file(long_path(Path::new(&path))) {
+        match std::fs::remove_file(long_path(target)) {
             Ok(()) => report.files_deleted += 1,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => report.files_missing += 1,
             Err(e) => {

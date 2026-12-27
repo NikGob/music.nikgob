@@ -104,7 +104,7 @@ jobs:
 
       - name: Build Windows portable executable
         shell: pwsh
-        run: .\scripts\release.ps1 -Force
+        run: .\scripts\release.ps1 -Force -TargetDir target
 
       - uses: actions/upload-artifact@v4
         with:
@@ -122,7 +122,7 @@ jobs:
       - name: Install Arch build dependencies
         run: |
           pacman -Syu --noconfirm --needed \
-            git curl base-devel pkgconf gtk3 webkit2gtk-4.1 alsa-lib openssl \
+            git curl base-devel pkgconf gtk3 webkit2gtk-4.1 alsa-lib \
             wayland libxkbcommon libglvnd libx11 libxcursor libxi libxrandr \
             rustup
 
@@ -131,15 +131,33 @@ jobs:
           ref: ${{ needs.resolve-meta.outputs.ref }}
 
       - name: Setup Rust toolchain
+        env:
+          RUSTUP_HOME: /opt/rustup
         run: |
           rustup toolchain install 1.98.0 --profile minimal
           rustup default 1.98.0
+          chmod -R a+rX /opt/rustup
+
+      - name: Cache Cargo registry and release target
+        uses: actions/cache@v4
+        with:
+          path: |
+            .cargo-cache/registry/index
+            .cargo-cache/registry/cache
+            .cargo-cache/git/db
+            target/release/.fingerprint
+            target/release/build
+            target/release/deps
+          key: release-arch-x64-1.98.0-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            release-arch-x64-1.98.0-
 
       - name: Build Linux tarball and Arch package
         run: |
           useradd -m builder
+          mkdir -p .cargo-cache
           chown -R builder:builder .
-          su - builder -c "cd '$PWD' && CARGO_BUILD_JOBS=4 ./scripts/release-linux.sh"
+          su - builder -c "cd '$PWD' && RUSTUP_HOME=/opt/rustup CARGO_HOME='$PWD/.cargo-cache' CARGO_BUILD_JOBS=4 ./scripts/release-linux.sh"
 
       - uses: actions/upload-artifact@v4
         with:
@@ -163,7 +181,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             pkg-config libasound2-dev libgtk-3-dev libwebkit2gtk-4.1-dev \
-            libssl-dev libwayland-dev libxkbcommon-dev libx11-dev \
+            libwayland-dev libxkbcommon-dev libx11-dev \
             libxcursor-dev libxi-dev libxrandr-dev libgl1-mesa-dev
 
       - uses: dtolnay/rust-toolchain@master

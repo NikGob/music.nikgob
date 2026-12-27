@@ -215,10 +215,9 @@ pub(crate) fn same_artist(a: &str, b: &str) -> bool {
 
 /// The guests a title credits («Song (ft.Takeshi Saito)», «Song feat. A & B»).
 fn guests(title: &str) -> Vec<String> {
-    let lower = title.to_lowercase();
-    // Offsets of the lower case text hold in the title only when no letter
-    // changed its length.
-    let title = if lower.len() == title.len() { title } else { lower.as_str() };
+    // All markers below are ASCII, so `to_ascii_lowercase` preserves every
+    // UTF-8 byte boundary 1:1 with `title` (avoiding panics on `'İ'` / `'ẞ'`).
+    let lower = title.to_ascii_lowercase();
     let mut out = Vec::new();
     for mark in ["feat.", "ft.", "feat ", "ft ", "featuring "] {
         let mut from = 0;
@@ -507,6 +506,8 @@ mod tests {
         assert!(!same_artist("Кристофер Ларкин", "Kevin Penkin"));
         assert_eq!(guests("Hanezeve Caradhina (ft.Takeshi Saito)"), ["Takeshi Saito"]);
         assert_eq!(guests("Song feat. A & B"), ["A", "B"]);
+        assert_eq!(guests("İ (ft.Я)ẞ"), ["Я"]);
+        assert_eq!(guests("İstanbul (Feat. Takeshi Saito)"), ["Takeshi Saito"]);
         assert!(guests("Left Behind").is_empty() && guests("Draft").is_empty());
         assert_eq!(without_any_number("13 Haunted Foes (Hollow Knight: Gods & Nightmares)"), Some("Haunted Foes (Hollow Knight: Gods & Nightmares)"));
         assert_eq!(without_any_number("1212"), None);

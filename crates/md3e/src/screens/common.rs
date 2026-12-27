@@ -23,16 +23,16 @@ pub fn progress_frame_in(ctx: &egui::Context, p: &nikgob_view::PlayerView, width
 }
 
 /// The frame interval for a line moving `px_per_s` screen pixels a second:
-/// an eighth of a pixel a frame (the bar is drawn at its exact place, its
-/// anti-aliased edge moves in steps too small to see), at most 60 frames a
-/// second; `None` when even that is slower than the labels' 250 ms.
+/// half a screen pixel per frame (anti-aliased smooth glide without wasting
+/// dozens of full-window redraws per pixel), capped at 30 frames a second;
+/// `None` when slower than once a second (the time labels tick it anyway).
 fn progress_interval(px_per_s: f32) -> Option<Duration> {
-    let fps = (px_per_s * PROGRESS_STEPS_PER_PX).min(60.0);
-    (fps > 4.0).then(|| Duration::from_secs_f32(1.0 / fps))
+    let fps = (px_per_s * PROGRESS_STEPS_PER_PX).min(30.0);
+    (fps > 1.0).then(|| Duration::from_secs_f32(1.0 / fps))
 }
 
 /// Frames for each screen pixel the progress line moves.
-const PROGRESS_STEPS_PER_PX: f32 = 8.0;
+const PROGRESS_STEPS_PER_PX: f32 = 2.0;
 
 /// Asks for the next frame when the progress line moves by a pixel
 /// ([`progress_frame_in`]), so it glides instead of stepping 4 times a second.
@@ -253,14 +253,14 @@ mod tests {
     }
 
     #[test]
-    fn the_progress_line_gets_a_frame_every_eighth_of_a_pixel() {
-        // A 3.5 minute song on a 600 px bar moves under 3 px a second: 24
-        // frames a second, not the labels' 4.
+    fn the_progress_line_gets_a_frame_every_half_pixel() {
+        // A 3.5 minute song on a 600 px bar moves ~2.86 px/s: ~5.7 fps (half a
+        // physical pixel per frame), avoiding excessive passive full-window redraws.
         let slow = super::progress_interval(600.0 / 210.0).expect("frames");
-        assert!((slow.as_secs_f32() - 210.0 / 4800.0).abs() < 1e-3, "{slow:?}");
-        // Fast lines stop at 60 frames a second.
-        assert!((super::progress_interval(500.0).unwrap().as_secs_f32() - 1.0 / 60.0).abs() < 1e-4);
-        // Barely moving: the labels' own 250 ms is enough.
+        assert!((slow.as_secs_f32() - 210.0 / 1200.0).abs() < 1e-3, "{slow:?}");
+        // Fast lines cap at 30 frames a second.
+        assert!((super::progress_interval(500.0).unwrap().as_secs_f32() - 1.0 / 30.0).abs() < 1e-4);
+        // Barely moving: the 1 s label tick is enough.
         assert!(super::progress_interval(0.3).is_none());
     }
 

@@ -13,7 +13,7 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::fs::File;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncReadExt;
 pub use tokio_util::sync::CancellationToken;
 
 pub type Result<T> = std::result::Result<T, CloudError>;
@@ -122,16 +122,17 @@ impl Master {
 
     async fn source(&self, root: &Path) -> Result<Source> {
         let path = self.resolve_path(root).await?;
+        let before = tokio::fs::metadata(&path).await?;
+        if before.len() != self.size_bytes {
+            return Err(CloudError::Integrity);
+        }
+        let modified = before.modified().ok();
         let sha256 = digest(&path, &self.hash, self.size_bytes).await?;
-        Ok(Source { path, sha256 })
-    }
-
-    async fn snapshot(&self, root: &Path) -> Result<Snapshot> {
-        let path = self.resolve_path(root).await?;
-        let tmp = tempfile::NamedTempFile::new()?.into_temp_path();
-        let sha256 = copy_and_digest(&path, &tmp, &self.hash, self.size_bytes).await?;
-        let snap_path = tmp.to_path_buf();
-        Ok(Snapshot { _stage: tmp, path: snap_path, sha256 })
+        let after = tokio::fs::metadata(&path).await?;
+        if after.len() != self.size_bytes || after.modified().ok() != modified {
+            return Err(CloudError::Integrity);
+        }
+        Ok(Source { path, sha256, size_bytes: self.size_bytes, modified })
     }
 
     async fn resolve_path(&self, root: &Path) -> Result<PathBuf> {
@@ -147,15 +148,22 @@ impl Master {
 }
 
 struct Source {
-    #[allow(dead_code)]
     path: PathBuf,
     sha256: String,
+    size_bytes: u64,
+    modified: Option<SystemTime>,
 }
 
-struct Snapshot {
-    _stage: tempfile::TempPath,
-    path: PathBuf,
-    sha256: String,
+impl Source {
+    /// Confirms the master file was neither resized nor modified while being
+    /// streamed directly to the cloud target (no `%TEMP%` staging copy).
+    async fn verify_unchanged(&self) -> Result<()> {
+        let meta = tokio::fs::metadata(&self.path).await?;
+        if meta.len() != self.size_bytes || meta.modified().ok() != self.modified {
+            return Err(CloudError::Integrity);
+        }
+        Ok(())
+    }
 }
 
 fn validate_hash(hash: &str) -> Result<()> {
@@ -238,36 +246,6 @@ async fn digest(path: &Path, hash: &str, size: u64) -> Result<String> {
     Ok(format!("{:x}", sha.finalize()))
 }
 
-async fn copy_and_digest(src: &Path, dst: &Path, hash: &str, size: u64) -> Result<String> {
-    let mut input = File::open(src).await?;
-    if input.metadata().await?.len() != size {
-        return Err(CloudError::Integrity);
-    }
-    let mut output = File::create(dst).await?;
-    let mut buf = vec![0; 256 * 1024];
-    let mut blake = blake3::Hasher::new();
-    let mut sha = Sha256::new();
-    let mut total: u64 = 0;
-    loop {
-        let n = input.read(&mut buf).await?;
-        if n == 0 {
-            break;
-        }
-        total = total.saturating_add(n as u64);
-        if total > size {
-            return Err(CloudError::Integrity);
-        }
-        blake.update(&buf[..n]);
-        sha.update(&buf[..n]);
-        output.write_all(&buf[..n]).await?;
-    }
-    output.flush().await?;
-    if total != size || blake.finalize().to_hex().as_str() != hash {
-        return Err(CloudError::Integrity);
-    }
-    Ok(format!("{:x}", sha.finalize()))
-}
-
 fn staging(destination: &Path) -> Result<tempfile::TempPath> {
     let parent = destination.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
     Ok(tempfile::NamedTempFile::new_in(parent)?.into_temp_path())
@@ -286,4 +264,28 @@ fn read_metadata(data: &[u8], hash: &str) -> Result<Master> {
         return Err(CloudError::Integrity);
     }
     Ok(master)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn direct_source_detects_concurrent_file_modification() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = b"fLaC-master-stream-test";
+        let hash = blake3::hash(data).to_hex().to_string();
+        let master = Master { hash, rel_path: "album/track.flac".into(), size_bytes: data.len() as u64 };
+        let path = dir.path().join("album").join("track.flac");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, data).unwrap();
+
+        let source = master.source(dir.path()).await.unwrap();
+        assert_eq!(source.path, tokio::fs::canonicalize(&path).await.unwrap());
+        source.verify_unchanged().await.unwrap();
+
+        // Resizing or rewriting the file invalidates the direct source.
+        std::fs::write(&path, b"mutated").unwrap();
+        assert!(matches!(source.verify_unchanged().await, Err(CloudError::Integrity)));
+    }
 }

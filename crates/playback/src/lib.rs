@@ -48,6 +48,7 @@
 #[cfg(feature = "live")]
 use std::collections::HashSet;
 use std::io::{Read, Seek, SeekFrom};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -55,6 +56,7 @@ use std::time::{Duration, Instant};
 use crossbeam_channel::{Receiver, Sender};
 use nikgob_audio::{
     Analyzer, ByteSource, Event, ItemFx, PcmError, PcmRead, PcmSource, PlayItem, Player, PlayerOptions, Reverb,
+    StemPaths,
 };
 use nikgob_core::streaming::{AudioStream, StreamService};
 #[cfg(feature = "live")]
@@ -204,6 +206,11 @@ pub struct Engine {
     /// The duck's gain (1: none, linear). The engine glides to it by
     /// itself; a live player heard directly is turned down with it.
     duck: f32,
+    /// Real-time karaoke vocal mix level (`0.0` = pure instrumental ..
+    /// `1.0` = full vocals), preserved across device switches.
+    vocal_level: f32,
+    /// Real-time karaoke vocal-solo (acapella) mode, preserved across device switches.
+    vocal_solo: bool,
 }
 
 /// A player whose sound a live track hands the engine (none without the
@@ -306,6 +313,8 @@ impl Engine {
                 live_direct: false,
                 fade: 1.0,
                 duck: 1.0,
+                vocal_level: 1.0,
+                vocal_solo: false,
             },
             links,
         ))
@@ -474,6 +483,9 @@ impl Engine {
         .with_fx(fx);
         if let Some(d) = r.duration {
             item = item.with_duration_hint(d);
+        }
+        if let Some(stems) = r.stems {
+            item = item.with_stems(StemPaths::new(stems.inst, stems.vocals));
         }
         item
     }
@@ -680,6 +692,34 @@ impl Playback for Engine {
         }
     }
 
+    fn set_vocal_level(&mut self, level: f32) {
+        self.vocal_level = if level.is_finite() { level.clamp(0.0, 1.0) } else { 1.0 };
+        self.player.set_vocal_level(self.vocal_level);
+    }
+
+    fn set_vocal_solo(&mut self, solo: bool) {
+        self.vocal_solo = solo;
+        self.player.set_vocal_solo(solo);
+    }
+
+    fn attach_stems(&mut self, id: u64, inst: PathBuf, vocals: PathBuf) {
+        if self.on_live.is_none() {
+            self.player.attach_stems(id, inst, vocals);
+        }
+    }
+
+    fn attach_progressive_stems(&mut self, id: u64, stems: Arc<nikgob_audio::ProgressiveStems>) {
+        if self.on_live.is_none() {
+            self.player.attach_progressive_stems(id, stems);
+        }
+    }
+
+    fn detach_stems(&mut self, id: u64) {
+        if self.on_live.is_none() {
+            self.player.detach_stems(id);
+        }
+    }
+
     fn set_speed(&mut self, id: u64, speed: nikgob_view::SpeedVariant, keep_timbre: bool) {
         if self.on_live.is_none() {
             self.player.set_fx(id, item_fx(speed, keep_timbre));
@@ -720,6 +760,8 @@ impl Playback for Engine {
         self.player.set_volume(self.volume);
         self.player.set_fade(self.fade, Duration::ZERO);
         self.player.set_duck(self.duck, Duration::ZERO);
+        self.player.set_vocal_level(self.vocal_level);
+        self.player.set_vocal_solo(self.vocal_solo);
         self.on_live = None;
         self.live_direct = false;
         true

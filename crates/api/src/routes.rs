@@ -658,6 +658,9 @@ pub struct QueueAdd {
     pub mode: Option<QueueMode>,
 }
 
+/// Maximum track ids accepted by a single `POST /v1/queue` request (`SEC-11`).
+const QUEUE_ADD_MAX: usize = 1_000;
+
 #[utoipa::path(
     post,
     path = "/v1/queue",
@@ -670,6 +673,9 @@ pub async fn queue_add(State(sh): State<Arc<Shared>>, Extension(caller): Extensi
     let b: QueueAdd = body(&bytes)?;
     if b.track_ids.is_empty() {
         return Err(ApiError::bad_request("track_ids is required"));
+    }
+    if b.track_ids.len() > QUEUE_ADD_MAX {
+        return Err(ApiError::bad_request(format!("No more than {QUEUE_ADD_MAX} track_ids per request")));
     }
     let ids: Vec<TrackId> =
         b.track_ids.iter().map(|s| s.trim().parse::<TrackId>()).collect::<Result<_, _>>().map_err(|_| ApiError::bad_request("Invalid track id"))?;
@@ -827,7 +833,7 @@ mod tests {
         };
         st.queue.current = Some(row("now"));
         st.queue.current_entry = Some(5);
-        st.queue.next = vec![nikgob_view::QueueEntry { entry: 6, track: row("then"), why: None, guest: false }];
+        st.queue.next = vec![nikgob_view::QueueEntry { entry: 6, track: row("then"), why: None }];
         assert!(!nothing_to_play(&st));
         let q = queue_of(&st);
         assert_eq!(q.current.as_ref().map(|c| c.entry), Some(5));

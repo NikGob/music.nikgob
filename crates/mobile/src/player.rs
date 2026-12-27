@@ -115,6 +115,7 @@ pub struct PlayerOut {
     pub lyrics_menu: bool,
     pub output: bool,
     pub menu: bool,
+    pub karaoke: bool,
     pub nav: Option<Route>,
 }
 
@@ -273,10 +274,11 @@ struct FullLayout {
     lyr_cover: Rect,
     lyr_text_area: Rect,
     lyrics_area: Rect,
+    karaoke_pill: Option<Rect>,
     seek_exclude: Rect,
 }
 
-fn full_layout(area: Rect, inset_top: f32, inset_bottom: f32, lyr: f32, fs: f32) -> FullLayout {
+fn full_layout(area: Rect, inset_top: f32, inset_bottom: f32, lyr: f32, fs: f32, karaoke_pill: bool) -> FullLayout {
     let Column { col, header, stage, meta, progress: base_progress, transport: base_transport, bottom: base_bottom } =
         player_column(area, inset_top, inset_bottom);
     let base_t_gap = base_bottom.top() - base_transport.bottom();
@@ -310,12 +312,17 @@ fn full_layout(area: Rect, inset_top: f32, inset_bottom: f32, lyr: f32, fs: f32)
     );
     let lyr_cover = Rect::from_min_size(pos2(lyr_meta.left(), lyr_meta.center().y - 24.0), vec2(48.0, 48.0));
     let lyr_text_area = Rect::from_min_max(pos2(lyr_cover.right() + 12.0, lyr_meta.top()), lyr_meta.max);
+    let pill = karaoke_pill.then(|| Rect::from_min_max(
+        pos2(area.left() + 12.0, area.top() + inset_top + 10.0),
+        pos2(area.right() - 12.0, area.top() + inset_top + 52.0),
+    ));
+    let lyrics_min_y = pill.map_or(area.top() + inset_top + 8.0, |p| p.bottom() + 10.0);
     let lyrics_area = Rect::from_min_max(
-        pos2(area.left() + 14.0, area.top() + inset_top + 8.0),
-        pos2(area.right() - 14.0, (lyr_meta.top() - 12.0).max(area.top() + inset_top + 60.0)),
+        pos2(area.left() + 14.0, lyrics_min_y),
+        pos2(area.right() - 14.0, (lyr_meta.top() - 12.0).max(lyrics_min_y + 48.0)),
     );
     let seek_exclude = Rect::from_min_size(progress.min, vec2(progress.width(), SEEK_HANDLE)).expand2(vec2(10.0, 8.0));
-    FullLayout { header, meta, progress, transport, bottom, big, stride, lyr_cover, lyr_text_area, lyrics_area, seek_exclude }
+    FullLayout { header, meta, progress, transport, bottom, big, stride, lyr_cover, lyr_text_area, lyrics_area, karaoke_pill: pill, seek_exclude }
 }
 
 
@@ -688,7 +695,9 @@ impl Player {
             theme.motion.default_spatial,
         );
         let controls_vis = (1.0 - fs).clamp(0.0, 1.0);
-        let rest = full_layout(screen, ins.top, ins.bottom, lyr, fs);
+        let show_karaoke = state.karaoke.active && state.karaoke.available;
+        let show_lyrics_pill = show_karaoke && (self.lyrics || lyr > 0.5);
+        let rest = full_layout(screen, ins.top, ins.bottom, lyr, fs, show_lyrics_pill);
         // Travel distance for sliding the full player sheet down to the mini
         // player so dragging tracks the finger 1:1.
         let span = (from.top() - screen.top()).max(screen.height() * 0.65);
@@ -714,6 +723,7 @@ impl Player {
             && !crate::over_snackbar(&ctx, origin)
             && origin.y < gesture_floor
             && !rest.seek_exclude.contains(origin)
+            && !rest.karaoke_pill.is_some_and(|p| p.expand(6.0).contains(origin))
             && !(lyr > 0.5 && rest.lyrics_area.contains(origin))
         {
             let on_cover = rest.big.contains(origin) && lyr < 0.5;
@@ -865,8 +875,9 @@ impl Player {
             lyr_cover,
             lyr_text_area,
             lyrics_area,
+            karaoke_pill,
             seek_exclude: _,
-        } = full_layout(sheet, ins.top, ins.bottom, lyr, fs);
+        } = full_layout(sheet, ins.top, ins.bottom, lyr, fs, show_lyrics_pill);
         let lerp = |a: Rect, b: Rect, t: f32| Rect::from_min_max(a.min + (b.min - a.min) * t, a.max + (b.max - a.max) * t);
         {
             let mut bui = ui.new_child(UiBuilder::new().max_rect(screen).id_salt("phone-np-backdrop"));
@@ -887,6 +898,17 @@ impl Player {
         let mut ui = ui.new_child(UiBuilder::new().max_rect(sheet).id_salt("phone-np-ui"));
         ui.set_clip_rect(screen);
         ui.multiply_opacity(content_alpha);
+
+        if show_karaoke && lyr > 0.35
+            && let Some(pill) = karaoke_pill
+        {
+            let pill_alpha = ((lyr - 0.35) / 0.65).clamp(0.0, 1.0);
+            let mut pui = ui.new_child(UiBuilder::new().max_rect(pill.expand(8.0)).id_salt("phone-np-karaoke-pill"));
+            pui.multiply_opacity(pill_alpha);
+            if crate::karaoke::show_lyrics_pill(&mut pui, pill, state, out) && !dragging_axis {
+                o.karaoke = true;
+            }
+        }
 
         // Top header (⌄, context line, output picker): visible in cover mode,
         // fades completely away in lyrics mode so the lyrics canvas stays clean.
@@ -966,6 +988,24 @@ impl Player {
         };
         let cover_x = anim::f32(&ctx, id.with("cover-x"), cover_target, theme.motion.default_spatial);
         let cover = lerp(big, lyr_cover, lyr).translate(vec2(cover_x * (1.0 - lyr), 0.0));
+        if show_karaoke && lyr < 0.65 {
+            let chip_alpha = ((0.65 - lyr) / 0.65).clamp(0.0, 1.0);
+            let gap = big.top() - header.bottom();
+            let chip_y = if gap >= 38.0 {
+                header.bottom() + (gap - 32.0) * 0.5
+            } else {
+                (big.top() + 10.0).min(big.bottom() - 42.0)
+            };
+            let chip_bounds = Rect::from_min_max(
+                pos2(sheet.left() + 16.0, chip_y),
+                pos2(sheet.right() - 16.0, chip_y + 32.0),
+            );
+            let mut cui = ui.new_child(UiBuilder::new().max_rect(chip_bounds.expand(8.0)).id_salt("phone-np-karaoke-chip"));
+            cui.multiply_opacity(chip_alpha);
+            if crate::karaoke::show_cover_chip(&mut cui, chip_bounds, state) && !dragging_axis {
+                o.karaoke = true;
+            }
+        }
         // Adjacent carousel cover sliding in seamlessly from left/right during swipe.
         if lyr < 0.25 && cover_x.abs() > 1.0 {
             let adj_alpha = (1.0 - lyr * 4.0).clamp(0.0, 1.0);
@@ -2311,7 +2351,6 @@ mod tests {
             entry: 1,
             track: sample_track("Prev"),
             why: None,
-            guest: false,
         });
 
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(392.0, 852.0));

@@ -262,7 +262,14 @@ fn track(has_local: bool) -> nikgob_view::TrackRow {
 }
 
 fn of(marks: &nikgob_view::DislikesView) -> crate::screens::pages::LibraryRowsOf<'_> {
-    crate::screens::pages::LibraryRowsOf { marks, info: false, also: None, torrents: false, wished: None }
+    crate::screens::pages::LibraryRowsOf {
+        marks,
+        info: false,
+        also: None,
+        torrents: false,
+        wished: None,
+        karaoke: false,
+    }
 }
 
 /// The track menus (a library row, a playlist row, a service's song)

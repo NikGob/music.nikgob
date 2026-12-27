@@ -5,7 +5,7 @@ exclude = ["vendor"]
 default-members = ["crates/app"]
 
 [workspace.package]
-version = "0.2.6"
+version = "0.2.7"
 authors = ["NikGob <https://github.com/NikGob>"]
 edition = "2024"
 rust-version = "1.98"
@@ -27,6 +27,8 @@ egui_extras = { version = "0.36.1", default-features = false, features = ["svg"]
 material-colors = "0.4"
 log = "0.4"
 rustls = { version = "0.23", default-features = false, features = ["ring"] }
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "sync", "time", "net", "fs", "io-util", "macros"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "json", "http2", "query", "form", "stream", "gzip", "deflate", "brotli"] }
 unicode-bidi = "0.3.18"
 env_logger = { version = "0.11", default-features = false, features = ["auto-color", "humantime"] }
 

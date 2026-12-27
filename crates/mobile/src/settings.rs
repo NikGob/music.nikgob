@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use egui::{Color32, Galley, Id, Rect, Response, Sense, Stroke, Ui, UiBuilder, pos2, vec2};
 use nikgob_core::i18n::settings::settings_choices_in;
+use nikgob_core::i18n::{KaraokeStrings, karaoke_in};
 use nikgob_core::i18n::{
     mobile, mobile_in, nav_in, plural, screens_in, search, settings_tabs, settings_tabs_in,
     tracks_count_in,
@@ -19,7 +20,7 @@ use nikgob_md3e::{Icon, Theme, TypeRole, TypeStyle};
 use nikgob_view::{
     AccountView, AlbumDate, Ambient, ApiActor, ApiTokenView, Command, CoverShape, DownloadsTab,
     LangPref, Locale, LogExportView, MCP_TOKEN_PREFIX, NormalizationMode, PrefPatch, Prefs, Route,
-    StorageView, ThemeMode, UpdateStatus, UpdateView, ViewState, actor_label_in, eq_preset_of,
+    StemModelPref, StorageView, ThemeMode, UpdateStatus, UpdateView, ViewState, actor_label_in, eq_preset_of,
     eq_presets_in, is_mcp_token, preset_label_in, size_in,
 };
 
@@ -2131,6 +2132,50 @@ fn lyrics(ui: &mut Ui, state: &ViewState, p: &Prefs, out: &mut Vec<Command>) {
             out.push(Command::SetPref(PrefPatch::LyricsFromStreams(on)));
         }
     });
+    let k = karaoke_in(loc);
+    group(ui, k.title, |g| {
+        let peer = state
+            .karaoke
+            .peer_name
+            .as_deref()
+            .map(|name| format!("{} · {name}", k.peer_connected))
+            .unwrap_or_else(|| k.peer_disconnected.to_owned());
+        g.row(Id::new("set-karaoke-peer"), Row::new(k.peer_processor, &peer, Kind::Info));
+
+        let models = [k.model_auto, k.model_roformer, k.model_kim];
+        let selected = match p.karaoke_model {
+            StemModelPref::Auto => 0,
+            StemModelPref::RoFormerOnly => 1,
+            StemModelPref::KimOnly => 2,
+        };
+        if let Some(i) = g.choice(Picker::new("set-karaoke-model", k.model_label, &models, selected)) {
+            out.push(Command::SetPref(PrefPatch::KaraokeModel(match i {
+                1 => StemModelPref::RoFormerOnly,
+                2 => StemModelPref::KimOnly,
+                _ => StemModelPref::Auto,
+            })));
+        }
+
+        let cache_sizes = [256_u32, 512, 1024, 2048, 4096];
+        let cache_owned: [String; 5] = cache_sizes.map(|mb| nikgob_view::size_in(loc, u64::from(mb) << 20));
+        let cache_labels: [&str; 5] = cache_owned.each_ref().map(String::as_str);
+        let cache_selected = cache_sizes.iter().position(|v| *v == p.karaoke_cache_mb).unwrap_or(2);
+        let cache_support = format!(
+            "{} {} {}",
+            nikgob_view::size_in(loc, state.karaoke.cache_bytes),
+            t("из", "of"),
+            cache_labels[cache_selected]
+        );
+        if let Some(i) = g.choice(Picker::new("set-karaoke-cache", k.local_cache_title, &cache_labels, cache_selected).support(&cache_support)) {
+            out.push(Command::SetPref(PrefPatch::KaraokeCacheMb(cache_sizes[i])));
+        }
+        if state.karaoke.cache_entries > 0 && g.action("set-karaoke-clear", k.cache_clear, "", Kind::Delete) {
+            out.push(Command::KaraokeClearCache);
+        }
+        let saved = KaraokeStrings::saved_offline_summary_in(loc, state.karaoke.saved_entries, state.karaoke.saved_bytes);
+        g.row(Id::new("set-karaoke-saved"), Row::new(k.saved_offline_title, &saved, Kind::Info));
+        g.row(Id::new("set-karaoke-note"), Row::new(k.mesh_note, "", Kind::Note));
+    });
 }
 
 fn sound(ui: &mut Ui, state: &ViewState, p: &Prefs, out: &mut Vec<Command>) {
@@ -2957,13 +3002,10 @@ impl Settings {
     }
 }
 
-/// The stream-cache sizes the phone offers, with the sizes of the prefs it
-/// writes itself: «Выкл», then 256 MB to 2 GB. A size stored from another
-/// screen (the desktop's slider sets any 100 MB step) is added in its place
-/// rather than shown as its neighbour, so its own row is the one selected
-/// and every other row stays pickable.
+/// The phone offers «Выкл» and 250 MB to 2 GB. Preserve a custom size from
+/// another screen in sorted order so its own row stays selected.
 fn cache_options_in(loc: Locale, current: u32) -> Vec<(u32, String)> {
-    const SIZES: [u32; 5] = [256, 500, 700, 1024, 2048];
+    const SIZES: [u32; 5] = [250, 500, 700, 1024, 2048];
     let mut sizes = SIZES.to_vec();
     if current != 0 && !sizes.contains(&current) {
         sizes.push(current);
@@ -4155,8 +4197,7 @@ mod tests {
         assert_eq!(format_lyrics_lead(-0.15, Locale::En), "−0.15 s");
     }
 
-    /// Both cache sizes the prefs are created with are on the phone's list,
-    /// and a size set elsewhere keeps a row of its own.
+    /// The phone offers each default size and preserves a custom size.
     #[test]
     fn the_cache_picker_holds_every_size_it_may_show() {
         for loc in Locale::ALL {
@@ -4164,6 +4205,11 @@ mod tests {
             assert!(opts.iter().any(|(mb, _)| *mb == 500), "{loc:?}: {opts:?}");
             let opts = cache_options_in(loc, Prefs::first_start().stream_cache_mb);
             assert!(opts.iter().any(|(mb, _)| *mb == 700), "{loc:?}: {opts:?}");
+            let mobile_mb = Prefs::first_start_mobile().stream_cache_mb;
+            assert_eq!(mobile_mb, 250);
+            let opts = cache_options_in(loc, mobile_mb);
+            assert_eq!(opts[1].0, mobile_mb);
+            assert_eq!(opts[2].0, 500, "no adjacent 256 MB preset");
             assert_eq!(opts[0].0, 0, "«Выкл» first");
             // A size the list does not know is added where it belongs and
             // is the row the picker shows as current.

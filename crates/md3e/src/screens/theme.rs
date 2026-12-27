@@ -125,10 +125,17 @@ impl SchemeAnim {
             self.to = to;
             self.key = Some(key);
         }
+        let scheme = self.value(t);
         if !self.k.is_settled(t) {
-            ctx.request_repaint();
+            if scheme == self.to {
+                // Every quantized 8-bit Color32 role has already converged;
+                // snap the spring to skip ~0.2 s of invisible tail repaints.
+                self.k.snap(1.0);
+            } else {
+                ctx.request_repaint();
+            }
         }
-        self.value(t)
+        scheme
     }
 
     /// The scheme at `t` of the fade.

@@ -21,7 +21,8 @@ use nikgob_core::model::{ReleaseId, TrackId, WishlistItem, WishlistScope, Wishli
 use nikgob_core::settings::{ApiSettings, ApiTokenRecord, Settings};
 use nikgob_core::source::SourceError;
 use nikgob_view::{
-    ApiActor, ApiConfirmLine, ApiReply, ApiTokenView, ApiView, Command, Confirm, ConfirmOption, McpPairAsk, McpScope, PendingMcpClient,
+    ApiActor, ApiConfirmLine, ApiReply, ApiTokenView, ApiView, Command, Confirm, ConfirmOption, McpApprovalAsk, McpPairAsk, McpScope,
+    PendingMcpApproval, PendingMcpClient,
 };
 
 use crate::{PlaybackEvent, Worker};
@@ -40,6 +41,50 @@ const SOURCE_SEARCH_TIMEOUT: Duration = Duration::from_secs(60);
 /// AI clients waiting for «Разрешить» at once at most (the API caps them
 /// too); one more is refused.
 const MCP_PAIRS_MAX: usize = 4;
+/// Pending destructive MCP actions waiting for in-player user approval at once.
+const MCP_APPROVALS_MAX: usize = 8;
+
+/// Whether a destructive MCP approval request may wait for the user.
+pub(crate) fn mcp_approval_admit(waiting: &[McpApprovalAsk], ask: &McpApprovalAsk, now_ms: i64) -> Result<(), &'static str> {
+    let a = &ask.approval;
+    if a.id.trim().is_empty() || a.action.trim().is_empty() || a.summary.trim().is_empty() {
+        return Err("malformed");
+    }
+    if a.expires_unix_ms <= now_ms {
+        return Err("expired");
+    }
+    if waiting.iter().any(|w| w.approval.id == a.id) {
+        return Err("duplicate");
+    }
+    if waiting.len() >= MCP_APPROVALS_MAX {
+        return Err("busy");
+    }
+    Ok(())
+}
+
+/// Destructive MCP approval requests lapsed at `now_ms`, taken out of `waiting`.
+pub(crate) fn mcp_approval_take_expired(waiting: &mut Vec<McpApprovalAsk>, now_ms: i64) -> Vec<McpApprovalAsk> {
+    let (gone, keep): (Vec<_>, Vec<_>) = std::mem::take(waiting).into_iter().partition(|a| a.approval.expires_unix_ms <= now_ms);
+    *waiting = keep;
+    gone
+}
+
+/// Whether an API token id is safe (non-empty ASCII alphanumerics, `-`, `_`;
+/// never contains `:` so a peer cannot forge `mesh:`-prefixed token ids).
+fn valid_token_id(id: &str) -> bool {
+    !id.is_empty()
+        && !id.contains(':')
+        && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+fn safe_settings_err(e: &nikgob_core::settings::SettingsError) -> String {
+    match e {
+        nikgob_core::settings::SettingsError::Parse { path, .. } => {
+            format!("invalid settings file {} (TOML parse error)", path.display())
+        }
+        other => other.to_string(),
+    }
+}
 
 /// Whether a pairing request from the API may wait for the user: a sane
 /// id, name and hash, not lapsed, not a repeat, room left. The reason in
@@ -49,7 +94,7 @@ pub(crate) fn mcp_admit(waiting: &[McpPairAsk], ask: &McpPairAsk, now_ms: i64) -
     if c.id.trim().is_empty() || nikgob_view::sanitize_mcp_client_name(&c.client_name).as_deref() != Some(c.client_name.as_str()) {
         return Err("malformed");
     }
-    if ask.token_id.trim().is_empty() || nikgob_core::api_token::Hashed::parse(&ask.token_hash).is_none() {
+    if !valid_token_id(&ask.token_id) || nikgob_core::api_token::Hashed::parse(&ask.token_hash).is_none() {
         return Err("malformed");
     }
     if c.expires_unix_ms <= now_ms {
@@ -163,6 +208,9 @@ pub(crate) struct ApiKeep {
     /// AI clients on this computer waiting for «Разрешить» / «Отклонить»,
     /// oldest first, with the replies their API requests wait on.
     pub(crate) mcp_pairs: Vec<McpPairAsk>,
+    /// Destructive MCP actions waiting for explicit in-player user approval,
+    /// oldest first, with the replies their API requests wait on.
+    pub(crate) mcp_approvals: Vec<McpApprovalAsk>,
 }
 
 /// What a device event says of the sound: `Some(true)` it comes out,
@@ -286,7 +334,7 @@ pub(crate) fn merge_synced_guest_tokens(
     let mut added_live = false;
     for tok in incoming {
         let name = tok.name.trim();
-        if tok.id.is_empty()
+        if !valid_token_id(&tok.id)
             || name.is_empty()
             || nikgob_view::is_mcp_token(name)
             || nikgob_core::api_token::Hashed::parse(&tok.hash).is_none()
@@ -405,7 +453,7 @@ impl Worker {
         let mut settings = match Settings::load(&path) {
             Ok(s) => s,
             Err(e) => {
-                log::warn!("api: settings.toml not read: {e}");
+                log::warn!("api: settings.toml not read: {}", safe_settings_err(&e));
                 return;
             }
         };
@@ -524,7 +572,7 @@ impl Worker {
         let mut settings = match Settings::load(&path) {
             Ok(s) => s,
             Err(e) => {
-                log::error!("loading settings: {e}");
+                log::error!("loading settings: {}", safe_settings_err(&e));
                 return Err(s.settings_unreadable);
             }
         };
@@ -557,6 +605,7 @@ impl Worker {
             Command::SetApiEnabled(on) => {
                 if !on {
                     self.mcp_pair_deny_all();
+                    self.mcp_approval_deny_all();
                 }
                 self.api_edit(|a| {
                     a.enabled = on;
@@ -586,8 +635,8 @@ impl Worker {
             }
             Command::ApiCreateToken(t) => {
                 let id = t.id.clone();
-                if t.name.trim().is_empty() || nikgob_core::api_token::Hashed::parse(&t.hash).is_none() {
-                    log::warn!("api: a token without a name or a hash refused");
+                if !valid_token_id(&t.id) || t.name.trim().is_empty() || nikgob_core::api_token::Hashed::parse(&t.hash).is_none() {
+                    log::warn!("api: a token without a valid id, name or hash refused");
                     let text = activity_in(loc).token_unnamed;
                     self.publish(move |s| s.api.token_failed = Some((id, text.to_owned())));
                     return;
@@ -728,6 +777,9 @@ impl Worker {
             Command::McpPairRequest(ask) => self.mcp_pair_request(ask),
             Command::ApproveMcpPair { id, scope } => self.mcp_pair_answer(&id, Some(scope)),
             Command::DenyMcpPair { id } => self.mcp_pair_answer(&id, None),
+            Command::McpApprovalRequest(ask) => self.mcp_approval_request(ask),
+            Command::ApproveMcpAction { id } => self.mcp_approval_answer(&id, true),
+            Command::DenyMcpAction { id } => self.mcp_approval_answer(&id, false),
             other => log::warn!("api: not an API command {other:?}"),
         }
     }
@@ -761,6 +813,71 @@ impl Worker {
             a.reply.send(Err("denied".to_owned()));
         }
         self.publish_mcp_pairs();
+    }
+
+    fn publish_mcp_approvals(&mut self) {
+        let list: Vec<PendingMcpApproval> = self.api.mcp_approvals.iter().map(|a| a.approval.clone()).collect();
+        self.publish(move |s| s.mcp_approvals = list);
+    }
+
+    fn mcp_approval_expire(&mut self, now_ms: i64) {
+        let gone = mcp_approval_take_expired(&mut self.api.mcp_approvals, now_ms);
+        if gone.is_empty() {
+            return;
+        }
+        for a in gone {
+            log::info!("api: destructive MCP action {} ({}) expired", a.approval.id, a.approval.action);
+            a.reply.send(Err("expired".to_owned()));
+        }
+        self.publish_mcp_approvals();
+    }
+
+    fn mcp_approval_deny_all(&mut self) {
+        if self.api.mcp_approvals.is_empty() {
+            return;
+        }
+        for a in std::mem::take(&mut self.api.mcp_approvals) {
+            a.reply.send(Err("denied".to_owned()));
+        }
+        self.publish_mcp_approvals();
+    }
+
+    fn mcp_approval_request(&mut self, ask: McpApprovalAsk) {
+        let now = nikgob_library::now_ms();
+        self.mcp_approval_expire(now);
+        if self.is_guest() {
+            ask.reply.send(Err("denied".to_owned()));
+            return;
+        }
+        if let Err(why) = mcp_approval_admit(&self.api.mcp_approvals, &ask, now) {
+            log::warn!("api: destructive MCP approval request refused: {why}");
+            ask.reply.send(Err(if why == "expired" { "expired" } else { why }.to_owned()));
+            return;
+        }
+        log::info!(
+            "api: MCP client «{}» asks approval {} for {} ({} affected)",
+            ask.approval.client_name,
+            ask.approval.id,
+            ask.approval.action,
+            ask.approval.affected
+        );
+        self.api.mcp_approvals.push(ask);
+        self.publish_mcp_approvals();
+    }
+
+    fn mcp_approval_answer(&mut self, id: &str, approved: bool) {
+        let now = nikgob_library::now_ms();
+        self.mcp_approval_expire(now);
+        let Some(at) = self.api.mcp_approvals.iter().position(|a| a.approval.id == id) else { return };
+        let ask = self.api.mcp_approvals.remove(at);
+        self.publish_mcp_approvals();
+        if approved {
+            log::info!("api: destructive MCP action {} ({}) approved by user", ask.approval.id, ask.approval.action);
+            ask.reply.send(Ok(serde_json::json!({ "approved": true, "id": ask.approval.id })));
+        } else {
+            log::info!("api: destructive MCP action {} ({}) denied by user", ask.approval.id, ask.approval.action);
+            ask.reply.send(Err("denied".to_owned()));
+        }
     }
 
     /// [`Command::McpPairRequest`]: the request waits for the user, or is
@@ -956,6 +1073,7 @@ impl Worker {
     pub(crate) fn api_tick(&mut self) {
         let now = nikgob_library::now_ms();
         self.mcp_pair_expire(now);
+        self.mcp_approval_expire(now);
         let revoked: Vec<(String, bool)> = {
             let st = self.state.read();
             st.api
@@ -989,6 +1107,7 @@ impl Worker {
     /// still waiting hear `denied`.
     pub(crate) fn api_flush(&mut self) {
         self.mcp_pair_deny_all();
+        self.mcp_approval_deny_all();
         if self.api.used_unsaved {
             self.api_edit(|_| true);
         }

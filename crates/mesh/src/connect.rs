@@ -25,10 +25,11 @@
 //!   is used, the least recently used dropped past 4 GB but never one in
 //!   use). Never into the library's folders.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::fs::{Metadata, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axum::body::Body;
 use futures_util::StreamExt as _;
@@ -80,10 +81,34 @@ const PULL_STALL: Duration = Duration::from_secs(20);
 const PULLS_AT_ONCE: usize = 2;
 /// A file larger than this is not fetched.
 const FILE_MAX: u64 = 2 << 30;
-/// The cache holds at most this much.
-const CACHE_MAX: u64 = 4 << 30;
+/// Remote cache cap on Android (512 MiB), headless Pi/server (1 GiB), Desktop (4 GiB).
+const CACHE_MAX_ANDROID: u64 = 512 << 20;
+const CACHE_MAX_HEADLESS: u64 = 1 << 30;
+const CACHE_MAX_DESKTOP: u64 = 4 << 30;
+/// Minimum interval between `touch()` mtime metadata writes for the same cache file.
+const TOUCH_GAP: Duration = Duration::from_secs(6 * 3600);
+/// Default headroom estimate when Content-Length is absent.
+const PULL_UNKNOWN_SIZE: u64 = 16 << 20;
+/// Maximum verified file-stamp entries retained in memory for cache reuse.
+const VERIFIED_MAX: usize = 2_048;
 /// A part not written to for this long is a leftover (no fetch of it runs).
 const PART_STALE: Duration = Duration::from_secs(3600);
+
+#[cfg(windows)]
+const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+#[cfg(windows)]
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+
+/// Platform-aware remote playback cache cap (`01-P1-5`).
+pub(crate) const fn cache_max(headless: bool) -> u64 {
+    if cfg!(target_os = "android") {
+        CACHE_MAX_ANDROID
+    } else if headless {
+        CACHE_MAX_HEADLESS
+    } else {
+        CACHE_MAX_DESKTOP
+    }
+}
 /// A JSON answer longer than this is refused.
 const JSON_MAX: usize = 16 << 20;
 /// An event stream's line (or event) longer than this breaks it.
@@ -110,17 +135,28 @@ struct Ctx {
     runtime: RuntimeHandle,
     /// `<data dir>/cache/remote`.
     cache: PathBuf,
+    /// Platform-aware byte cap for `<data dir>/cache/remote`.
+    cache_cap: u64,
     /// The session now.
     live: Arc<watch::Sender<u64>>,
     /// The cached files in use (the runtime's last word): never evicted.
     keep: Arc<Mutex<Vec<PathBuf>>>,
+    /// Verified `(size, mtime_ms, hash)` cache stamps to avoid redundant full BLAKE3 re-reads.
+    verified: Arc<Mutex<HashMap<PathBuf, (u64, i64, String)>>>,
     /// One eviction at a time.
     evicting: Arc<Mutex<()>>,
 }
 
 /// Starts the service on the mesh's runtime `rt`; the runtime hands it its
 /// jobs from now on ([`RuntimeHandle::link_connect`]).
-pub(crate) fn start(rt: &tokio::runtime::Handle, client: MeshClient, api: Option<LocalApi>, runtime: RuntimeHandle, data_dir: &Path) {
+pub(crate) fn start(
+    rt: &tokio::runtime::Handle,
+    client: MeshClient,
+    api: Option<LocalApi>,
+    runtime: RuntimeHandle,
+    data_dir: &Path,
+    headless: bool,
+) {
     let (tx, rx) = mpsc::channel::<ConnectJob>(JOBS);
     runtime.link_connect(move |job| match tx.try_send(job) {
         Ok(()) => true,
@@ -134,8 +170,10 @@ pub(crate) fn start(rt: &tokio::runtime::Handle, client: MeshClient, api: Option
         api,
         runtime,
         cache: data_dir.join("cache").join("remote"),
+        cache_cap: cache_max(headless),
         live: Arc::new(watch::channel(0).0),
         keep: Arc::default(),
+        verified: Arc::default(),
         evicting: Arc::default(),
     };
     rt.spawn(dispatch(ctx, rx));
@@ -271,6 +309,15 @@ impl Op {
 }
 
 async fn dispatch(ctx: Ctx, mut jobs: mpsc::Receiver<ConnectJob>) {
+    {
+        let dir = ctx.cache.clone();
+        let cap = ctx.cache_cap;
+        let _ = tokio::task::spawn_blocking(move || {
+            sweep_stale_parts(&dir, Duration::ZERO);
+            evict(&dir, cap, &[]);
+        })
+        .await;
+    }
     let (op_tx, op_rx) = mpsc::channel::<Op>(OPS);
     let _runner = Abort(tokio::spawn(runner(ctx.clone(), op_rx)));
     // Dropping it stops the zone it followed.
@@ -875,66 +922,192 @@ pub(crate) fn evict_plan(mut files: Vec<(PathBuf, u64, SystemTime)>, cap: u64, k
     out
 }
 
-/// Keeps the cache at `dir` within [`CACHE_MAX`]: its files, and parts
-/// nobody writes any more; `keep` (in use, just fetched) stay.
-fn evict(dir: &Path, keep: &[PathBuf]) {
+#[cfg(unix)]
+fn no_follow(opts: &mut OpenOptions) {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+}
+
+#[cfg(windows)]
+fn no_follow(opts: &mut OpenOptions) {
+    use std::os::windows::fs::OpenOptionsExt as _;
+    opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+}
+
+#[cfg(not(any(unix, windows)))]
+fn no_follow(_: &mut OpenOptions) {}
+
+#[cfg(windows)]
+fn is_reparse(m: &Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt as _;
+    m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+}
+
+#[cfg(not(windows))]
+fn is_reparse(_: &Metadata) -> bool {
+    false
+}
+
+fn plain_meta(m: &Metadata) -> bool {
+    m.file_type().is_file() && !is_reparse(m)
+}
+
+fn plain_open(path: &Path, opts: &mut OpenOptions) -> std::io::Result<std::fs::File> {
+    no_follow(opts);
+    let f = opts.open(path)?;
+    if !plain_meta(&f.metadata()?) {
+        return Err(std::io::Error::other("not a regular file"));
+    }
+    Ok(f)
+}
+
+fn mtime_ms_of(m: &Metadata) -> Option<i64> {
+    m.modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .and_then(|d| i64::try_from(d.as_millis()).ok())
+}
+
+/// Unconditionally sweeps stale `.part` and orphan `.meta` files from `dir`
+/// without following symlinks.
+fn sweep_stale_parts(dir: &Path, max_age: Duration) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    let now = SystemTime::now();
+    for e in entries.flatten() {
+        let path = e.path();
+        let Ok(m) = std::fs::symlink_metadata(&path) else { continue };
+        if !plain_meta(&m) {
+            continue;
+        }
+        let used = m.modified().unwrap_or(now);
+        match path.extension().and_then(|x| x.to_str()) {
+            Some("part") => {
+                if max_age.is_zero() || now.duration_since(used).unwrap_or_default() >= max_age {
+                    let _ = std::fs::remove_file(&path);
+                    let _ = std::fs::remove_file(path.with_extension("meta"));
+                }
+            }
+            Some("meta") => {
+                let sibling = path.with_extension("part");
+                if std::fs::symlink_metadata(&sibling).is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound)
+                    || max_age.is_zero()
+                    || now.duration_since(used).unwrap_or_default() >= max_age
+                {
+                    let _ = std::fs::remove_file(&path);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Keeps the cache at `dir` within `cap`, always removing stale `.part` and
+/// orphan `.meta` files unconditionally even when below `cap`; `keep` stay.
+fn evict(dir: &Path, cap: u64, keep: &[PathBuf]) {
+    sweep_stale_parts(dir, PART_STALE);
     let Ok(entries) = std::fs::read_dir(dir) else { return };
     let now = SystemTime::now();
     let mut files = Vec::new();
     for e in entries.flatten() {
         let path = e.path();
-        let Ok(m) = e.metadata() else { continue };
-        if !m.is_file() {
+        let Ok(m) = std::fs::symlink_metadata(&path) else { continue };
+        if !plain_meta(&m) {
             continue;
         }
         let used = m.modified().unwrap_or(now);
         match path.extension().and_then(|x| x.to_str()) {
-            Some("meta") => continue,
-            Some("part") if now.duration_since(used).unwrap_or_default() < PART_STALE => continue,
+            Some("meta" | "part") => continue,
             _ => files.push((path, m.len(), used)),
         }
     }
-    for path in evict_plan(files, CACHE_MAX, keep) {
-        match std::fs::remove_file(&path) {
-            Ok(()) => {
-                if path.extension().is_some_and(|x| x == "part") {
-                    let _ = std::fs::remove_file(path.with_extension("meta"));
-                }
-            }
-            Err(e) => log::debug!("connect: {} stays in the cache: {e}", path.display()),
+    for path in evict_plan(files, cap, keep) {
+        if let Err(e) = std::fs::remove_file(&path) {
+            log::debug!("connect: {} stays in the cache: {e}", path.display());
         }
     }
 }
 
-/// Marks `path` used now (the cache drops the least recently used).
+/// Marks `path` used now if its mtime is at least [`TOUCH_GAP`] old
+/// (avoids unnecessary SSD metadata writes on repeated track plays).
 fn touch(path: &Path) {
-    if let Err(e) = std::fs::File::options().append(true).open(path).and_then(|f| f.set_modified(SystemTime::now())) {
+    let now = SystemTime::now();
+    if let Ok(meta) = std::fs::symlink_metadata(path)
+        && plain_meta(&meta)
+        && let Ok(modified) = meta.modified()
+        && now.duration_since(modified).unwrap_or_default() < TOUCH_GAP
+    {
+        return;
+    }
+    if let Err(e) = plain_open(path, OpenOptions::new().append(true)).and_then(|f| f.set_modified(now)) {
         log::debug!("connect: {} not touched: {e}", path.display());
     }
 }
 
-/// The BLAKE3 (hex) of the file at `path`.
+/// The BLAKE3 (hex) of the plain file at `path` (never following a symlink).
 fn blake3_of(path: &Path) -> std::io::Result<String> {
     let mut h = blake3::Hasher::new();
-    h.update_reader(std::fs::File::open(path)?)?;
+    h.update_reader(plain_open(path, OpenOptions::new().read(true))?)?;
     Ok(h.finalize().to_hex().to_string())
+}
+
+fn note_verified(verified: &Mutex<HashMap<PathBuf, (u64, i64, String)>>, path: &Path, hash: &str) {
+    let Ok(meta) = std::fs::symlink_metadata(path) else { return };
+    if !plain_meta(&meta) {
+        return;
+    }
+    let Some(mtime) = mtime_ms_of(&meta) else { return };
+    let mut g = verified.lock();
+    if g.len() >= VERIFIED_MAX && !g.contains_key(path) {
+        g.clear();
+    }
+    g.insert(path.to_owned(), (meta.len(), mtime, hash.to_owned()));
 }
 
 /// A copy kept as `done` that still is `hash` (marked used); one that is
 /// not is deleted.
 pub(crate) async fn reuse(done: &Path, hash: &str) -> bool {
+    reuse_with_stamp(done, hash, None).await
+}
+
+async fn reuse_with_stamp(
+    done: &Path,
+    hash: &str,
+    verified: Option<Arc<Mutex<HashMap<PathBuf, (u64, i64, String)>>>>,
+) -> bool {
     let (d, h) = (done.to_owned(), hash.to_owned());
-    tokio::task::spawn_blocking(move || match blake3_of(&d) {
-        Ok(sum) if sum == h => {
+    tokio::task::spawn_blocking(move || {
+        let Ok(meta) = std::fs::symlink_metadata(&d) else { return false };
+        if !plain_meta(&meta) {
+            return false;
+        }
+        let stamp = mtime_ms_of(&meta).map(|mtime| (meta.len(), mtime));
+        if let (Some(cache), Some((len, mtime))) = (&verified, stamp)
+            && cache
+                .lock()
+                .get(&d)
+                .is_some_and(|(s, m, hh)| *s == len && *m == mtime && hh == &h)
+        {
             touch(&d);
-            true
+            return true;
         }
-        Ok(_) => {
-            log::warn!("connect: {} changed in the cache: fetched again", d.display());
-            let _ = std::fs::remove_file(&d);
-            false
+        match blake3_of(&d) {
+            Ok(sum) if sum == h => {
+                if let Some(cache) = &verified {
+                    note_verified(cache, &d, &h);
+                }
+                touch(&d);
+                true
+            }
+            Ok(_) => {
+                log::warn!("connect: {} changed in the cache: fetched again", d.display());
+                if let Some(cache) = &verified {
+                    cache.lock().remove(&d);
+                }
+                let _ = std::fs::remove_file(&d);
+                false
+            }
+            Err(_) => false,
         }
-        Err(_) => false,
     })
     .await
     .unwrap_or(false)
@@ -944,10 +1117,19 @@ pub(crate) async fn reuse(done: &Path, hash: &str) -> bool {
 /// it when `offset` is 0); how long the part is then.
 pub(crate) async fn receive(resp: http::Response<Body>, part: &Path, offset: u64) -> Result<u64, String> {
     let io = |e: std::io::Error| format!("cache: {e}");
-    let mut file = if offset == 0 {
-        tokio::fs::File::create(part).await.map_err(io)?
-    } else {
-        tokio::fs::OpenOptions::new().append(true).open(part).await.map_err(io)?
+    let mut file = {
+        let p = part.to_owned();
+        let std_file = tokio::task::spawn_blocking(move || {
+            if offset == 0 {
+                plain_open(&p, OpenOptions::new().write(true).create(true).truncate(true))
+            } else {
+                plain_open(&p, OpenOptions::new().append(true))
+            }
+        })
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(io)?;
+        tokio::fs::File::from_std(std_file)
     };
     let mut len = offset;
     let mut body = resp.into_body().into_data_stream();
@@ -972,7 +1154,6 @@ pub(crate) async fn receive(resp: http::Response<Body>, part: &Path, offset: u64
         }
     }
     file.flush().await.map_err(io)?;
-    file.sync_all().await.map_err(io)?;
     Ok(len)
 }
 
@@ -991,20 +1172,24 @@ pub(crate) async fn finish(part: &Path, hash: &str, done: &Path) -> Result<(), S
     Ok(())
 }
 
+fn unique_part_path(dir: &Path, track: TrackId) -> Result<PathBuf, String> {
+    let mut nonce = [0u8; 8];
+    getrandom::fill(&mut nonce).map_err(|e| format!("cache: no randomness: {e}"))?;
+    let hex = data_encoding::HEXLOWER.encode(&nonce);
+    Ok(dir.join(format!("{track}.{hex}.part")))
+}
+
 /// `track`'s file from device `from` into the cache (or the copy kept
 /// there, checked); its path.
 async fn pull(ctx: &Ctx, track: TrackId, from: &str) -> Result<PathBuf, String> {
     let dir = ctx.cache.clone();
     tokio::fs::create_dir_all(&dir).await.map_err(|e| format!("cache: {e}"))?;
-    let part = dir.join(format!("{track}.part"));
+    // Per-fetch random part name prevents concurrent pulls of the same track
+    // (e.g. across rapid queue reloads) from racing on `<track>.part`.
+    let part = unique_part_path(&dir, track)?;
     let meta = part.with_extension("meta");
-    // A part of an earlier fetch goes on where it stopped, if the file
-    // there is still the one it was (its hash, kept beside it).
-    let mut expected: Option<String> = tokio::fs::read_to_string(&meta).await.ok().and_then(|s| clean_hash(&s));
-    let mut offset = match expected {
-        Some(_) => tokio::fs::metadata(&part).await.map(|m| m.len()).unwrap_or(0),
-        None => 0,
-    };
+    let mut expected: Option<String> = None;
+    let mut offset = 0u64;
     for _ in 0..3 {
         let path = format!("/v1/media/tracks/{track}/audio?hash=1");
         let mut b = http::Request::builder().method(http::Method::GET).uri(path);
@@ -1023,6 +1208,7 @@ async fn pull(ctx: &Ctx, track: TrackId, from: &str) -> Result<PathBuf, String> 
         if status == http::StatusCode::RANGE_NOT_SATISFIABLE || wrong_part {
             drop(resp);
             let _ = tokio::fs::remove_file(&part).await;
+            let _ = tokio::fs::remove_file(&meta).await;
             (offset, expected) = (0, None);
             continue;
         }
@@ -1032,7 +1218,7 @@ async fn pull(ctx: &Ctx, track: TrackId, from: &str) -> Result<PathBuf, String> 
         let hash = header(&resp, nikgob_api::HASH_HEADER).and_then(clean_hash).ok_or_else(|| "that player did not say the file's hash".to_owned())?;
         let ext = clean_ext(header(&resp, nikgob_api::EXT_HEADER).unwrap_or(""));
         let done = dir.join(format!("{hash}.{ext}"));
-        if tokio::fs::try_exists(&done).await.unwrap_or(false) && reuse(&done, &hash).await {
+        if tokio::fs::try_exists(&done).await.unwrap_or(false) && reuse_with_stamp(&done, &hash, Some(ctx.verified.clone())).await {
             drop(resp);
             let _ = tokio::fs::remove_file(&part).await;
             let _ = tokio::fs::remove_file(&meta).await;
@@ -1042,6 +1228,7 @@ async fn pull(ctx: &Ctx, track: TrackId, from: &str) -> Result<PathBuf, String> 
             // The file there changed since the part began.
             drop(resp);
             let _ = tokio::fs::remove_file(&part).await;
+            let _ = tokio::fs::remove_file(&meta).await;
             (offset, expected) = (0, None);
             continue;
         }
@@ -1051,21 +1238,44 @@ async fn pull(ctx: &Ctx, track: TrackId, from: &str) -> Result<PathBuf, String> 
         if length.is_some_and(|l| l.saturating_add(from_byte) > FILE_MAX) {
             return Err("the file is too big".to_owned());
         }
+        let need_bytes = length.unwrap_or(PULL_UNKNOWN_SIZE);
+        let dir_check = dir.clone();
+        let has_room = tokio::task::spawn_blocking(move || nikgob_runtime::has_disk_headroom(&dir_check, need_bytes))
+            .await
+            .unwrap_or(false);
+        if !has_room {
+            drop(resp);
+            let _ = tokio::fs::remove_file(&part).await;
+            let _ = tokio::fs::remove_file(&meta).await;
+            return Err("cache: not enough free disk space".to_owned());
+        }
         if expected.is_none() {
             tokio::fs::write(&meta, &hash).await.map_err(|e| format!("cache: {e}"))?;
         }
-        receive(resp, &part, from_byte).await?;
+        if let Err(e) = receive(resp, &part, from_byte).await {
+            let _ = tokio::fs::remove_file(&part).await;
+            let _ = tokio::fs::remove_file(&meta).await;
+            return Err(e);
+        }
         finish(&part, &hash, &done).await?;
+        {
+            let verified = ctx.verified.clone();
+            let done_for_stamp = done.clone();
+            let hash_for_stamp = hash.clone();
+            let _ = tokio::task::spawn_blocking(move || note_verified(&verified, &done_for_stamp, &hash_for_stamp)).await;
+        }
         let mut keep = ctx.keep.lock().clone();
         keep.push(done.clone());
-        let (d, evicting) = (dir.clone(), ctx.evicting.clone());
+        let (d, cap, evicting) = (dir.clone(), ctx.cache_cap, ctx.evicting.clone());
         let _ = tokio::task::spawn_blocking(move || {
             let _one = evicting.lock();
-            evict(&d, &keep);
+            evict(&d, cap, &keep);
         })
         .await;
         return Ok(done);
     }
+    let _ = tokio::fs::remove_file(&part).await;
+    let _ = tokio::fs::remove_file(&meta).await;
     Err("the file on that device keeps changing".to_owned())
 }
 
@@ -1240,5 +1450,33 @@ mod tests {
         std::fs::write(&done, b"changed").unwrap();
         assert!(!reuse(&done, &hash).await, "a changed copy is not used");
         assert!(!done.exists(), "and is dropped");
+    }
+
+    #[test]
+    fn cache_cap_and_unconditional_part_sweep_work() {
+        if cfg!(target_os = "android") {
+            assert_eq!(cache_max(false), 512 << 20);
+        } else {
+            assert_eq!(cache_max(true), 1 << 30);
+            assert_eq!(cache_max(false), 4 << 30);
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let stale_part = dir.path().join("x.part");
+        let stale_meta = dir.path().join("x.meta");
+        let good = dir.path().join("keep.flac");
+        std::fs::write(&stale_part, b"1234").unwrap();
+        std::fs::write(&stale_meta, b"hash").unwrap();
+        std::fs::write(&good, b"audio").unwrap();
+
+        let old_time = SystemTime::now() - PART_STALE - Duration::from_secs(60);
+        let _ = std::fs::File::options().write(true).open(&stale_part).unwrap().set_modified(old_time);
+        let _ = std::fs::File::options().write(true).open(&stale_meta).unwrap().set_modified(old_time);
+
+        // Even well below cap, stale .part/.meta files are removed unconditionally.
+        evict(dir.path(), 1 << 30, &[]);
+        assert!(!stale_part.exists());
+        assert!(!stale_meta.exists());
+        assert!(good.exists());
     }
 }

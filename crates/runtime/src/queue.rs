@@ -767,6 +767,21 @@ mod tests {
         let legacy_snap: Snapshot = serde_json::from_value(legacy).unwrap();
         back.restore(&legacy_snap);
         assert_eq!(back.origin, QueueOrigin::Album("Группа крови".into()));
+
+        // A session saved with a removed/unknown `QueueOrigin` variant still loads cleanly.
+        let obsolete = serde_json::json!({
+            "items": t,
+            "original": [0, 1, 2, 3, 4],
+            "pos": 1,
+            "shuffle": false,
+            "repeat": 0,
+            "context": "Track A → Track B",
+            "origin": { "RemovedOrigin": { "from": "Track A", "to": "Track B" } }
+        });
+        let obsolete_snap: Snapshot = serde_json::from_value(obsolete).unwrap();
+        back.restore(&obsolete_snap);
+        assert_eq!(back.origin, QueueOrigin::None);
+        assert_eq!(back.current().map(|e| e.track), Some(t[1]));
     }
 
     /// A long shuffled queue saves in time linear in its length (it is

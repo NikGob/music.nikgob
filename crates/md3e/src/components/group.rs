@@ -30,6 +30,13 @@ impl From<IconButton> for Item {
 }
 
 impl Item {
+    pub(crate) fn is_enabled(&self) -> bool {
+        match self {
+            Self::Button(b) => b.is_enabled(),
+            Self::Icon(b) => b.is_enabled(),
+        }
+    }
+
     pub(crate) fn natural_width(&self, ui: &Ui) -> f32 {
         match self {
             Self::Button(b) => b.natural_width(ui),
@@ -71,7 +78,7 @@ impl ButtonGroup {
         let n = items.len();
 
         let mut deltas = vec![0.0; n];
-        if let Some(p) = pressed.filter(|&p| p < n) {
+        if let Some(p) = pressed.filter(|&p| p < n && items[p].is_enabled()) {
             let grow = widths[p] * EXPAND_RATIO;
             deltas[p] += grow;
             let neighbours: Vec<usize> = [p.checked_sub(1), (p + 1 < n).then_some(p + 1)]
@@ -92,18 +99,21 @@ impl ButtonGroup {
             egui::vec2(ui.available_width(), row_h),
             egui::Layout::left_to_right(egui::Align::Center),
             |ui| {
-            ui.spacing_mut().item_spacing.x = self.size.group_gap();
-            for (i, item) in items.into_iter().enumerate() {
-                let d = anim::f32(ui.ctx(), id.with(("w", i)), deltas[i], motion.fast_spatial);
-                let r = match item {
-                    Item::Button(b) => ui.add(b.width_delta(d).id_salt((self.id, i))),
-                    Item::Icon(b) => ui.add(b.width_delta(d).id_salt((self.id, i))),
-                };
-                if super::button::press_shown(ui.ctx(), r.id, r.is_pointer_button_down_on()) {
-                    now_pressed = Some(i);
+                ui.spacing_mut().item_spacing.x = self.size.group_gap();
+                for (i, item) in items.into_iter().enumerate() {
+                    let d = anim::f32(ui.ctx(), id.with(("w", i)), deltas[i], motion.fast_spatial);
+                    let enabled = item.is_enabled();
+                    let r = match item {
+                        Item::Button(b) => ui.add(b.width_delta(d).id_salt((self.id, i))),
+                        Item::Icon(b) => ui.add(b.width_delta(d).id_salt((self.id, i))),
+                    };
+                    if enabled
+                        && super::button::press_shown(ui.ctx(), r.id, r.is_pointer_button_down_on())
+                    {
+                        now_pressed = Some(i);
+                    }
+                    responses.push(r);
                 }
-                responses.push(r);
-            }
             },
         );
         ui.ctx().data_mut(|d| match now_pressed {
@@ -198,54 +208,68 @@ impl<'a> ConnectedGroup<'a> {
         // Exactly one button tall: `horizontal` starts from a shorter row
         // and pushes the buttons off the parent's centre line.
         let row = egui::vec2(ui.available_width(), self.size.height());
-        ui.allocate_ui_with_layout(row, egui::Layout::left_to_right(egui::Align::Center), |ui| {
-            ui.spacing_mut().item_spacing.x = 2.0;
-            for i in 0..n {
-                let sel = i == selected;
-                let on = self.enabled.is_none_or(|e| e.get(i).copied().unwrap_or(true));
-                let l = if i == 0 || sel { shape::FULL } else { inner };
-                let r = if i + 1 == n || sel { shape::FULL } else { inner };
-                let rest = Radii::sides(l, r);
-                let pressed = Radii::sides(
-                    if i == 0 { shape::FULL } else { pressed_inner },
-                    if i + 1 == n { shape::FULL } else { pressed_inner },
-                );
-                let response = if self.icons.is_some() || self.glyphs.is_some() {
-                    let icon = self.icons.map_or(crate::Icon::GraphicEq, |icons| icons[i]);
-                    let mut b = IconButton::new(icon)
-                        .size(self.size)
-                        .style(super::button::Style::Tonal)
-                        .selected(sel)
-                        .enabled(on)
-                        .tooltip(self.labels[i])
-                        .radii(rest, pressed)
-                        .id_salt((self.id, i));
-                    if let Some(glyphs) = self.glyphs {
-                        b = b.glyph(glyphs[i]);
+        ui.allocate_ui_with_layout(
+            row,
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                ui.spacing_mut().item_spacing.x = 2.0;
+                for i in 0..n {
+                    let sel = i == selected;
+                    let on = self
+                        .enabled
+                        .is_none_or(|e| e.get(i).copied().unwrap_or(true));
+                    let l = if i == 0 || sel { shape::FULL } else { inner };
+                    let r = if i + 1 == n || sel {
+                        shape::FULL
+                    } else {
+                        inner
+                    };
+                    let rest = Radii::sides(l, r);
+                    let pressed = Radii::sides(
+                        if i == 0 { shape::FULL } else { pressed_inner },
+                        if i + 1 == n {
+                            shape::FULL
+                        } else {
+                            pressed_inner
+                        },
+                    );
+                    let response = if self.icons.is_some() || self.glyphs.is_some() {
+                        let icon = self.icons.map_or(crate::Icon::GraphicEq, |icons| icons[i]);
+                        let mut b = IconButton::new(icon)
+                            .size(self.size)
+                            .style(super::button::Style::Tonal)
+                            .selected(sel)
+                            .enabled(on)
+                            .tooltip(self.labels[i])
+                            .radii(rest, pressed)
+                            .id_salt((self.id, i));
+                        if let Some(glyphs) = self.glyphs {
+                            b = b.glyph(glyphs[i]);
+                        }
+                        if let Some(w) = self.equal_width {
+                            let natural = b.natural_width();
+                            b = b.width_delta(w - natural);
+                        }
+                        ui.add(b)
+                    } else {
+                        let mut b = Button::new(self.labels[i])
+                            .size(self.size)
+                            .style(super::button::Style::Tonal)
+                            .selected(sel)
+                            .enabled(on)
+                            .radii(rest, pressed)
+                            .id_salt((self.id, i));
+                        if let Some(w) = self.equal_width {
+                            b = b.min_width(w).max_width(w);
+                        }
+                        ui.add(b)
+                    };
+                    if on && response.clicked() && (!sel || self.reselect) {
+                        changed = Some(i);
                     }
-                    if let Some(w) = self.equal_width {
-                        let natural = b.natural_width();
-                        b = b.width_delta(w - natural);
-                    }
-                    ui.add(b)
-                } else {
-                    let mut b = Button::new(self.labels[i])
-                        .size(self.size)
-                        .style(super::button::Style::Tonal)
-                        .selected(sel)
-                        .enabled(on)
-                        .radii(rest, pressed)
-                        .id_salt((self.id, i));
-                    if let Some(w) = self.equal_width {
-                        b = b.min_width(w);
-                    }
-                    ui.add(b)
-                };
-                if on && response.clicked() && (!sel || self.reselect) {
-                    changed = Some(i);
                 }
-            }
-        });
+            },
+        );
         changed
     }
 
@@ -263,9 +287,13 @@ impl<'a> ConnectedGroup<'a> {
         let icon_member = self.icons.is_some() || self.glyphs.is_some();
         let natural = |i: usize| match (icon_member, self.equal_width) {
             (true, Some(w)) => w,
-            (true, None) => IconButton::new(crate::Icon::GraphicEq).size(self.size).natural_width(),
-            (false, Some(w)) => Button::new(self.labels[i]).size(self.size).natural_width(ui).max(w),
-            (false, None) => Button::new(self.labels[i]).size(self.size).natural_width(ui),
+            (true, None) => IconButton::new(crate::Icon::GraphicEq)
+                .size(self.size)
+                .natural_width(),
+            (false, Some(w)) => w,
+            (false, None) => Button::new(self.labels[i])
+                .size(self.size)
+                .natural_width(ui),
         };
         let gap = 2.0;
         let widths: Vec<f32> = (0..n).map(natural).collect();
@@ -321,7 +349,7 @@ impl<'a> ConnectedGroup<'a> {
                     .colors(colors)
                     .id_salt((self.id, i));
                 if let Some(w) = self.equal_width {
-                    b = b.min_width(w);
+                    b = b.min_width(w).max_width(w);
                 }
                 ui.put(rects[i], b)
             };

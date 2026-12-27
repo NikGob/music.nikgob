@@ -14,7 +14,7 @@ pub enum SettingsError {
         path: PathBuf,
         source: std::io::Error,
     },
-    #[error("invalid settings file {}: {source}", path.display())]
+    #[error("invalid settings file {}: TOML parse error{}", path.display(), format_parse_span(source))]
     Parse {
         path: PathBuf,
         source: toml::de::Error,
@@ -23,6 +23,13 @@ pub enum SettingsError {
     Serialize(#[from] toml::ser::Error),
     #[error("no per-user config directory available")]
     NoConfigDir,
+}
+
+fn format_parse_span(err: &toml::de::Error) -> String {
+    match err.span() {
+        Some(span) => format!(" (bytes {}..{})", span.start, span.end),
+        None => String::new(),
+    }
 }
 
 pub type Result<T, E = SettingsError> = std::result::Result<T, E>;
@@ -615,6 +622,66 @@ impl Settings {
         })
     }
 
+    /// Collects all non-empty stored secret values (for defense-in-depth log scrubbing).
+    pub fn secret_values(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut push = |raw: &str| {
+            let trimmed = raw.trim();
+            if trimmed.len() >= 4 && !out.iter().any(|s| s == trimmed) {
+                out.push(trimmed.to_owned());
+            }
+        };
+        push(&self.diagnostics.log_upload_key);
+        if let Some(pr) = &self.indexer.prowlarr {
+            push(&pr.api_key);
+        }
+        for opt in [
+            self.metadata.acoustid_key.as_deref(),
+            self.metadata.lastfm_key.as_deref(),
+            self.metadata.lastfm_secret.as_deref(),
+            self.metadata.lastfm_session_key.as_deref(),
+            self.metadata.listenbrainz_token.as_deref(),
+            self.metadata.musiclink_key.as_deref(),
+            self.streaming.spotify_client_id.as_deref(),
+            self.cloud.gdrive_client_secret.as_deref(),
+            self.cloud.gdrive_refresh_token.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            push(opt);
+        }
+        push(&self.sources.subsonic_password);
+        push(&self.sources.dogmazic_password);
+        push(&self.soulseek.password);
+        push(&self.soulseek.remote_token);
+        if let Some(cookies) = self.streaming.youtube_cookies.as_deref() {
+            for line in cookies.lines() {
+                let line = line.trim();
+                if line.is_empty() || (line.starts_with('#') && !line.starts_with("#HttpOnly_")) {
+                    continue;
+                }
+                let fields: Vec<&str> = line.split('\t').collect();
+                if fields.len() >= 7 {
+                    let val = fields[6].trim();
+                    if val.len() >= 8 {
+                        push(val);
+                    }
+                } else {
+                    for part in line.split(';') {
+                        if let Some((_, val)) = part.split_once('=') {
+                            let val = val.trim();
+                            if val.len() >= 8 {
+                                push(val);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
     /// Writes a temp file next to `path`, then renames it over the target.
     pub fn save(&self, path: &Path) -> Result<()> {
         let io = |source| SettingsError::Io {
@@ -912,5 +979,54 @@ username = \"me\"
         assert!(text.contains("[diagnostics]"), "{text}");
         assert_eq!(Settings::load(&path).unwrap().diagnostics, s.diagnostics);
         std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn parse_error_display_never_leaks_raw_secret_snippets() {
+        static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        struct Guard(PathBuf);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "nikgob-core-parse-err-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let _guard = Guard(dir.clone());
+        let path = dir.join("settings.toml");
+        let secret = "super-secret-gdrive-refresh-token-xyz987";
+        std::fs::write(
+            &path,
+            format!("[cloud]\ngdrive_refresh_token = \"{secret}\"\nbroken = [unterminated\n"),
+        )
+        .unwrap();
+        let err = Settings::load(&path).unwrap_err();
+        let rendered = err.to_string();
+        assert!(!rendered.contains(secret), "SettingsError::Parse must not leak TOML contents: {rendered}");
+        assert!(rendered.contains("TOML parse error"), "{rendered}");
+    }
+
+    #[test]
+    fn secret_values_collects_all_configured_secrets() {
+        let s = sample();
+        let secrets = s.secret_values();
+        for expected in [
+            "diag-upload-secret",
+            "s3cret-key",
+            "my-client-id",
+            "cookie-secret",
+            "navi-pass",
+            "dz-pass",
+            "slsk-pass",
+            "slsk-token",
+            "gdrive-secret-val",
+            "gdrive-refresh-val",
+        ] {
+            assert!(secrets.iter().any(|v| v == expected), "missing {expected} in {secrets:?}");
+        }
     }
 }

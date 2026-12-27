@@ -33,6 +33,7 @@ mod replica;
 mod routes;
 mod state;
 mod stats;
+mod stems;
 mod sync;
 pub mod tokens;
 
@@ -230,6 +231,11 @@ const SYNC_WAIT: Duration = Duration::from_secs(2);
 const RETRY: Duration = Duration::from_secs(15);
 /// How long a stopping server may finish its answers.
 const STOP_WAIT: Duration = Duration::from_secs(2);
+/// Maximum concurrent `?compat=wav` on-the-fly PCM decode streams (`SEC-11`).
+const MAX_WAV_STREAMS: usize = 4;
+/// Rate limit for `/install/{file}` requests (`SEC-23`).
+const INSTALL_PER_S: f64 = 2.0;
+const INSTALL_BURST: f64 = 10.0;
 
 /// What the routes share, across restarts of the server.
 pub(crate) struct Shared {
@@ -241,11 +247,17 @@ pub(crate) struct Shared {
     pub limiter: auth::Limiter,
     pub uses: auth::Uses,
     pub sse_clients: AtomicUsize,
+    /// Bounded concurrency slots for `?compat=wav` streaming transcodes.
+    pub wav_streams: Arc<tokio::sync::Semaphore>,
+    /// Per-IP rate limiter for `/install/{file}` downloads.
+    pub install_limiter: auth::Limiter,
     /// The last acknowledgement sent; held while a request is sent, so the
     /// loop gets the requests in the order of their acknowledgements.
     sent: parking_lot::Mutex<u64>,
     /// The plans of destructive requests waiting for their confirmation.
     pub confirms: confirm::Store,
+    /// In-player destructive MCP approvals waiting for user click.
+    pub approvals: confirm::ApprovalStore,
     /// Lookups on the services and the sources, per token (slower).
     pub lookups: auth::Limiter,
     /// The library's sound vectors for similar tracks, made at most every
@@ -276,8 +288,11 @@ impl Shared {
             limiter: auth::Limiter::default(),
             uses: auth::Uses::default(),
             sse_clients: AtomicUsize::new(0),
+            wav_streams: Arc::new(tokio::sync::Semaphore::new(MAX_WAV_STREAMS)),
+            install_limiter: auth::Limiter::new(INSTALL_PER_S, INSTALL_BURST),
             sent: parking_lot::Mutex::new(0),
             confirms: confirm::Store::default(),
+            approvals: confirm::ApprovalStore::default(),
             lookups: auth::Limiter::new(auth::LOOKUPS_PER_S, auth::LOOKUP_BURST),
             sound: stats::SoundCache::default(),
             seen: parking_lot::Mutex::new(discover::Seen::default()),
@@ -371,11 +386,11 @@ impl Shared {
         self.tokens.find(secret)
     }
 
-    /// Whether token `id` still works (kept and not revoked). A caller of
-    /// this process (a paired device, `mesh:…`) has no token to revoke: its
-    /// id has a `:`, which a token's never has.
+    /// Whether token `id` still works (kept and not revoked). Token IDs never
+    /// contain `:`; paired in-process callers are recognized strictly via
+    /// `Extension<Paired>` rather than by string prefix (`SEC-10`).
     pub fn token_works(&self, id: &str) -> bool {
-        id.contains(':') || self.rt.state().api.tokens.iter().any(|t| t.id == id && !t.revoked)
+        !id.contains(':') && self.rt.state().api.tokens.iter().any(|t| t.id == id && !t.revoked)
     }
 
     /// No sound can come out: `503 no_audio` (unless the music plays on
@@ -403,25 +418,23 @@ async fn not_found() -> error::ApiError {
 
 /// Returns true for origins allowed to call the local LAN API directly
 /// (loopback and private RFC-1918 / ULA LAN origins; opaque `"null"` origins
-/// are rejected so sandboxed iframes on public websites cannot access LAN APIs).
+/// Only allow loopback and LAN origins (e.g. LG webOS / Quest / local web clients);
+/// public websites, malformed authorities, paths/userinfo, and `Origin: null`
+/// are rejected so sandboxed iframes on public websites cannot access LAN APIs.
 fn allowed_lan_origin(origin: &str) -> bool {
     let Some(rest) = origin.strip_prefix("http://").or_else(|| origin.strip_prefix("https://")) else {
         return false;
     };
-    let host_port = rest.split('/').next().unwrap_or("");
-    let host = if let Some(b) = host_port.strip_prefix('[') {
-        b.split(']').next().unwrap_or("")
-    } else {
-        host_port.split(':').next().unwrap_or("")
-    };
-    if host.eq_ignore_ascii_case("localhost") {
-        return true;
+    if rest.is_empty()
+        || rest.bytes().any(|b| {
+            b.is_ascii_whitespace()
+                || b.is_ascii_control()
+                || matches!(b, b'/' | b'?' | b'#' | b'@' | b'\\')
+        })
+    {
+        return false;
     }
-    match host.parse::<std::net::IpAddr>() {
-        Ok(std::net::IpAddr::V4(v4)) => v4.is_loopback() || v4.is_private() || v4.is_link_local(),
-        Ok(std::net::IpAddr::V6(v6)) => v6.is_loopback() || (v6.segments()[0] & 0xfe00) == 0xfc00,
-        Err(_) => false,
-    }
+    allowed_api_host(rest, "")
 }
 
 /// Handles CORS preflight and LAN origin headers so packaged TV clients (e.g. LG webOS)
@@ -478,7 +491,202 @@ async fn lan_cors(
     res
 }
 
-/// The routes: `/v1` and `/mcp` behind the token, the docs open.
+fn is_docs_path(path: &str) -> bool {
+    path == "/openapi.json" || path == "/docs" || path.starts_with("/docs/")
+}
+
+fn is_cgnat_v4(ip: std::net::Ipv4Addr) -> bool {
+    let o = ip.octets();
+    o[0] == 100 && (o[1] & 0xc0) == 64
+}
+
+fn valid_host_port(port: &str) -> bool {
+    !port.is_empty()
+        && port.bytes().all(|b| b.is_ascii_digit())
+        && port.parse::<u16>().is_ok_and(|p| p > 0)
+}
+
+/// Returns `true` for RFC 6762 / local-network reserved hostnames (`.local`,
+/// `.lan`, `.home`, `.home.arpa`) matching `tv-pair`, while rejecting bare
+/// suffixes, malformed DNS labels, and arbitrary public domains.
+fn is_local_lan_hostname(host: &str) -> bool {
+    let h = host.strip_suffix('.').unwrap_or(host);
+    if h.is_empty() || h.len() > 253 {
+        return false;
+    }
+    let lower = h.to_ascii_lowercase();
+    let has_lan_suffix = lower.ends_with(".local")
+        || lower.ends_with(".lan")
+        || lower.ends_with(".home")
+        || lower.ends_with(".home.arpa");
+    if !has_lan_suffix {
+        return false;
+    }
+    let mut labels = 0usize;
+    for label in lower.split('.') {
+        if label.is_empty()
+            || label.len() > 63
+            || label.starts_with('-')
+            || label.ends_with('-')
+            || !label.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        {
+            return false;
+        }
+        labels += 1;
+    }
+    labels >= 2
+}
+
+/// Validates an HTTP `Host` header against DNS rebinding (`BS-03`).
+/// Permits loopback (`localhost`, `127.0.0.0/8`, `[::1]`), private/link-local
+/// LAN IPs (RFC1918, `169.254/16`, Tailscale CGNAT `100.64/10`, IPv6 ULA
+/// `fc00::/7`, link-local `fe80::/10`), local-network hostnames (`.local`,
+/// `.lan`, `.home`, `.home.arpa`), and an exact match to `configured_addr`
+/// when explicitly set in `[api] address`. Arbitrary external domains are rejected.
+pub(crate) fn allowed_api_host(host_port: &str, configured_addr: &str) -> bool {
+    let h = host_port.trim();
+    if h.is_empty()
+        || h.bytes().any(|b| {
+            b.is_ascii_whitespace()
+                || b.is_ascii_control()
+                || matches!(b, b'@' | b'/' | b'?' | b'#' | b'\\')
+        })
+    {
+        return false;
+    }
+    if pair::loopback_host(h) {
+        return true;
+    }
+    let bare_host = if let Some(rest) = h.strip_prefix('[') {
+        let Some((inside, after)) = rest.split_once(']') else {
+            return false;
+        };
+        if inside.is_empty() || inside.contains('[') || inside.contains(']') {
+            return false;
+        }
+        if !after.is_empty() {
+            let Some(port) = after.strip_prefix(':') else {
+                return false;
+            };
+            if !valid_host_port(port) {
+                return false;
+            }
+        }
+        let Ok(v6) = inside.parse::<std::net::Ipv6Addr>() else {
+            return false;
+        };
+        let allowed_ip = match std::net::IpAddr::V6(v6).to_canonical() {
+            std::net::IpAddr::V4(v4) => v4.is_loopback() || v4.is_private() || v4.is_link_local() || is_cgnat_v4(v4),
+            std::net::IpAddr::V6(v6) => {
+                let s0 = v6.segments()[0];
+                v6.is_loopback() || (s0 & 0xfe00) == 0xfc00 || (s0 & 0xffc0) == 0xfe80
+            }
+        };
+        if allowed_ip {
+            return true;
+        }
+        inside
+    } else {
+        if h.contains('[') || h.contains(']') {
+            return false;
+        }
+        let host = match h.split_once(':') {
+            Some((host, port)) => {
+                if !valid_host_port(port) {
+                    return false;
+                }
+                host
+            }
+            None => h,
+        };
+        if let Ok(v4) = host.parse::<std::net::Ipv4Addr>() {
+            if v4.is_loopback() || v4.is_private() || v4.is_link_local() || is_cgnat_v4(v4) {
+                return true;
+            }
+        } else if is_local_lan_hostname(host) {
+            return true;
+        }
+        host
+    };
+    let cfg = configured_addr.trim().trim_start_matches('[').trim_end_matches(']');
+    !cfg.is_empty() && !cfg.eq_ignore_ascii_case("0.0.0.0") && cfg != "::" && bare_host.eq_ignore_ascii_case(cfg)
+}
+
+/// Global DNS-rebinding `Host` guard across all routes (`/v1/*`, `/mcp`, `/docs`,
+/// `/openapi.json`, `/install/*`, `/v1/mcp/pair/*`), loopback-only guard for
+/// `/docs` & `/openapi.json` (`BS-03`), and `X-Content-Type-Options: nosniff` (`SEC-23`).
+async fn host_guard(
+    axum::extract::State(sh): axum::extract::State<Arc<Shared>>,
+    req: axum::http::Request<axum::body::Body>,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    use axum::extract::ConnectInfo;
+    use axum::http::{HeaderValue, StatusCode, header};
+    use axum::response::IntoResponse;
+
+    if req.extensions().get::<Trusted>().is_some() {
+        let mut res = next.run(req).await;
+        res.headers_mut()
+            .entry(header::X_CONTENT_TYPE_OPTIONS)
+            .or_insert(HeaderValue::from_static("nosniff"));
+        return res;
+    }
+
+    let path = req.uri().path().to_owned();
+    let docs = is_docs_path(&path);
+    let peer = req.extensions().get::<ConnectInfo<std::net::SocketAddr>>().map(|c| c.0);
+
+    if docs {
+        if peer.is_some_and(|p| !p.ip().to_canonical().is_loopback()) {
+            return error::ApiError::of(StatusCode::FORBIDDEN, "docs_local_only", "API docs are only available from localhost").into_response();
+        }
+        if ["forwarded", "x-forwarded-for", "x-forwarded-host", "x-real-ip"]
+            .iter()
+            .any(|h| req.headers().contains_key(*h))
+        {
+            return error::ApiError::of(StatusCode::FORBIDDEN, "docs_local_only", "API docs are only available from localhost").into_response();
+        }
+        for origin in req.headers().get_all(header::ORIGIN) {
+            if origin.to_str().ok().is_none_or(|o| !pair::loopback_origin(o)) {
+                return error::ApiError::of(StatusCode::FORBIDDEN, "docs_local_only", "API docs are only available from localhost").into_response();
+            }
+        }
+    }
+
+    let mut hosts = req.headers().get_all(header::HOST).iter();
+    match (hosts.next(), hosts.next()) {
+        (Some(_), Some(_)) => {
+            return error::ApiError::of(StatusCode::FORBIDDEN, "invalid_host", "Duplicate Host header").into_response();
+        }
+        (Some(val), None) => {
+            let Ok(host_str) = val.to_str() else {
+                return error::ApiError::of(StatusCode::FORBIDDEN, "invalid_host", "Invalid Host header").into_response();
+            };
+            let ok = if docs {
+                pair::loopback_host(host_str)
+            } else {
+                let configured = sh.rt.state().api.address.clone();
+                allowed_api_host(host_str, &configured)
+            };
+            if !ok {
+                return error::ApiError::of(StatusCode::FORBIDDEN, "invalid_host", "Host header is not allowed").into_response();
+            }
+        }
+        (None, _) => {
+            if peer.is_some() {
+                return error::ApiError::of(StatusCode::FORBIDDEN, "invalid_host", "Host header is required").into_response();
+            }
+        }
+    }
+
+    let mut res = next.run(req).await;
+    res.headers_mut()
+        .entry(header::X_CONTENT_TYPE_OPTIONS)
+        .or_insert(HeaderValue::from_static("nosniff"));
+    res
+}
+
+/// The routes: `/v1` and `/mcp` behind the token, the docs loopback-only.
 pub(crate) fn router(sh: Arc<Shared>, closing: Closing) -> Router {
     let v1 = v1_router(sh.clone(), closing);
     // The headless player's builds for a device with the invite shown now
@@ -492,7 +700,7 @@ pub(crate) fn router(sh: Arc<Shared>, closing: Closing) -> Router {
         .route("/mcp", post(mcp::post).get(mcp::other).delete(mcp::other))
         .route_layer(axum::middleware::from_fn_with_state(sh.clone(), auth::guard))
         .layer(axum::Extension(mcp::Inner(v1.clone())))
-        .with_state(sh);
+        .with_state(sh.clone());
     Router::new()
         .merge(v1)
         .merge(mcp)
@@ -501,6 +709,7 @@ pub(crate) fn router(sh: Arc<Shared>, closing: Closing) -> Router {
         .merge(docs::swagger())
         .fallback(not_found)
         .layer(axum::middleware::from_fn(lan_cors))
+        .layer(axum::middleware::from_fn_with_state(sh, host_guard))
 }
 
 /// The `/v1` routes behind the token.
@@ -567,6 +776,15 @@ fn v1_router(sh: Arc<Shared>, closing: Closing) -> Router {
         .route("/v1/replica/masters", get(replica::masters))
         .route("/v1/replica/masters/{hash}", get(replica::master_file))
         .route("/v1/replica/check", post(replica::check))
+        .route("/v1/stems/capabilities", get(stems::capabilities))
+        .route(
+            "/v1/stems/{id}/prepare",
+            post(stems::prepare)
+                .layer(axum::extract::DefaultBodyLimit::max(stems::MAX_UPLOAD_BYTES)),
+        )
+        .route("/v1/stems/{id}/status", get(stems::status))
+        .route("/v1/stems/{id}/inst.opus", get(stems::inst))
+        .route("/v1/stems/{id}/vocals.opus", get(stems::vocals))
         .route_layer(axum::middleware::from_fn_with_state(sh.clone(), auth::guard))
         .layer(axum::Extension(closing))
         .with_state(sh)
@@ -698,6 +916,7 @@ async fn supervise(sh: Arc<Shared>, mut stop: oneshot::Receiver<()>) {
             if let Some(s) = running.take() {
                 s.stop().await;
                 sh.pairs.clear();
+                sh.approvals.clear();
                 log::info!("api: stopped");
             }
             match &want {
@@ -739,6 +958,7 @@ async fn supervise(sh: Arc<Shared>, mut stop: oneshot::Receiver<()>) {
         s.stop().await;
     }
     sh.pairs.clear();
+    sh.approvals.clear();
     report(&mut reported, None, None);
 }
 
@@ -922,6 +1142,17 @@ mod tests {
         let res = tower::ServiceExt::oneshot(local.router.clone(), req).await.unwrap();
         assert!(res.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN).is_none());
 
+        // Malformed origin tricks (userinfo, trailing host after `]`, path) are rejected,
+        // while Tailscale CGNAT, IPv6 link-local/mapped, and `.local` LAN origins are allowed.
+        assert!(!allowed_lan_origin("http://localhost:80@evil.example"));
+        assert!(!allowed_lan_origin("http://[::1]evil.example"));
+        assert!(!allowed_lan_origin("http://localhost/path"));
+        assert!(!allowed_lan_origin("null"));
+        assert!(allowed_lan_origin("http://100.80.1.2:8080"));
+        assert!(allowed_lan_origin("http://[fe80::1]:8080"));
+        assert!(allowed_lan_origin("http://[::ffff:192.168.1.5]:8080"));
+        assert!(allowed_lan_origin("http://raspberrypi.local:8080"));
+
         // Media endpoint response carries `Cache-Control: private, no-store` even on LAN origin.
         let req = Request::builder()
             .method(Method::GET)
@@ -934,6 +1165,95 @@ mod tests {
             res.headers().get(header::CACHE_CONTROL).and_then(|v| v.to_str().ok()),
             Some("private, no-store")
         );
+        assert_eq!(
+            res.headers().get(header::X_CONTENT_TYPE_OPTIONS).and_then(|v| v.to_str().ok()),
+            Some("nosniff")
+        );
+        drop(rt);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn host_guard_blocks_dns_rebinding_and_restricts_docs_to_loopback() {
+        use axum::body::Body;
+        use axum::extract::ConnectInfo;
+        use axum::http::{Request, StatusCode, header};
+        use std::net::SocketAddr;
+
+        assert!(allowed_api_host("localhost:47210", ""));
+        assert!(allowed_api_host("127.0.0.1:47210", ""));
+        assert!(allowed_api_host("[::1]:47210", ""));
+        assert!(allowed_api_host("192.168.1.50:47210", ""));
+        assert!(allowed_api_host("100.80.1.2:47210", ""));
+        assert!(allowed_api_host("[fd7a:115c:a1e0::1]:47210", ""));
+        assert!(allowed_api_host("raspberrypi.local:47210", ""));
+        assert!(allowed_api_host("RaspberryPi.LOCAL.", ""));
+        assert!(allowed_api_host("nas.lan:47210", ""));
+        assert!(allowed_api_host("stereo.home:47210", ""));
+        assert!(allowed_api_host("music.home.arpa:47210", ""));
+        assert!(allowed_api_host("music.custom.example:47210", "music.custom.example"));
+        assert!(!allowed_api_host("music.custom.example:47210", ""));
+        assert!(!allowed_api_host(".local:47210", ""));
+        assert!(!allowed_api_host("local:47210", ""));
+        assert!(!allowed_api_host("home.arpa:47210", ""));
+        assert!(!allowed_api_host("bad..local:47210", ""));
+        assert!(!allowed_api_host("-bad.local:47210", ""));
+        assert!(!allowed_api_host("foo.local..:47210", ""));
+        assert!(!allowed_api_host("[raspberrypi.local]:47210", ""));
+        assert!(!allowed_api_host("pi.local.evil.example:47210", ""));
+        assert!(!allowed_api_host("evil.example:47210", ""));
+        assert!(!allowed_api_host("rebind.attacker.tld", ""));
+        assert!(!allowed_api_host("8.8.8.8:47210", ""));
+
+        let tmp = tempfile::tempdir().unwrap();
+        let library = Library::open_in_memory().unwrap();
+        let rt = nikgob_runtime::Runtime::start(
+            nikgob_runtime::RuntimeConfig {
+                library: library.clone(),
+                streams: Vec::new(),
+                library_dir: tmp.path().to_path_buf(),
+                prefs: nikgob_view::Prefs::default(),
+                prefs_path: None,
+                settings_path: None,
+                import: None,
+            },
+            Box::new(nikgob_runtime::NullPlayback),
+            Arc::new(|| {}),
+        );
+        let ctx = ApiContext { runtime: rt.handle(), library, wake: Wake::new(), media_roots: Vec::new() };
+        let sh = Arc::new(Shared::new(ctx));
+        assert!(!sh.token_works("mesh:forged"), "colon token_id must never bypass token_works");
+        let local = LocalApi::new(sh);
+
+        // DNS rebinding Host on /v1/state, /mcp, /openapi.json -> 403.
+        for uri in ["/v1/state", "/mcp", "/docs", "/openapi.json"] {
+            let mut req = Request::get(uri).header(header::HOST, "evil.example:47210").body(Body::empty()).unwrap();
+            req.extensions_mut().insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 55_000))));
+            let res = tower::ServiceExt::oneshot(local.router.clone(), req).await.unwrap();
+            assert_eq!(res.status(), StatusCode::FORBIDDEN, "{uri} with evil Host");
+        }
+
+        // /docs and /openapi.json reject LAN peer, LAN IP Host, and `.local` Host, allow loopback.
+        for uri in ["/docs", "/openapi.json"] {
+            let mut lan = Request::get(uri).header(header::HOST, "192.168.1.10:47210").body(Body::empty()).unwrap();
+            lan.extensions_mut().insert(ConnectInfo(SocketAddr::from(([192, 168, 1, 50], 55_000))));
+            assert_eq!(tower::ServiceExt::oneshot(local.router.clone(), lan).await.unwrap().status(), StatusCode::FORBIDDEN);
+
+            let mut mdns = Request::get(uri).header(header::HOST, "raspberrypi.local:47210").body(Body::empty()).unwrap();
+            mdns.extensions_mut().insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 55_000))));
+            assert_eq!(tower::ServiceExt::oneshot(local.router.clone(), mdns).await.unwrap().status(), StatusCode::FORBIDDEN);
+
+            let mut lo = Request::get(uri).header(header::HOST, "127.0.0.1:47210").body(Body::empty()).unwrap();
+            lo.extensions_mut().insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 55_000))));
+            let res = tower::ServiceExt::oneshot(local.router.clone(), lo).await.unwrap();
+            assert!(res.status().is_success() || res.status().is_redirection(), "{uri} on loopback: {}", res.status());
+            assert_eq!(res.headers().get(header::X_CONTENT_TYPE_OPTIONS).and_then(|v| v.to_str().ok()), Some("nosniff"));
+        }
+
+        // Missing Host on real network peer (ConnectInfo present) -> 403.
+        let mut no_host = Request::get("/v1/state").body(Body::empty()).unwrap();
+        no_host.extensions_mut().insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 55_000))));
+        assert_eq!(tower::ServiceExt::oneshot(local.router.clone(), no_host).await.unwrap().status(), StatusCode::FORBIDDEN);
+
         drop(rt);
     }
 }

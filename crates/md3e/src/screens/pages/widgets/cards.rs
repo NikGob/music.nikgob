@@ -234,15 +234,20 @@ pub fn release_menu(resp: &Response, r: &ReleaseCard, out: &mut Vec<Command>) ->
 /// The menu of an album on a right click on `resp` and on its ⋮ (`more`):
 /// the same [`release_rows`].
 pub fn release_menus(resp: &Response, more: Option<&Response>, r: &ReleaseCard, out: &mut Vec<Command>) -> Option<Route> {
+    let more_active = more.is_some_and(|m| !Menu::attach_idle(m, ("release-more", m.id)));
+    let ctx_active = !Menu::context_idle(resp, ("release-menu", resp.id));
+    if !more_active && !ctx_active {
+        return None;
+    }
     // On its artist's page «К исполнителю» leads nowhere.
     let here = super::super::here(&resp.ctx);
     let rows = || super::super::retain_rows(release_rows(r, false), &|a: ReleaseAct| a != ReleaseAct::Artist || !here.artists(&r.artists).is_empty());
     let mut act = None;
-    if let Some(m) = more {
+    if more_active && let Some(m) = more {
         let (menu, acts) = menu_of(("release-more", m.id), rows());
         act = menu.align_right(true).attach(m).and_then(|i| acts.get(i).copied());
     }
-    if !Menu::context_idle(resp, ("release-menu", resp.id)) {
+    if ctx_active {
         let (menu, acts) = menu_of(("release-menu", resp.id), rows());
         act = act.or(menu.context_menu(resp).and_then(|i| acts.get(i).copied()));
     }
@@ -445,15 +450,20 @@ pub fn playlist_menus(
     pages: Option<&mut PageState>,
     out: &mut Vec<Command>,
 ) {
+    let more_active = more.is_some_and(|m| !Menu::attach_idle(m, ("playlist-more", m.id)));
+    let ctx_active = !Menu::context_idle(resp, ("playlist-menu", resp.id));
+    if !more_active && !ctx_active {
+        return;
+    }
     let editable = pages.is_some() && !p.pinned && p.id != LIKED_PLAYLIST;
     let can_download = p.track_count > 0;
     let of = PlaylistMenuOf { editable, ..Default::default() };
     let mut act = None;
-    if let Some(m) = more {
+    if more_active && let Some(m) = more {
         let (menu, acts) = menu_of(("playlist-more", m.id), playlist_rows_download(of, can_download));
         act = menu.align_right(true).attach(m).and_then(|i| acts.get(i).copied());
     }
-    if !Menu::context_idle(resp, ("playlist-menu", resp.id)) {
+    if ctx_active {
         let (menu, acts) = menu_of(("playlist-menu", resp.id), playlist_rows_download(of, can_download));
         act = act.or(menu.context_menu(resp).and_then(|i| acts.get(i).copied()));
     }
@@ -542,6 +552,10 @@ pub fn artist_tracks(a: &ArtistCard) -> String {
     }
 }
 
+pub(crate) fn artist_has_caption(a: &ArtistCard) -> bool {
+    a.track_count != 0 || a.latin.as_ref().is_some_and(|name| !name.is_empty())
+}
+
 /// The line under an artist's name: its Latin name when its own is in a
 /// script the user may not read, then «12 треков» in the library
 /// («Ayako Saso · 12 треков»); empty when it has neither.
@@ -604,9 +618,10 @@ pub fn artist_avatar(
     let id = ui.id().with(("artist-card", a.id));
     let menu_open = ui.ctx().data(|d| d.get_temp::<bool>(id.with("more-open"))).unwrap_or(false);
     let hover = (!crate::suppress_hover(ui.ctx()) && resp.contains_pointer()) || menu_open;
-    let grow = anim::f32(
+    let grow = anim::f32_from_rest(
         ui.ctx(),
         ui.id().with(("artist-hover", a.id)),
+        0.0,
         if hover { 4.0 } else { 0.0 },
         theme.motion.fast_spatial,
     );
@@ -631,9 +646,10 @@ pub fn artist_avatar(
     }
 
     // ▶ over the avatar, fading in with the pointer (fast effects).
-    let k = anim::fraction(
+    let k = anim::fraction_from_rest(
         ui.ctx(),
         ui.id().with(("artist-play", a.id)),
+        0.0,
         if hover { 1.0 } else { 0.0 },
         theme.motion.fast_effects,
     )
@@ -671,7 +687,7 @@ pub fn artist_avatar(
 /// How tall [`artist_avatar`] is for `a` at `size` (the name, and the
 /// line under it when it has one: [`artist_caption`]).
 pub fn artist_avatar_height(a: &ArtistCard, size: f32) -> f32 {
-    size + if artist_caption(a).is_empty() { 28.0 } else { 48.0 }
+    size + if artist_has_caption(a) { 48.0 } else { 28.0 }
 }
 
 /// Where a round or square cover's ⋮ stands: inside its top right.
@@ -749,13 +765,18 @@ pub fn artist_menu(resp: &Response, a: &ArtistCard, out: &mut Vec<Command>) {
 /// The menu of an artist on a right click on `resp` and on its ⋮
 /// (`more`): the same [`artist_rows`].
 fn artist_menus(resp: &Response, more: Option<&Response>, a: &ArtistCard, out: &mut Vec<Command>) -> Option<Route> {
+    let more_active = more.is_some_and(|m| !Menu::attach_idle(m, ("artist-more", m.id)));
+    let ctx_active = !Menu::context_idle(resp, ("artist-menu", resp.id));
+    if !more_active && !ctx_active {
+        return None;
+    }
     let marks = super::super::marks(&resp.ctx);
     let mut act = None;
-    if let Some(m) = more {
+    if more_active && let Some(m) = more {
         let (menu, acts) = menu_of(("artist-more", m.id), artist_rows(a, false, &marks));
         act = menu.align_right(true).attach(m).and_then(|i| acts.get(i).copied());
     }
-    if !Menu::context_idle(resp, ("artist-menu", resp.id)) {
+    if ctx_active {
         let (menu, acts) = menu_of(("artist-menu", resp.id), artist_rows(a, false, &marks));
         act = act.or(menu.context_menu(resp).and_then(|i| acts.get(i).copied()));
     }
