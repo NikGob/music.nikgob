@@ -381,6 +381,7 @@ impl Model {
                 .with_memory_pattern(false)
                 .map_err(|e| ort(e.into()))
         };
+        #[cfg(windows)]
         if device == Device::Gpu && GPU {
             let gpu = base()?
                 // DirectML wants the memory pattern (above) and this off.
@@ -394,6 +395,8 @@ impl Model {
                 Err(e) => log::warn!("align: no GPU for {}: {e}", path.display()),
             }
         }
+        #[cfg(not(windows))]
+        let _ = device;
         let session = base()?
             .with_execution_providers([cpu()])
             .map_err(|e| ort(e.into()))?

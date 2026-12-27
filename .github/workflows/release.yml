@@ -156,8 +156,8 @@ jobs:
         run: |
           useradd -m builder
           mkdir -p .cargo-cache
-          chown -R builder:builder .
-          su - builder -c "cd '$PWD' && RUSTUP_HOME=/opt/rustup CARGO_HOME='$PWD/.cargo-cache' CARGO_BUILD_JOBS=4 ./scripts/release-linux.sh"
+          chown -R builder:builder . /opt/rustup
+          su - builder -c "cd '$PWD' && RUSTUP_HOME=/opt/rustup RUSTUP_TOOLCHAIN=1.98.0 CARGO_HOME='$PWD/.cargo-cache' CARGO_BUILD_JOBS=4 ./scripts/release-linux.sh"
 
       - uses: actions/upload-artifact@v4
         with:
@@ -413,7 +413,20 @@ jobs:
           trap 'rm -f /tmp/release.keystore' EXIT
           echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > /tmp/release.keystore
           export ANDROID_KEYSTORE_PATH=/tmp/release.keystore
-          (cd android && chmod +x ./gradlew && ./gradlew assembleRelease -PrustRelease --no-daemon)
+          (
+            cd android
+            chmod +x ./gradlew
+            for attempt in 1 2 3; do
+              if ./gradlew assembleRelease -PrustRelease --no-daemon; then
+                break
+              fi
+              if [ "$attempt" -eq 3 ]; then
+                exit 1
+              fi
+              echo "::warning::Gradle assembleRelease failed (attempt $attempt/3, retrying in 20s for transient Maven 429s)..."
+              sleep 20
+            done
+          )
           apk="android/app/build/outputs/apk/release/app-release.apk"
           cp "$apk" "releases/music.nikgob-${{ needs.resolve-meta.outputs.version }}-android-arm64.apk"
 
