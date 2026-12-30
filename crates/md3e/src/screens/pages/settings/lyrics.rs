@@ -6,7 +6,7 @@ use egui::{ScrollArea, Ui};
 use nikgob_core::i18n;
 use nikgob_view::{Command, LYRICS_BY_LETTERS, Prefs, ViewState};
 
-use super::super::settings_help::SettingId as Id;
+use super::super::{PageState, settings_help::SettingId as Id};
 use super::preset;
 use super::rows::{self, Note, Num, child, dimmed, group, menu, segments, sub, switch};
 use super::{out_push, size_label, take_pushed};
@@ -15,7 +15,7 @@ use crate::{
     components::{Button, Dialog, IconButton, Size, Style},
 };
 
-pub(super) fn show(ui: &mut Ui, state: &ViewState, p: &mut Prefs, out: &mut Vec<Command>) {
+pub(super) fn show(ui: &mut Ui, state: &ViewState, p: &mut Prefs, pages: &mut PageState, out: &mut Vec<Command>) {
     let st = i18n::settings_tabs();
     look(ui, p);
 
@@ -38,14 +38,13 @@ pub(super) fn show(ui: &mut Ui, state: &ViewState, p: &mut Prefs, out: &mut Vec<
     models(ui, state, out);
 
     if state.karaoke.available {
-        karaoke(ui, state, p, out);
+        karaoke(ui, state, p, pages, out);
     }
 }
 
-/// «Караоке» / «Karaoke»: separation model, live memory status + unload,
-/// stem cache budget + live usage and clear action, and optional quick mic
-/// button toggle.
-fn karaoke(ui: &mut Ui, state: &ViewState, p: &mut Prefs, out: &mut Vec<Command>) {
+/// Karaoke model and memory status, stem cache limit and usage, a link
+/// to Storage and the optional quick mic button.
+fn karaoke(ui: &mut Ui, state: &ViewState, p: &mut Prefs, pages: &mut PageState, out: &mut Vec<Command>) {
     let loc = rows::current_locale(ui.ctx());
     let k = i18n::karaoke_in(loc);
     group(ui, k.title);
@@ -64,40 +63,48 @@ fn karaoke(ui: &mut Ui, state: &ViewState, p: &mut Prefs, out: &mut Vec<Command>
                 i18n::Locale::En => format!("Used: {sz}"),
             }
         }
+    } else if p.karaoke_cache_mb == nikgob_view::KARAOKE_CACHE_MB_OFF {
+        k.cache_off_note.to_owned()
     } else {
         match loc {
             i18n::Locale::Ru => "Пусто".to_owned(),
             i18n::Locale::En => "Empty".to_owned(),
         }
     };
-    let clear_btn = Button::new(k.cache_clear)
-        .style(Style::Tonal)
-        .size(Size::S)
-        .enabled(used > 0)
-        .id_salt("karaoke-cache-clear");
-    let extra_w = clear_btn.natural_width(ui) + 8.0;
-    let num = Num::new(
-        nikgob_view::KARAOKE_CACHE_MB_MIN as f32,
-        nikgob_view::KARAOKE_CACHE_MB_MAX as f32,
-        128.0,
-        0,
-        "",
-    )
-    .mb_auto_gb();
+    let open = IconButton::new(Icon::ArrowForward)
+        .tooltip(i18n::storage_in(loc).tip_open_karaoke_in_storage)
+        .id_salt("karaoke-cache-storage");
+    let target = crate::tokens::spacing::TARGET;
+    let unlimited_stop = (nikgob_view::KARAOKE_CACHE_MB_MAX + 128) as f32;
+    let slider_val = if p.karaoke_cache_mb == nikgob_view::KARAOKE_CACHE_MB_UNLIMITED {
+        unlimited_stop
+    } else {
+        p.karaoke_cache_mb as f32
+    };
+    let num = Num::new(0.0, unlimited_stop, 128.0, 0, "")
+        .zero(k.cache_off)
+        .max_label(k.cache_unlimited)
+        .mb_auto_gb();
     if let Some(v) = rows::slider_note_with(
         ui,
         Id::KaraokeCache,
         Some(Note::Value(&usage)),
-        p.karaoke_cache_mb as f32,
+        slider_val,
         num,
-        extra_w,
+        target + 8.0,
         |ui| {
-            if ui.add_enabled(used > 0, clear_btn).clicked() && used > 0 {
-                out.push(Command::KaraokeClearCache);
+            if ui.add_sized([target, target], open).clicked() {
+                super::storage::open_category(pages, Id::KaraokeCache);
             }
         },
     ) {
-        p.karaoke_cache_mb = nikgob_view::clamp_karaoke_cache_mb(v.round() as u32);
+        p.karaoke_cache_mb = if v >= (nikgob_view::KARAOKE_CACHE_MB_MAX + 64) as f32 {
+            nikgob_view::KARAOKE_CACHE_MB_UNLIMITED
+        } else if v < 64.0 {
+            nikgob_view::KARAOKE_CACHE_MB_OFF
+        } else {
+            nikgob_view::clamp_karaoke_cache_mb(v.round() as u32)
+        };
     }
 
     switch(ui, Id::KaraokeShowButton, &mut p.karaoke_show_button);

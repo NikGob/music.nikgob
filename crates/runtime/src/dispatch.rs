@@ -61,6 +61,7 @@ impl Worker {
             Command::Play => self.resume(),
             Command::Pause => self.pause(),
             Command::Next => {
+                self.clear_async_failures();
                 self.record_end(true, EndReason::UserNext);
                 self.turn.lap("end recorded");
                 match self.queue.skip_forward() {
@@ -286,6 +287,7 @@ impl Worker {
                 let track = self.queue.upcoming().iter().find(|e| e.id == entry).map(|e| e.track);
                 self.sleep_removing(entry);
                 self.queue.remove(entry);
+                self.async_failures.1.remove(&entry);
                 if let Some(t) = track {
                     self.radio_removed(entry, t);
                 }
@@ -921,6 +923,8 @@ impl Worker {
                 self.quality.kick();
             }
             Command::PurgeLossless { masters, convert_tracks } => self.purge_lossless(masters, convert_tracks),
+            Command::CleanStorage(what) => self.clean_storage(what),
+            Command::RefreshStorage => self.refresh_storage(),
             Command::CheckForUpdates { manual } => self.check_for_updates(manual),
             Command::StartUpdateDownload => self.start_update_download(),
             Command::InstallReadyUpdate => self.install_ready_update(),
@@ -946,6 +950,7 @@ impl Worker {
             Command::KaraokeSetSolo(solo) => self.karaoke_set_solo(solo),
             Command::KaraokeSetScope(scope) => self.karaoke_set_scope(scope),
             Command::KaraokeOff => self.karaoke_off(),
+            Command::KaraokeRetryCurrent => self.karaoke_retry_current(),
             Command::KaraokeClearCache => self.karaoke_clear_cache(),
             Command::KaraokeSetSaved(saved) => self.karaoke_set_saved(saved),
             Command::KaraokePrepareTrack(track) => self.karaoke_prepare_track(track),
@@ -957,6 +962,7 @@ impl Worker {
             Command::ApiKaraokeStatus { track, pref, reply } => {
                 self.api_karaoke_status(track, pref, reply);
             }
+            Command::ApiKaraokeCancel(track) => self.api_karaoke_cancel(track),
             Command::ReplicaRecheck { .. } => log::warn!("replica: a recheck goes to the mesh, not to the worker"),
         }
     }
@@ -1111,6 +1117,7 @@ pub(crate) fn guest_allowed(c: &Command) -> bool {
         | Command::KaraokeSetSolo(_)
         | Command::KaraokeSetScope(_)
         | Command::KaraokeOff
+        | Command::KaraokeRetryCurrent
         | Command::ApiShuffle(_) => true,
 
         // Non-Liked playlists only (Liked Songs are private to the owner).
@@ -1279,6 +1286,8 @@ mod guest_tests {
         assert!(guest_blocked(&Command::ExportLogsUpload));
         assert!(guest_blocked(&Command::SetLogUploadKey("secret".into())));
         assert!(guest_blocked(&Command::KaraokeClearCache));
+        assert!(guest_blocked(&Command::CleanStorage(nikgob_view::StorageCleanup::AllCaches)));
+        assert!(guest_blocked(&Command::RefreshStorage));
         assert!(guest_blocked(&Command::KaraokeSetSaved(true)));
         assert!(guest_blocked(&Command::KaraokePrepareTrack(t)));
         assert!(guest_blocked(&Command::KaraokeUnloadModel));

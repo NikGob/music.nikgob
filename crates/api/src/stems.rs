@@ -38,7 +38,7 @@ static UPLOAD_SEQ: AtomicU64 = AtomicU64::new(1);
 /// Hard cap for an optional raw audio upload from a paired phone (64 MiB).
 pub(crate) const MAX_UPLOAD_BYTES: usize = 64 * 1024 * 1024;
 /// How long an API handler waits for the runtime loop to inspect/enqueue a job.
-const ASK_WAIT: Duration = Duration::from_secs(10);
+const ASK_WAIT: Duration = Duration::from_secs(25);
 
 #[derive(Debug, Serialize)]
 pub struct Capabilities {
@@ -271,6 +271,20 @@ async fn serve_stem_part(
         resp.headers_mut().insert(HASH_HEADER, v);
     }
     Ok(resp)
+}
+
+/// `DELETE /v1/stems/{id}` — best-effort cancellation of an in-flight or queued
+/// Mesh stem separation job when the requesting phone switches tracks or cancels.
+pub async fn cancel(
+    State(sh): State<Arc<Shared>>,
+    Extension(caller): Extension<Caller>,
+    paired: Option<Extension<crate::Paired>>,
+    Path(id): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    peer_of(&caller, paired.is_some())?;
+    let track = parse_track_id(&id)?;
+    sh.rt.send(Command::ApiKaraokeCancel(track));
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// `GET /v1/stems/{id}/inst.opus`.

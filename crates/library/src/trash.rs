@@ -156,6 +156,21 @@ impl Library {
 
     /// Deletes trashed sources trashed strictly before `cutoff` (unix ms).
     pub fn purge_trash_before(&self, cutoff: UnixMs) -> Result<Vec<PurgedFile>> {
+        // Fast read-only pre-check: avoid taking the exclusive SQLite writer
+        // lock during periodic sweeps when no expired trash entries exist.
+        let has_expired: bool = self.read(|c| {
+            Ok(c.query_row(
+                &format!(
+                    "SELECT EXISTS(SELECT 1 FROM source
+                      WHERE trashed_at IS NOT NULL AND trashed_at < ?1 AND {NOT_OF_DELETED})"
+                ),
+                [cutoff],
+                |r| r.get(0),
+            )?)
+        })?;
+        if !has_expired {
+            return Ok(Vec::new());
+        }
         self.write(|tx| {
             let purged = {
                 let mut stmt = tx.prepare_cached(&format!(
@@ -209,6 +224,7 @@ impl Library {
             // A stream track whose last downloaded file is gone for good is
             // a stream track again.
             let mut touched: Vec<String> = purged.iter().map(|p| p.track_id.to_string()).collect();
+            touched.sort_unstable();
             touched.dedup();
             for t in &touched {
                 refresh_in_library(tx, t)?;
@@ -442,5 +458,48 @@ impl Library {
             }
             Ok(out)
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use nikgob_core::model::{ArtistCredit, Codec, Source, SourceKind, Track};
+
+    use super::*;
+
+    #[test]
+    fn purge_trash_before_fast_paths_empty_and_dedups_interleaved_tracks() {
+        let lib = Library::open_in_memory().unwrap();
+        // Fast path when no expired trash entries exist.
+        assert!(lib.purge_trash_before(1_000_000).unwrap().is_empty());
+
+        let t1 = lib
+            .upsert_track(&Track::new("Song A", ArtistCredit::single("Artist", None)))
+            .unwrap();
+        let t2 = lib
+            .upsert_track(&Track::new("Song B", ArtistCredit::single("Artist", None)))
+            .unwrap();
+
+        let s1a = lib
+            .add_source(&Source::new(t1.id, SourceKind::LocalFile, "a1.flac", Codec::Flac))
+            .unwrap();
+        let s2 = lib
+            .add_source(&Source::new(t2.id, SourceKind::LocalFile, "b1.flac", Codec::Flac))
+            .unwrap();
+        let s1b = lib
+            .add_source(&Source::new(t1.id, SourceKind::LocalFile, "a2.flac", Codec::Flac))
+            .unwrap();
+        // Interleaved timestamps so `ORDER BY trashed_at, id` produces [t1, t2, t1].
+        lib.trash_source_at(s1a.id, Some("Trash/a1.flac"), 100).unwrap();
+        lib.trash_source_at(s2.id, Some("Trash/b1.flac"), 200).unwrap();
+        lib.trash_source_at(s1b.id, Some("Trash/a2.flac"), 300).unwrap();
+
+        // Cutoff earlier than all trashed entries hits fast path and removes nothing.
+        assert!(lib.purge_trash_before(50).unwrap().is_empty());
+
+        // Cutoff after all three deletes all three and leaves trash empty.
+        let purged = lib.purge_trash_before(500).unwrap();
+        assert_eq!(purged.len(), 3);
+        assert!(lib.purge_trash_before(500).unwrap().is_empty());
     }
 }

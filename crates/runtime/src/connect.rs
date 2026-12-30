@@ -1383,10 +1383,7 @@ impl Worker {
                 match self.request_skipping(e, &[]) {
                     // (A place it is to go on from: `start_with` seeks there.)
                     Some((req, source, kind)) => self.start_with(e, req, source, kind),
-                    None => match self.queue.skip_forward() {
-                        Some(n) if n.id != e.id => self.start(n),
-                        _ => self.stop(),
-                    },
+                    None => self.skip_after_async_failure(e.id, false),
                 }
             }
         } else if self.queue.peek_auto_next().is_some_and(|n| n.track == track) {

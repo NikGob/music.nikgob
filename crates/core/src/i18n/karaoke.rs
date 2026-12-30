@@ -27,6 +27,9 @@ pub struct KaraokeStrings {
     pub model_kim_help: &'static str,
     pub cache_label: &'static str,
     pub cache_help: &'static str,
+    pub cache_off: &'static str,
+    pub cache_unlimited: &'static str,
+    pub cache_off_note: &'static str,
     pub cache_clear: &'static str,
     pub cache_cleared: &'static str,
     pub show_button_label: &'static str,
@@ -39,6 +42,8 @@ pub struct KaraokeStrings {
     pub err_offline_models: &'static str,
     pub err_failed: &'static str,
     pub err_live_source: &'static str,
+    pub err_peer_timeout: &'static str,
+    pub err_peer_stalled: &'static str,
     pub save_karaoke: &'static str,
     pub saved_karaoke: &'static str,
     pub unsave_karaoke: &'static str,
@@ -69,6 +74,10 @@ pub struct KaraokeStrings {
     pub status_needs_peer: &'static str,
     pub ready_short: &'static str,
     pub clear_short: &'static str,
+    pub retry: &'static str,
+    pub plays_with_vocals: &'static str,
+    pub saved_work_offline: &'static str,
+    pub turn_off: &'static str,
 }
 
 impl KaraokeStrings {
@@ -201,7 +210,10 @@ pub static RU: KaraokeStrings = KaraokeStrings {
     model_kim: "Kim Vocal 2",
     model_kim_help: "Быстрая и лёгкая модель для мгновенного караоке и работы на процессоре.",
     cache_label: "Кэш караоке",
-    cache_help: "Ограничение размера кэша готовых дорожек караоке (инструментал и вокал).",
+    cache_help: "Сколько места хранить для готовых дорожек караоке. «Выкл» удаляет их после трека, «Без лимита» хранит все.",
+    cache_off: "Выкл",
+    cache_unlimited: "Без лимита",
+    cache_off_note: "Дорожки удаляются после трека",
     cache_clear: "Очистить кэш",
     cache_cleared: "Кэш караоке очищен",
     show_button_label: "Показывать кнопку караоке у текста",
@@ -214,6 +226,8 @@ pub static RU: KaraokeStrings = KaraokeStrings {
     err_offline_models: "Нет сети для загрузки модели разделения",
     err_failed: "Не удалось отделить вокал",
     err_live_source: "Караоке недоступно для внешнего плеера",
+    err_peer_timeout: "ПК не успел ответить — попробуйте снова",
+    err_peer_stalled: "Разделение на ПК прервалось — попробуйте снова",
     save_karaoke: "Сохранить караоке",
     saved_karaoke: "Караоке сохранено",
     unsave_karaoke: "Убрать из сохранённых",
@@ -240,10 +254,14 @@ pub static RU: KaraokeStrings = KaraokeStrings {
     keeps_playing_sub: "Стемы загрузятся автоматически сразу после готовности.",
     local_cache_title: "Локальный кэш",
     saved_offline_title: "Сохранённые офлайн",
-    mesh_note: "ПК разделяет новые треки по Межсети. Сохранённые стемы хранятся в локальном кэше телефона.",
+    mesh_note: "ПК разделяет новые треки по Межсети. Готовые дорожки сохраняются в локальном кэше телефона и работают офлайн.",
     status_needs_peer: "Нужен ПК в Межсети",
     ready_short: "Готово",
     clear_short: "Очистить",
+    retry: "Повторить",
+    plays_with_vocals: "Играет с исходным вокалом",
+    saved_work_offline: "Сохранённые работают офлайн",
+    turn_off: "Выключить караоке",
 };
 
 pub static EN: KaraokeStrings = KaraokeStrings {
@@ -269,7 +287,10 @@ pub static EN: KaraokeStrings = KaraokeStrings {
     model_kim: "Kim Vocal 2",
     model_kim_help: "Fast, lightweight model for instant karaoke and CPU playback.",
     cache_label: "Karaoke cache",
-    cache_help: "Disk budget for cached karaoke instrumental and vocal stems.",
+    cache_help: "How much space to keep for ready karaoke stems. Off removes them after playback; Unlimited keeps everything.",
+    cache_off: "Off",
+    cache_unlimited: "Unlimited",
+    cache_off_note: "Stems aren't kept after playback",
     cache_clear: "Clear cache",
     cache_cleared: "Karaoke cache cleared",
     show_button_label: "Show karaoke button near lyrics",
@@ -282,6 +303,8 @@ pub static EN: KaraokeStrings = KaraokeStrings {
     err_offline_models: "Offline — cannot download vocal separation model",
     err_failed: "Could not separate vocals",
     err_live_source: "Karaoke is unavailable for external player streams",
+    err_peer_timeout: "PC didn't respond in time — try again",
+    err_peer_stalled: "Separation stalled on PC — try again",
     save_karaoke: "Save karaoke",
     saved_karaoke: "Karaoke saved",
     unsave_karaoke: "Remove saved karaoke",
@@ -308,10 +331,14 @@ pub static EN: KaraokeStrings = KaraokeStrings {
     keeps_playing_sub: "Stems attach automatically as soon as separation finishes.",
     local_cache_title: "Local cache",
     saved_offline_title: "Saved offline",
-    mesh_note: "Your PC separates new tracks over Mesh. Saved stems stay in this phone's local cache.",
+    mesh_note: "Your PC separates new tracks over Mesh. Ready stems are cached on this phone and work offline.",
     status_needs_peer: "PC needed on Mesh",
     ready_short: "Ready",
     clear_short: "Clear",
+    retry: "Retry",
+    plays_with_vocals: "Playing with original vocals",
+    saved_work_offline: "Saved tracks work offline",
+    turn_off: "Turn off karaoke",
 };
 
 locale_table! {
@@ -334,7 +361,12 @@ mod tests {
             assert!(!s.off.is_empty());
             assert!(!s.vocal_level.is_empty());
             assert!(!s.cache_cleared.is_empty());
+            assert!(!s.cache_off.is_empty());
+            assert!(!s.cache_unlimited.is_empty());
+            assert!(!s.cache_off_note.is_empty());
             assert!(!s.err_failed.is_empty());
+            assert!(!s.err_peer_timeout.is_empty());
+            assert!(!s.err_peer_stalled.is_empty());
             assert!(!s.save_karaoke.is_empty());
             assert!(!s.saved_karaoke.is_empty());
             assert!(!s.unload_model.is_empty());
@@ -344,6 +376,10 @@ mod tests {
             assert!(!s.mute_vocal.is_empty());
             assert!(!s.unmute_vocal.is_empty());
             assert!(!s.close_karaoke.is_empty());
+            assert!(!s.retry.is_empty());
+            assert!(!s.plays_with_vocals.is_empty());
+            assert!(!s.saved_work_offline.is_empty());
+            assert!(!s.turn_off.is_empty());
         }
         assert_eq!(karaoke_in(Locale::Ru).title, "Караоке");
         assert_eq!(

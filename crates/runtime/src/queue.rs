@@ -84,8 +84,22 @@ impl Queue {
     /// Replaces the queue with a saved one (fresh entry ids).
     pub fn restore(&mut self, s: &Snapshot) {
         self.items = s.items.iter().map(|&t| self.entry(t)).collect();
-        let original: Vec<Entry> = s.original.iter().filter_map(|&i| self.items.get(i).copied()).collect();
-        // A damaged file: fall back to the play order.
+        let mut seen = vec![false; self.items.len()];
+        let original: Vec<Entry> = s
+            .original
+            .iter()
+            .filter_map(|&i| {
+                let entry = self.items.get(i).copied()?;
+                if seen[i] {
+                    return None;
+                }
+                seen[i] = true;
+                Some(entry)
+            })
+            .collect();
+        // A damaged file (missing, out-of-range, or duplicate indices): fall
+        // back to the play order so disabling shuffle can never introduce
+        // duplicate entry ids.
         self.original = if original.len() == self.items.len() { original } else { self.items.clone() };
         self.pos = s.pos.filter(|&p| p < self.items.len());
         self.restore_modes(s);
@@ -252,14 +266,19 @@ impl Queue {
         }
     }
 
-    /// What plays after the current item when it ends by itself.
-    pub fn peek_auto_next(&self) -> Option<Entry> {
+    /// Index of the entry that plays after the current item when it ends by itself.
+    fn auto_next_index(&self) -> Option<usize> {
         let p = self.pos?;
         match self.repeat {
-            Repeat::One => self.items.get(p).copied(),
-            Repeat::All if p + 1 >= self.items.len() => self.items.first().copied(),
-            _ => self.items.get(p + 1).copied(),
+            Repeat::One => (p < self.items.len()).then_some(p),
+            Repeat::All if p + 1 >= self.items.len() => (!self.items.is_empty()).then_some(0),
+            _ => (p + 1 < self.items.len()).then_some(p + 1),
         }
+    }
+
+    /// What plays after the current item when it ends by itself.
+    pub fn peek_auto_next(&self) -> Option<Entry> {
+        self.auto_next_index().and_then(|i| self.items.get(i).copied())
     }
 
     /// The `n` entries at most that come after the current one, for what is
@@ -280,13 +299,8 @@ impl Queue {
 
     /// Moves on when the current item ends by itself (respects repeat one).
     pub fn advance_auto(&mut self) -> Option<Entry> {
-        let next = self.peek_auto_next();
-        if let Some(n) = next {
-            self.pos = self.items.iter().position(|e| e.id == n.id);
-        } else {
-            self.pos = None;
-        }
-        next
+        self.pos = self.auto_next_index();
+        self.current()
     }
 
     /// The user pressed "next": repeat-one does not hold it back.
@@ -1163,5 +1177,36 @@ mod tests {
         q.set_shuffle(true);
         q.set_shuffle(false);
         assert_eq!(q.tracks(), t);
+    }
+
+    /// A damaged snapshot whose `original` repeats indices (same length as
+    /// `items`, not a valid permutation) must fall back to play order so
+    /// disabling shuffle cannot duplicate entry ids or trap `advance_auto`.
+    #[test]
+    fn restore_rejects_duplicate_original_indices() {
+        let t = ids(4);
+        let snap = Snapshot {
+            items: t.clone(),
+            original: vec![0, 1, 0, 3],
+            pos: Some(0),
+            shuffle: true,
+            repeat: 0,
+            context: None,
+            origin: Some(QueueOrigin::None),
+            kind: None,
+        };
+        let mut q = Queue::default();
+        q.restore(&snap);
+        q.set_shuffle(false);
+        assert_eq!(q.tracks(), t);
+        let mut seen = Vec::new();
+        while let Some(e) = q.current() {
+            seen.push(e.track);
+            if q.advance_auto().is_none() {
+                break;
+            }
+            assert!(seen.len() <= t.len(), "advance_auto looped on restored queue");
+        }
+        assert_eq!(seen, t);
     }
 }

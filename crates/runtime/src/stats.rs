@@ -20,8 +20,40 @@ const HISTORY_DEDUP_MS: i64 = 60_000;
 
 impl Worker {
     pub(crate) fn load_stats(&mut self, period: v::StatsPeriod) {
+        self.load_stats_inner(period, false);
+    }
+
+    /// Forces a fresh stats reload even if the same `period` is already in
+    /// flight (e.g. after a listening-history import completes mid-load).
+    pub(crate) fn refresh_stats(&mut self, period: v::StatsPeriod) {
+        self.load_stats_inner(period, true);
+    }
+
+    fn load_stats_inner(&mut self, period: v::StatsPeriod, force: bool) {
+        // Single-flight coalescing: at most one `stats-load` thread may query
+        // the SQLite read pool at a time. Duplicate UI requests for the period
+        // already in flight are dropped; switches to another period (or forced
+        // post-import refreshes) coalesce into `stats_pending`.
+        if let Some(active) = self.stats_in_flight {
+            if active == period && !force {
+                // Keep a pending forced post-import refresh of `active` intact
+                // when a duplicate non-forced UI `LoadStats` arrives.
+                if self.stats_pending != Some(active) {
+                    self.stats_pending = None;
+                }
+            } else {
+                self.stats_pending = Some(period);
+            }
+            self.publish(|s| {
+                s.stats.period = period;
+                s.stats.loading = true;
+            });
+            return;
+        }
+
         self.stats_seq = self.stats_seq.wrapping_add(1);
         let seq = self.stats_seq;
+        self.stats_in_flight = Some(period);
         self.publish(|s| {
             s.stats.period = period;
             s.stats.loading = true;
@@ -33,19 +65,32 @@ impl Worker {
         let loc = self.locale();
 
         let work = move || {
-            let view = build_stats_view(&lib, &mut res, period, loc);
+            let built = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                build_stats_view(&lib, &mut res, period, loc)
+            }));
+            if built.is_err() {
+                log::error!("stats: loader thread panicked while building view");
+            }
             let _ = later.send(Later::new("stats", move |w| {
+                w.stats_in_flight = None;
+                if let Some(next) = w.stats_pending.take() {
+                    w.load_stats_inner(next, false);
+                    return;
+                }
                 if w.stats_seq != seq {
                     return;
                 }
-                w.publish(|s| {
-                    s.stats = view;
-                });
+                match built {
+                    Ok(view) => w.publish(|s| s.stats = view),
+                    Err(_) => w.publish(|s| s.stats.loading = false),
+                }
             }));
         };
 
         if let Err(e) = std::thread::Builder::new().name("stats-load".into()).spawn(work) {
             log::warn!("stats: cannot spawn loader thread: {e}");
+            self.stats_in_flight = None;
+            self.stats_pending = None;
             self.publish(|s| s.stats.loading = false);
         }
     }
@@ -55,8 +100,17 @@ impl Worker {
     /// 60s, resolves track rows, filters to local tracks when offline or
     /// downloaded-only is active, and publishes into `ViewState::history`.
     pub(crate) fn load_history(&mut self) {
+        if self.history_in_flight {
+            self.history_pending = true;
+            self.publish(|s| {
+                s.history.loading = true;
+            });
+            return;
+        }
+
         self.history_seq = self.history_seq.wrapping_add(1);
         let seq = self.history_seq;
+        self.history_in_flight = true;
         self.publish(|s| {
             s.history.loading = true;
         });
@@ -68,19 +122,37 @@ impl Worker {
         let only_local = self.effective_offline() || self.state.read().prefs.library_only_downloaded;
 
         let work = move || {
-            let entries = build_history_entries(&lib, &mut res, only_local, loc);
+            let built = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                build_history_entries(&lib, &mut res, only_local, loc)
+            }));
+            if built.is_err() {
+                log::error!("history: loader thread panicked while building entries");
+            }
             let _ = later.send(Later::new("history", move |w| {
+                w.history_in_flight = false;
+                let now_only_local =
+                    w.effective_offline() || w.state.read().prefs.library_only_downloaded;
+                let again = std::mem::take(&mut w.history_pending) || now_only_local != only_local;
+                if again {
+                    w.load_history();
+                    return;
+                }
                 if w.history_seq != seq {
                     return;
                 }
-                w.publish(|s| {
-                    s.history = v::HistoryView { loading: false, entries };
-                });
+                match built {
+                    Ok(entries) => w.publish(|s| {
+                        s.history = v::HistoryView { loading: false, entries };
+                    }),
+                    Err(_) => w.publish(|s| s.history.loading = false),
+                }
             }));
         };
 
         if let Err(e) = std::thread::Builder::new().name("history-load".into()).spawn(work) {
             log::warn!("history: cannot spawn loader thread: {e}");
+            self.history_in_flight = false;
+            self.history_pending = false;
             self.publish(|s| s.history.loading = false);
         }
     }

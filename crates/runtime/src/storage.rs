@@ -28,7 +28,28 @@ const BUSY: Duration = Duration::from_secs(30);
 /// again this often anyway.
 const REFRESH: Duration = Duration::from_secs(10 * 60);
 
+/// Wait this long after launch before running the one-shot background cold-start
+/// disk hygiene sweep so startup I/O stays fast.
+const HYGIENE_DELAY: Duration = Duration::from_secs(15);
+/// Minimum age before orphaned `.part` / `tmp/cue` / temp upload files are
+/// considered safe to count as temp garbage or delete (24 hours).
+const TEMP_STALE_AGE: Duration = Duration::from_secs(24 * 60 * 60);
+/// Hard cap for archived logs enforced during cold-start hygiene (30 MiB).
+const LOG_DIR_CAP_BYTES: u64 = 30 * 1024 * 1024;
+/// Maximum age for archived/extra log files (14 days).
+const LOG_ARCHIVED_MAX_AGE: Duration = Duration::from_secs(14 * 24 * 60 * 60);
+
 type DiskPaths = Vec<(PathBuf, String)>;
+
+/// Directories scanned and cleaned by the Storage & Cache Center.
+#[derive(Clone, Debug)]
+struct CachePaths {
+    library_dir: PathBuf,
+    data_dir: PathBuf,
+    cache_dir: PathBuf,
+    models_dir: Option<PathBuf>,
+    log_dir: Option<PathBuf>,
+}
 
 /// The worker's side of the count.
 pub(crate) struct Storage {
@@ -40,17 +61,38 @@ pub(crate) struct Storage {
     places: Option<DiskPaths>,
     /// A count is on its way.
     busy: bool,
+    /// A manual refresh arrived while a count was already running: start a
+    /// fresh recount as soon as the current one finishes.
+    refresh_queued: bool,
     /// When the last count was started.
     last: Option<Instant>,
     /// Background FLAC cleanup/conversion is currently running.
     cleaning: bool,
+    /// Background cache cleanup / DB optimization is currently running.
+    pub(crate) cleaning_cache: bool,
+    /// One-shot cold-start disk hygiene has been dispatched.
+    hygiene_done: bool,
+    /// When `Storage` was created (used to defer cold-start hygiene).
+    started_at: Instant,
 }
 
 impl Default for Storage {
     fn default() -> Self {
+        let now = Instant::now();
         // The first count right after the start.
-        let at = Instant::now().checked_sub(QUIET).unwrap_or_else(Instant::now);
-        Self { places: None, changed: Some(at), pending: Some(at), busy: false, last: None, cleaning: false }
+        let at = now.checked_sub(QUIET).unwrap_or(now);
+        Self {
+            places: None,
+            changed: Some(at),
+            pending: Some(at),
+            busy: false,
+            refresh_queued: false,
+            last: None,
+            cleaning: false,
+            cleaning_cache: false,
+            hygiene_done: false,
+            started_at: now,
+        }
     }
 }
 
@@ -68,6 +110,20 @@ impl Storage {
 }
 
 impl Worker {
+    fn storage_cache_paths(&self, library_dir: PathBuf) -> CachePaths {
+        let log_dir = self.log_dir.clone().or_else(|| {
+            let candidate = self.data_dir.join("logs");
+            candidate.is_dir().then_some(candidate)
+        });
+        CachePaths {
+            library_dir,
+            data_dir: self.data_dir.clone(),
+            cache_dir: self.cache_dir.clone(),
+            models_dir: self.models_dir.clone(),
+            log_dir,
+        }
+    }
+
     /// The library changed: counted again once it is quiet.
     pub(crate) fn storage_changed(&mut self) {
         let now = Instant::now();
@@ -75,12 +131,60 @@ impl Worker {
         self.storage.pending.get_or_insert(now);
     }
 
-    /// Once a second: starts a count when one is due.
+    /// `Command::RefreshStorage`: triggers an immediate off-thread storage and
+    /// cache recount while keeping the current numbers visible on screen.
+    pub(crate) fn refresh_storage(&mut self) {
+        if self.storage.cleaning_cache {
+            return;
+        }
+        self.publish_stream_cache();
+        self.karaoke_refresh_cache_stats();
+        if self.storage.busy {
+            self.storage.refresh_queued = true;
+            self.publish(|s| s.downloads.storage.caches.refreshing = true);
+            return;
+        }
+        self.storage.refresh_queued = false;
+        let past = Instant::now().checked_sub(QUIET).unwrap_or_else(Instant::now);
+        self.storage.places = None;
+        self.storage.changed = Some(past);
+        self.storage.pending = Some(past);
+        self.publish(|s| s.downloads.storage.caches.refreshing = true);
+        self.storage_poll();
+    }
+
+    /// Once a second: starts a count when one is due, and runs one-shot
+    /// background cold-start disk hygiene once startup settles.
     pub(crate) fn storage_poll(&mut self) {
         if self.autostart_deferred {
             return;
         }
         let now = Instant::now();
+        if !self.storage.hygiene_done
+            && !self.storage.cleaning_cache
+            && now.saturating_duration_since(self.storage.started_at) >= HYGIENE_DELAY
+        {
+            self.storage.hygiene_done = true;
+            let root = self.res.root().to_owned();
+            let lib_dir = {
+                let d = self.state.read().prefs.library_dir.clone();
+                if d.as_os_str().is_empty() { root } else { d }
+            };
+            let paths = self.storage_cache_paths(lib_dir);
+            let lib = self.lib.clone();
+            let later = self.later_tx.clone();
+            let _ = std::thread::Builder::new()
+                .name("nikgob-disk-hygiene".into())
+                .spawn(move || {
+                    crate::quiet::lower_priority();
+                    let freed = run_cold_hygiene(&lib, &paths);
+                    if freed > 0 {
+                        let _ = later.send(Later::new("disk hygiene recount", move |w| {
+                            w.storage_changed();
+                        }));
+                    }
+                });
+        }
         if !self.storage.due(now) {
             return;
         }
@@ -98,6 +202,7 @@ impl Worker {
         } else {
             masters_dir
         };
+        let cache_paths = self.storage_cache_paths(library_dir.clone());
         let lib = self.lib.clone();
         let later = self.later_tx.clone();
         self.storage.busy = true;
@@ -105,31 +210,229 @@ impl Worker {
         self.storage.pending = None;
         self.storage.last = Some(now);
         let spawned = std::thread::Builder::new().name("nikgob-storage".into()).spawn(move || {
-            let view = if let Some((mut view, places)) = cached {
-                view.disks = disk_space(&places);
-                Some((view, places))
-            } else {
-                count(&lib, &root, &library_dir, &masters_dir)
-            };
+            let built = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                if let Some((mut view, places)) = cached {
+                    view.disks = disk_space(&places);
+                    view.caches = scan_caches(&lib, &cache_paths);
+                    Some((view, places))
+                } else {
+                    count_with_caches(&lib, &root, &library_dir, &masters_dir, Some(&cache_paths))
+                }
+            }));
+            let view = built.unwrap_or_else(|_| {
+                log::error!("storage: count thread panicked");
+                None
+            });
             let _ = later.send(Later::new("the music's size", move |w| w.storage_counted(view)));
         });
         if let Err(e) = spawned {
             log::warn!("storage: the count did not start: {e}");
             self.storage.busy = false;
+            self.publish(|s| s.downloads.storage.caches.refreshing = false);
         }
     }
 
     fn storage_counted(&mut self, view: Option<(v::StorageView, DiskPaths)>) {
         self.storage.busy = false;
-        let Some((mut view, places)) = view else {
-            return;
-        };
-        self.storage.places = Some(places);
-        view.cleaning_lossless = self.storage.cleaning;
-        if self.state.read().downloads.storage == view {
+        let queued = std::mem::take(&mut self.storage.refresh_queued);
+        let run_queued = queued && !self.storage.cleaning_cache;
+        if let Some((mut view, places)) = view {
+            self.storage.places = Some(places);
+            view.cleaning_lossless = self.storage.cleaning;
+            view.caches.cleaning = self.storage.cleaning_cache;
+            view.caches.refreshing = run_queued;
+            if self.state.read().downloads.storage != view {
+                self.publish(|s| s.downloads.storage = view);
+            }
+        } else if !run_queued {
+            self.publish(|s| s.downloads.storage.caches.refreshing = false);
+        }
+        if run_queued {
+            let past = Instant::now().checked_sub(QUIET).unwrap_or_else(Instant::now);
+            self.storage.places = None;
+            self.storage.changed = Some(past);
+            self.storage.pending = Some(past);
+            self.storage_poll();
+        }
+    }
+
+    /// `Command::CleanStorage(what)`: safely clears a disposable cache category
+    /// or all disposable caches off-thread, then triggers a storage recount and
+    /// emits one localized toast. Never touches music, playlists, likes, history,
+    /// saved karaoke tracks, or downloaded AI models.
+    pub(crate) fn clean_storage(&mut self, what: v::StorageCleanup) {
+        if self.storage.cleaning_cache {
             return;
         }
-        self.publish(|s| s.downloads.storage = view);
+        #[cfg(not(feature = "align"))]
+        if what == v::StorageCleanup::KaraokeUnsaved {
+            self.karaoke_clear_unsaved_cache(true);
+            let past = Instant::now().checked_sub(QUIET).unwrap_or_else(Instant::now);
+            self.storage.places = None;
+            self.storage.changed = Some(past);
+            self.storage.pending = Some(past);
+            self.storage_poll();
+            return;
+        }
+
+        #[cfg(not(feature = "align"))]
+        let (immediate_freed, immediate_partial) = if what == v::StorageCleanup::AllCaches {
+            self.karaoke_clear_unsaved_cache(false)
+        } else {
+            (0, false)
+        };
+        #[cfg(feature = "align")]
+        let (immediate_freed, immediate_partial) = (0u64, false);
+
+        #[cfg(feature = "align")]
+        let karaoke_cache = matches!(
+            what,
+            v::StorageCleanup::KaraokeUnsaved | v::StorageCleanup::AllCaches
+        )
+        .then(|| self.karaoke_cache_for_cleanup());
+
+        let streams = if what == v::StorageCleanup::AllCaches {
+            self.streams.clone()
+        } else {
+            Vec::new()
+        };
+
+        let root = self.res.root().to_owned();
+        let library_dir = {
+            let d = self.state.read().prefs.library_dir.clone();
+            if d.as_os_str().is_empty() { root } else { d }
+        };
+        let paths = self.storage_cache_paths(library_dir);
+        let lib = self.lib.clone();
+        let later = self.later_tx.clone();
+        self.storage.cleaning_cache = true;
+        self.publish(|s| s.downloads.storage.caches.cleaning = true);
+
+        let spawned = std::thread::Builder::new()
+            .name("nikgob-clean-storage".into())
+            .spawn(move || {
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let mut rep = run_clean_storage(&lib, &paths, what);
+                    if what == v::StorageCleanup::AllCaches && !streams.is_empty() {
+                        let before: u64 = streams.iter().map(|s| s.cache_size()).sum();
+                        for s in &streams {
+                            s.clear_cache();
+                        }
+                        let after: u64 = streams.iter().map(|s| s.cache_size()).sum();
+                        let delta = before.saturating_sub(after);
+                        rep.freed_bytes = rep.freed_bytes.saturating_add(delta);
+                        rep.did_work |= delta > 0;
+                        rep.partial |= before > 0 && after > 0;
+                        rep.stream_after = Some(after);
+                    }
+                    #[cfg(feature = "align")]
+                    if let Some(cache) = karaoke_cache {
+                        match cache.clear_unsaved(None) {
+                            Ok(r) => {
+                                rep.freed_bytes = rep.freed_bytes.saturating_add(r.freed_bytes);
+                                rep.did_work |= r.freed_bytes > 0
+                                    || r.evicted_entries > 0
+                                    || r.removed_corrupt > 0
+                                    || r.removed_tmp > 0;
+                                rep.partial |= r.failed_removals > 0 || r.skipped_protected > 0;
+                                rep.reconcile_karaoke = true;
+                            }
+                            Err(e) => {
+                                log::warn!("stems: unsaved cache clear failed: {e}");
+                                rep.partial = true;
+                                if what == v::StorageCleanup::KaraokeUnsaved {
+                                    rep.failed = true;
+                                }
+                            }
+                        }
+                    }
+                    rep
+                }))
+                .unwrap_or_else(|_| {
+                    log::error!("storage: clean thread panicked");
+                    CleanStorageReport {
+                        failed: true,
+                        ..CleanStorageReport::default()
+                    }
+                });
+                let mut report = outcome;
+                report.freed_bytes = report.freed_bytes.saturating_add(immediate_freed);
+                report.partial |= immediate_partial;
+                report.did_work |= immediate_freed > 0;
+                let _ = later.send(Later::new("clean storage done", move |w| {
+                    w.clean_storage_done(what, report);
+                }));
+            });
+        if let Err(e) = spawned {
+            log::warn!("storage: clean_storage thread failed: {e}");
+            self.storage.cleaning_cache = false;
+            self.publish(|s| s.downloads.storage.caches.cleaning = false);
+            let loc = self.locale();
+            let msg = if what == v::StorageCleanup::DatabaseAndLogs {
+                nikgob_core::i18n::storage_in(loc).toast_db_failed
+            } else {
+                nikgob_core::i18n::storage_in(loc).toast_failed
+            };
+            self.toast_err(msg, None);
+        }
+    }
+
+    fn clean_storage_done(&mut self, what: v::StorageCleanup, report: CleanStorageReport) {
+        self.storage.cleaning_cache = false;
+        self.publish(|s| {
+            s.downloads.storage.caches.cleaning = false;
+            if let Some(after) = report.stream_after {
+                s.stream_cache_bytes = after;
+            }
+        });
+        if report.stream_after.is_some() {
+            // Reconcile against any stream-cache scan that was already in flight.
+            self.publish_stream_cache();
+        }
+        #[cfg(feature = "align")]
+        if report.reconcile_karaoke {
+            self.karaoke_reconcile_after_cleanup();
+        }
+        // Recount storage immediately so numbers & segmented bar reflect disk truth.
+        if self.storage.busy {
+            self.storage.refresh_queued = true;
+            self.publish(|s| s.downloads.storage.caches.refreshing = true);
+        } else {
+            let past = Instant::now().checked_sub(QUIET).unwrap_or_else(Instant::now);
+            self.storage.places = None;
+            self.storage.changed = Some(past);
+            self.storage.pending = Some(past);
+            self.storage_poll();
+        }
+
+        let loc = self.locale();
+        let st = nikgob_core::i18n::storage_in(loc);
+        if (report.failed || report.partial) && report.freed_bytes == 0 && !report.did_work {
+            let msg = if what == v::StorageCleanup::DatabaseAndLogs {
+                st.toast_db_failed
+            } else {
+                st.toast_failed
+            };
+            self.toast_err(msg, None);
+            return;
+        }
+        if report.freed_bytes > 0 {
+            let sz = v::size_in(loc, report.freed_bytes);
+            let msg = nikgob_core::i18n::fmt_freed_toast_in(loc, Some(&sz), report.partial);
+            self.toast_ok(msg, None);
+        } else if what == v::StorageCleanup::DatabaseAndLogs {
+            if report.partial {
+                let msg = format!("{}. {}", st.toast_db_optimized, st.toast_partial_suffix);
+                self.toast_ok(msg, None);
+            } else {
+                self.toast_ok(st.toast_db_optimized, None);
+            }
+        } else if report.did_work {
+            let msg = nikgob_core::i18n::fmt_freed_toast_in(loc, None, report.partial);
+            self.toast_ok(msg, None);
+        } else {
+            self.toast_info(st.toast_nothing, None);
+        }
     }
 
     /// Removes local lossless masters and/or transcodes local lossless track
@@ -675,7 +978,18 @@ fn run_purge_lossless(
 /// originals in `masters_dir`, the disks of `library_dir` and `masters_dir`,
 /// and the honest FLAC safety breakdown (`ready` / `convert` / `unreplaceable`
 /// / `remote_backed_up`). None when the library could not be read.
+#[cfg_attr(not(test), allow(dead_code))]
 fn count(lib: &Library, root: &Path, library_dir: &Path, masters_dir: &Path) -> Option<(v::StorageView, DiskPaths)> {
+    count_with_caches(lib, root, library_dir, masters_dir, None)
+}
+
+fn count_with_caches(
+    lib: &Library,
+    root: &Path,
+    library_dir: &Path,
+    masters_dir: &Path,
+    cache_paths: Option<&CachePaths>,
+) -> Option<(v::StorageView, DiskPaths)> {
     let started = Instant::now();
     let sizes = match lib.local_file_sizes() {
         Ok(s) => s,
@@ -792,6 +1106,9 @@ fn count(lib: &Library, root: &Path, library_dir: &Path, masters_dir: &Path) -> 
         disks.len(),
         started.elapsed()
     );
+    let caches = cache_paths
+        .map(|p| scan_caches(lib, p))
+        .unwrap_or_default();
     let view = v::StorageView {
         known: true,
         library,
@@ -807,8 +1124,585 @@ fn count(lib: &Library, root: &Path, library_dir: &Path, masters_dir: &Path) -> 
         flac_unreplaceable_bytes,
         flac_remote_backed_up,
         disks,
+        caches,
     };
     Some((view, places))
+}
+
+#[derive(Default, Debug, PartialEq, Eq)]
+struct CleanStorageReport {
+    freed_bytes: u64,
+    partial: bool,
+    failed: bool,
+    did_work: bool,
+    stream_after: Option<u64>,
+    #[cfg(feature = "align")]
+    reconcile_karaoke: bool,
+}
+
+/// Returns `true` only when `path` is a real directory and NOT a symlink or
+/// Windows NTFS junction/reparse point.
+fn is_real_dir(path: &Path) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return false;
+        }
+    }
+    true
+}
+
+/// Resolves `base/parts...` verifying that every intermediate directory from
+/// `base` downward is a real non-symlink/non-reparse directory. Prevents cache
+/// cleanup from ever escaping via a symlinked or junctioned cache subdirectory.
+fn real_sub_dir(base: &Path, parts: &[&str]) -> Option<PathBuf> {
+    if !is_real_dir(base) {
+        return None;
+    }
+    let mut cur = base.to_path_buf();
+    for part in parts {
+        cur.push(part);
+        if !is_real_dir(&cur) {
+            return None;
+        }
+    }
+    Some(cur)
+}
+
+/// Sums regular file sizes under `dir` recursively without following symlinks
+/// or reparse points at the root or any child.
+fn recursive_file_bytes(dir: &Path) -> u64 {
+    if !is_real_dir(dir) {
+        return 0;
+    }
+    let mut total = 0u64;
+    let mut todo = vec![dir.to_owned()];
+    while let Some(d) = todo.pop() {
+        let Ok(entries) = std::fs::read_dir(&d) else { continue };
+        for e in entries.flatten() {
+            let Ok(kind) = e.file_type() else { continue };
+            if kind.is_symlink() {
+                continue;
+            }
+            let p = e.path();
+            if kind.is_dir() {
+                if is_real_dir(&p) {
+                    todo.push(p);
+                }
+            } else if kind.is_file() {
+                total = total.saturating_add(e.metadata().map_or(0, |m| m.len()));
+            }
+        }
+    }
+    total
+}
+
+fn is_fresh_tmp(name: &str, own_pid_marker: &str, meta: Option<&std::fs::Metadata>) -> bool {
+    if !name.ends_with(".tmp") {
+        return false;
+    }
+    if name.contains(own_pid_marker) {
+        return true;
+    }
+    // Android cover cache names in-flight writes `<hash>.<serial>.tmp` (no PID);
+    // skip any `.tmp` younger than 1 hour (or with unreadable/future mtime).
+    !meta.is_some_and(|m| is_older_than(m, Duration::from_secs(3600)))
+}
+
+/// Sums cover cache files in `cache/covers` (skipping in-flight `.tmp` files)
+/// and direct files in `.musiclib/covers/sync` (skipping active `.part`/`.tmp`
+/// Mesh staging files so scan matches cleanup).
+fn scan_covers_bytes(cache_dir: &Path, library_dir: &Path) -> u64 {
+    let own = format!(".{}-", std::process::id());
+    let mut total = 0u64;
+    if let Some(web_dir) = real_sub_dir(cache_dir, &["covers"])
+        && let Ok(entries) = std::fs::read_dir(&web_dir)
+    {
+        for e in entries.flatten() {
+            let Ok(kind) = e.file_type() else { continue };
+            if !kind.is_file() {
+                continue;
+            }
+            let name = e.file_name();
+            let name = name.to_string_lossy();
+            let meta = e.metadata().ok();
+            if is_fresh_tmp(&name, &own, meta.as_ref()) {
+                continue;
+            }
+            total = total.saturating_add(meta.map_or(0, |m| m.len()));
+        }
+    }
+    if let Some(sync_dir) = real_sub_dir(library_dir, &[".musiclib", "covers", "sync"])
+        && let Ok(entries) = std::fs::read_dir(&sync_dir)
+    {
+        for e in entries.flatten() {
+            let Ok(kind) = e.file_type() else { continue };
+            if !kind.is_file() {
+                continue;
+            }
+            let name = e.file_name();
+            let name = name.to_string_lossy();
+            if name.ends_with(".part") || name.ends_with(".tmp") {
+                continue;
+            }
+            total = total.saturating_add(e.metadata().map_or(0, |m| m.len()));
+        }
+    }
+    total
+}
+
+/// Scans `logs/` returning `(total_bytes, clearable_archived_bytes)`.
+/// The active `nikgob.log` and internal dot-markers are never marked clearable.
+fn scan_logs_bytes(log_dir: Option<&Path>) -> (u64, u64) {
+    let Some(dir) = log_dir.filter(|d| is_real_dir(d)) else {
+        return (0, 0);
+    };
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return (0, 0);
+    };
+    let mut total = 0u64;
+    let mut clearable = 0u64;
+    for e in entries.flatten() {
+        let Ok(kind) = e.file_type() else { continue };
+        if !kind.is_file() {
+            continue;
+        }
+        let name = e.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with('.') {
+            continue;
+        }
+        let len = e.metadata().map_or(0, |m| m.len());
+        total = total.saturating_add(len);
+        if name != "nikgob.log" {
+            clearable = clearable.saturating_add(len);
+        }
+    }
+    (total, clearable)
+}
+
+fn is_older_than(meta: &std::fs::Metadata, age: Duration) -> bool {
+    meta.modified()
+        .ok()
+        .and_then(|m| std::time::SystemTime::now().duration_since(m).ok())
+        .is_some_and(|d| d >= age)
+}
+
+/// Scans orphaned temporary files older than `stale_age`:
+/// - `.part` files in `.musiclib/replica/` and `cache/`
+/// - leftover `tmp/cue/` files under `cache_dir` and `data_dir`
+/// - leftover `stems-upload-*` files under `cache_dir` and `data_dir`
+fn scan_temp_bytes_with_age(paths: &CachePaths, stale_age: Duration) -> u64 {
+    let mut total = 0u64;
+    let flat_dirs = [
+        real_sub_dir(&paths.library_dir, &[".musiclib", "replica"]),
+        is_real_dir(&paths.cache_dir).then(|| paths.cache_dir.clone()),
+    ];
+    for dir in flat_dirs.into_iter().flatten() {
+        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+        for e in entries.flatten() {
+            let Ok(kind) = e.file_type() else { continue };
+            if !kind.is_file() {
+                continue;
+            }
+            let name = e.file_name();
+            let name = name.to_string_lossy();
+            if (name.ends_with(".part") || name.starts_with("stems-upload-"))
+                && let Ok(meta) = e.metadata()
+                && is_older_than(&meta, stale_age)
+            {
+                total = total.saturating_add(meta.len());
+            }
+        }
+    }
+    if let Some(upload_dir) = real_sub_dir(&std::env::temp_dir(), &["nikgob-stems-upload"])
+        && let Ok(entries) = std::fs::read_dir(&upload_dir)
+    {
+        for e in entries.flatten() {
+            let Ok(kind) = e.file_type() else { continue };
+            if !kind.is_file() {
+                continue;
+            }
+            let name = e.file_name();
+            let name = name.to_string_lossy();
+            if name.starts_with("mesh-")
+                && name.ends_with(".audio")
+                && let Ok(meta) = e.metadata()
+                && is_older_than(&meta, stale_age)
+            {
+                total = total.saturating_add(meta.len());
+            }
+        }
+    }
+    let cue_dirs = [
+        real_sub_dir(&paths.cache_dir, &["tmp", "cue"]),
+        real_sub_dir(&paths.data_dir, &["tmp", "cue"]),
+        real_sub_dir(&std::env::temp_dir(), &["nikgob-cue"]),
+    ];
+    for cue_dir in cue_dirs.into_iter().flatten() {
+        let mut todo = vec![cue_dir];
+        while let Some(d) = todo.pop() {
+            let Ok(entries) = std::fs::read_dir(&d) else { continue };
+            for e in entries.flatten() {
+                let Ok(kind) = e.file_type() else { continue };
+                if kind.is_symlink() {
+                    continue;
+                }
+                let p = e.path();
+                if kind.is_dir() {
+                    if is_real_dir(&p) {
+                        todo.push(p);
+                    }
+                } else if kind.is_file()
+                    && let Ok(meta) = e.metadata()
+                    && is_older_than(&meta, stale_age)
+                {
+                    total = total.saturating_add(meta.len());
+                }
+            }
+        }
+    }
+    total
+}
+
+fn scan_caches(lib: &Library, paths: &CachePaths) -> v::CacheBreakdown {
+    let covers_bytes = scan_covers_bytes(&paths.cache_dir, &paths.library_dir);
+    let models_bytes = paths
+        .models_dir
+        .as_deref()
+        .map_or(0, recursive_file_bytes);
+    let (db_bytes, db_reclaimable_bytes) = lib.db_disk_usage();
+    let (logs_bytes, logs_clearable_bytes) = scan_logs_bytes(paths.log_dir.as_deref());
+    let temp_bytes = scan_temp_bytes_with_age(paths, TEMP_STALE_AGE);
+    v::CacheBreakdown {
+        known: true,
+        refreshing: false,
+        cleaning: false,
+        covers_bytes,
+        models_bytes,
+        db_bytes,
+        db_reclaimable_bytes,
+        logs_bytes,
+        logs_clearable_bytes,
+        temp_bytes,
+    }
+}
+
+fn clear_covers(paths: &CachePaths) -> (u64, bool) {
+    let own = format!(".{}-", std::process::id());
+    let mut freed = 0u64;
+    let mut partial = false;
+    if let Some(web_dir) = real_sub_dir(&paths.cache_dir, &["covers"])
+        && let Ok(entries) = std::fs::read_dir(&web_dir)
+    {
+        for e in entries.flatten() {
+            let Ok(kind) = e.file_type() else { continue };
+            if !kind.is_file() {
+                continue;
+            }
+            let name = e.file_name();
+            let name = name.to_string_lossy();
+            let meta = e.metadata().ok();
+            if is_fresh_tmp(&name, &own, meta.as_ref()) {
+                continue;
+            }
+            let len = meta.map_or(0, |m| m.len());
+            match std::fs::remove_file(e.path()) {
+                Ok(()) => freed = freed.saturating_add(len),
+                Err(_) => partial = true,
+            }
+        }
+    }
+    if let Some(sync_dir) = real_sub_dir(&paths.library_dir, &[".musiclib", "covers", "sync"])
+        && let Ok(entries) = std::fs::read_dir(&sync_dir)
+    {
+        for e in entries.flatten() {
+            let Ok(kind) = e.file_type() else { continue };
+            if !kind.is_file() {
+                continue;
+            }
+            let name = e.file_name();
+            let name = name.to_string_lossy();
+            if name.ends_with(".part") || name.ends_with(".tmp") {
+                continue;
+            }
+            let len = e.metadata().map_or(0, |m| m.len());
+            match std::fs::remove_file(e.path()) {
+                Ok(()) => freed = freed.saturating_add(len),
+                Err(_) => partial = true,
+            }
+        }
+    }
+    (freed, partial)
+}
+
+fn clear_temp_with_age(paths: &CachePaths, stale_age: Duration) -> (u64, bool) {
+    let mut freed = 0u64;
+    let mut partial = false;
+    let flat_dirs = [
+        real_sub_dir(&paths.library_dir, &[".musiclib", "replica"]),
+        is_real_dir(&paths.cache_dir).then(|| paths.cache_dir.clone()),
+    ];
+    for dir in flat_dirs.into_iter().flatten() {
+        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+        for e in entries.flatten() {
+            let Ok(kind) = e.file_type() else { continue };
+            if !kind.is_file() {
+                continue;
+            }
+            let name = e.file_name();
+            let name = name.to_string_lossy();
+            if (name.ends_with(".part") || name.starts_with("stems-upload-"))
+                && let Ok(meta) = e.metadata()
+                && is_older_than(&meta, stale_age)
+            {
+                let len = meta.len();
+                match std::fs::remove_file(e.path()) {
+                    Ok(()) => freed = freed.saturating_add(len),
+                    Err(_) => partial = true,
+                }
+            }
+        }
+    }
+    if let Some(upload_dir) = real_sub_dir(&std::env::temp_dir(), &["nikgob-stems-upload"])
+        && let Ok(entries) = std::fs::read_dir(&upload_dir)
+    {
+        for e in entries.flatten() {
+            let Ok(kind) = e.file_type() else { continue };
+            if !kind.is_file() {
+                continue;
+            }
+            let name = e.file_name();
+            let name = name.to_string_lossy();
+            if name.starts_with("mesh-")
+                && name.ends_with(".audio")
+                && let Ok(meta) = e.metadata()
+                && is_older_than(&meta, stale_age)
+            {
+                let len = meta.len();
+                match std::fs::remove_file(e.path()) {
+                    Ok(()) => freed = freed.saturating_add(len),
+                    Err(_) => partial = true,
+                }
+            }
+        }
+    }
+    let cue_dirs = [
+        real_sub_dir(&paths.cache_dir, &["tmp", "cue"]),
+        real_sub_dir(&paths.data_dir, &["tmp", "cue"]),
+        real_sub_dir(&std::env::temp_dir(), &["nikgob-cue"]),
+    ];
+    for cue_dir in cue_dirs.into_iter().flatten() {
+        let mut dirs = Vec::new();
+        let mut todo = vec![cue_dir];
+        while let Some(d) = todo.pop() {
+            let Ok(entries) = std::fs::read_dir(&d) else { continue };
+            for e in entries.flatten() {
+                let Ok(kind) = e.file_type() else { continue };
+                if kind.is_symlink() {
+                    continue;
+                }
+                let p = e.path();
+                if kind.is_dir() {
+                    if is_real_dir(&p) {
+                        dirs.push(p.clone());
+                        todo.push(p);
+                    }
+                } else if kind.is_file()
+                    && let Ok(meta) = e.metadata()
+                    && is_older_than(&meta, stale_age)
+                {
+                    let len = meta.len();
+                    match std::fs::remove_file(p) {
+                        Ok(()) => freed = freed.saturating_add(len),
+                        Err(_) => partial = true,
+                    }
+                }
+            }
+        }
+        // Prune now-empty nested directories deepest-first.
+        for d in dirs.into_iter().rev() {
+            let _ = std::fs::remove_dir(d);
+        }
+    }
+    // Remove stale empty leftover subdirectories in `<data_dir>/Downloads/`,
+    // skipping dot-dirs (e.g. `.sources`) and freshly created active folders.
+    if let Some(dl_dir) = real_sub_dir(&paths.data_dir, &["Downloads"])
+        && let Ok(entries) = std::fs::read_dir(&dl_dir)
+    {
+        for e in entries.flatten() {
+            let name = e.file_name();
+            if name.to_string_lossy().starts_with('.') {
+                continue;
+            }
+            let p = e.path();
+            if is_real_dir(&p) && e.metadata().is_ok_and(|m| is_older_than(&m, stale_age)) {
+                let _ = std::fs::remove_dir(p);
+            }
+        }
+    }
+    (freed, partial)
+}
+
+fn clear_archived_logs(log_dir: Option<&Path>) -> (u64, bool) {
+    let Some(dir) = log_dir.filter(|d| is_real_dir(d)) else {
+        return (0, false);
+    };
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return (0, false);
+    };
+    let mut freed = 0u64;
+    let mut partial = false;
+    for e in entries.flatten() {
+        let Ok(kind) = e.file_type() else { continue };
+        if !kind.is_file() {
+            continue;
+        }
+        let name = e.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with('.') || name == "nikgob.log" {
+            continue;
+        }
+        let len = e.metadata().map_or(0, |m| m.len());
+        match std::fs::remove_file(e.path()) {
+            Ok(()) => freed = freed.saturating_add(len),
+            Err(_) => partial = true,
+        }
+    }
+    (freed, partial)
+}
+
+fn enforce_logs_hygiene(log_dir: Option<&Path>) -> u64 {
+    let Some(dir) = log_dir.filter(|d| is_real_dir(d)) else {
+        return 0;
+    };
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut active_bytes = 0u64;
+    let mut archived: Vec<(PathBuf, u64, std::time::SystemTime)> = Vec::new();
+    let mut freed = 0u64;
+    for e in entries.flatten() {
+        let Ok(kind) = e.file_type() else { continue };
+        if !kind.is_file() {
+            continue;
+        }
+        let Ok(meta) = e.metadata() else { continue };
+        let name = e.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with('.') {
+            continue;
+        }
+        if name == "nikgob.log" {
+            active_bytes = active_bytes.saturating_add(meta.len());
+            continue;
+        }
+        if is_older_than(&meta, LOG_ARCHIVED_MAX_AGE) {
+            if std::fs::remove_file(e.path()).is_ok() {
+                freed = freed.saturating_add(meta.len());
+            }
+        } else {
+            let modified = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+            archived.push((e.path(), meta.len(), modified));
+        }
+    }
+    let mut total = active_bytes.saturating_add(archived.iter().map(|(_, l, _)| *l).sum());
+    if total > LOG_DIR_CAP_BYTES {
+        archived.sort_by_key(|(_, _, modified)| *modified);
+        for (path, len, _) in archived {
+            if total <= LOG_DIR_CAP_BYTES {
+                break;
+            }
+            if std::fs::remove_file(&path).is_ok() {
+                total = total.saturating_sub(len);
+                freed = freed.saturating_add(len);
+            }
+        }
+    }
+    freed
+}
+
+fn run_clean_storage(lib: &Library, paths: &CachePaths, what: v::StorageCleanup) -> CleanStorageReport {
+    let mut rep = CleanStorageReport::default();
+    match what {
+        v::StorageCleanup::Covers => {
+            let (f, p) = clear_covers(paths);
+            rep.freed_bytes = f;
+            rep.partial = p;
+            rep.did_work = f > 0;
+        }
+        v::StorageCleanup::Temp => {
+            let (f, p) = clear_temp_with_age(paths, TEMP_STALE_AGE);
+            rep.freed_bytes = f;
+            rep.partial = p;
+            rep.did_work = f > 0;
+        }
+        v::StorageCleanup::DatabaseAndLogs => {
+            let (log_f, log_p) = clear_archived_logs(paths.log_dir.as_deref());
+            rep.freed_bytes = rep.freed_bytes.saturating_add(log_f);
+            rep.partial |= log_p;
+            match lib.optimize_storage() {
+                Ok((db_f, db_p)) => {
+                    rep.freed_bytes = rep.freed_bytes.saturating_add(db_f);
+                    rep.partial |= db_p;
+                    rep.did_work = true;
+                }
+                Err(e) => {
+                    log::warn!("storage: optimize_storage failed: {e}");
+                    rep.failed = log_f == 0;
+                    rep.partial = true;
+                }
+            }
+        }
+        v::StorageCleanup::AllCaches => {
+            let (cov_f, cov_p) = clear_covers(paths);
+            let (tmp_f, tmp_p) = clear_temp_with_age(paths, TEMP_STALE_AGE);
+            let (log_f, log_p) = clear_archived_logs(paths.log_dir.as_deref());
+            rep.freed_bytes = cov_f.saturating_add(tmp_f).saturating_add(log_f);
+            rep.partial = cov_p || tmp_p || log_p;
+            rep.did_work = rep.freed_bytes > 0;
+            match lib.optimize_storage() {
+                Ok((db_f, db_p)) => {
+                    rep.freed_bytes = rep.freed_bytes.saturating_add(db_f);
+                    rep.partial |= db_p;
+                    rep.did_work |= db_f > 0;
+                }
+                Err(e) => {
+                    log::warn!("storage: optimize_storage failed in AllCaches: {e}");
+                    rep.partial = true;
+                }
+            }
+        }
+        v::StorageCleanup::KaraokeUnsaved => {}
+    }
+    rep
+}
+
+/// One-shot cold-start disk hygiene run off the main loop: cleans stale `.part`
+/// and `tmp/cue` leftovers, enforces log directory budget, and prunes expired
+/// ephemeral `meta` cache rows.
+fn run_cold_hygiene(lib: &Library, paths: &CachePaths) -> u64 {
+    let (temp_freed, _) = clear_temp_with_age(paths, TEMP_STALE_AGE);
+    let logs_freed = enforce_logs_hygiene(paths.log_dir.as_deref());
+    let _ = lib.prune_ephemeral_cache(14 * 86_400_000, 64);
+    let total = temp_freed.saturating_add(logs_freed);
+    if total > 0 {
+        log::info!(
+            "storage hygiene: freed {} B (temp {} B, logs {} B)",
+            total,
+            temp_freed,
+            logs_freed
+        );
+    }
+    total
 }
 
 /// Absolute path of a source locator (relative ones are under the library).
@@ -981,7 +1875,18 @@ mod tests {
         assert!(s.due(now), "the first count at once");
         s.busy = true;
         assert!(!s.due(now), "one at a time");
-        s = Storage { places: None, changed: None, pending: None, busy: false, cleaning: false, last: Some(now) };
+        s = Storage {
+            places: None,
+            changed: None,
+            pending: None,
+            busy: false,
+            refresh_queued: false,
+            cleaning: false,
+            cleaning_cache: false,
+            hygiene_done: true,
+            started_at: now,
+            last: Some(now),
+        };
         assert!(!s.due(now + Duration::from_secs(60)));
         assert!(s.due(now + REFRESH));
         s.changed = Some(now);
@@ -993,7 +1898,18 @@ mod tests {
     #[test]
     fn changes_that_never_go_quiet_are_counted_now_and_then() {
         let now = Instant::now();
-        let mut s = Storage { places: None, changed: None, pending: Some(now), busy: false, cleaning: false, last: Some(now) };
+        let mut s = Storage {
+            places: None,
+            changed: None,
+            pending: Some(now),
+            busy: false,
+            refresh_queued: false,
+            cleaning: false,
+            cleaning_cache: false,
+            hygiene_done: true,
+            started_at: now,
+            last: Some(now),
+        };
         // A pulled file every few seconds: never quiet for long.
         s.changed = Some(now + BUSY - Duration::from_secs(1));
         assert!(!s.due(now + BUSY - Duration::from_secs(1)));
@@ -1298,5 +2214,91 @@ mod tests {
         assert_eq!(rep.failed, 1);
         assert!(bad_path.is_file(), "original FLAC must remain intact after encode failure");
         assert_eq!(lib.local_lossless_sources().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn scan_and_clean_caches_removes_covers_archived_logs_and_stale_temp_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib_dir = dir.path().join("Music");
+        let data_dir = dir.path().join("data");
+        let cache_dir = dir.path().join("cache");
+        let models_dir = data_dir.join("models");
+        let log_dir = data_dir.join("logs");
+
+        std::fs::create_dir_all(cache_dir.join("covers")).unwrap();
+        std::fs::create_dir_all(lib_dir.join(".musiclib").join("covers").join("sync")).unwrap();
+        std::fs::create_dir_all(lib_dir.join(".musiclib").join("replica")).unwrap();
+        std::fs::create_dir_all(cache_dir.join("tmp").join("cue")).unwrap();
+        std::fs::create_dir_all(&models_dir).unwrap();
+        std::fs::create_dir_all(&log_dir).unwrap();
+
+        // Covers (web + sync) + in-flight own PID .tmp (must be skipped!)
+        std::fs::write(cache_dir.join("covers").join("abc.img"), vec![0u8; 4_000]).unwrap();
+        let own_tmp = cache_dir
+            .join("covers")
+            .join(format!("def.{}-1.tmp", std::process::id()));
+        std::fs::write(&own_tmp, vec![0u8; 999]).unwrap();
+        std::fs::write(
+            lib_dir.join(".musiclib").join("covers").join("sync").join("s1.jpg"),
+            vec![0u8; 2_500],
+        )
+        .unwrap();
+
+        // Models (counted, NEVER deleted by AllCaches!)
+        let model_file = models_dir.join("kim.onnx");
+        std::fs::write(&model_file, vec![0u8; 10_000]).unwrap();
+
+        // Logs: active nikgob.log kept, archived nikgob.log.1 + crash.log clearable
+        let active_log = log_dir.join("nikgob.log");
+        let old_log = log_dir.join("nikgob.log.1");
+        std::fs::write(&active_log, vec![b'a'; 3_000]).unwrap();
+        std::fs::write(&old_log, vec![b'b'; 5_000]).unwrap();
+
+        // Temp leftovers
+        let part_file = lib_dir.join(".musiclib").join("replica").join("x.part");
+        let cue_file = cache_dir.join("tmp").join("cue").join("chunk.wav");
+        std::fs::write(&part_file, vec![0u8; 1_200]).unwrap();
+        std::fs::write(&cue_file, vec![0u8; 800]).unwrap();
+
+        let db_path = data_dir.join("library.sqlite");
+        let lib = Library::open(&db_path).unwrap();
+        let paths = CachePaths {
+            library_dir: lib_dir,
+            data_dir,
+            cache_dir,
+            models_dir: Some(models_dir),
+            log_dir: Some(log_dir),
+        };
+
+        let scanned = scan_caches(&lib, &paths);
+        assert!(scanned.known);
+        assert_eq!(scanned.covers_bytes, 6_500);
+        assert_eq!(scanned.models_bytes, 10_000);
+        assert!(scanned.db_bytes > 0);
+        assert_eq!(scanned.logs_bytes, 8_000);
+        assert_eq!(scanned.logs_clearable_bytes, 5_000);
+        // Fresh temp files (< 24h) are NOT counted as stale temp yet.
+        assert_eq!(scanned.temp_bytes, 0);
+        // With age 0, temp files ARE counted & cleaned.
+        assert_eq!(scan_temp_bytes_with_age(&paths, Duration::ZERO), 2_000);
+
+        let (temp_freed, temp_partial) = clear_temp_with_age(&paths, Duration::ZERO);
+        assert_eq!(temp_freed, 2_000);
+        assert!(!temp_partial);
+        assert!(!part_file.exists() && !cue_file.exists());
+
+        let rep = run_clean_storage(&lib, &paths, v::StorageCleanup::AllCaches);
+        assert!(!rep.failed);
+        assert!(rep.freed_bytes >= 11_500, "covers + archived logs freed: {rep:?}");
+        assert!(own_tmp.is_file(), "in-flight cover .tmp for this PID must survive");
+        assert!(model_file.is_file(), "AI models must NEVER be deleted by AllCaches");
+        assert!(active_log.is_file(), "active nikgob.log must survive");
+        assert!(!old_log.exists(), "archived log removed");
+
+        let after = scan_caches(&lib, &paths);
+        assert_eq!(after.covers_bytes, 0);
+        assert_eq!(after.models_bytes, 10_000);
+        assert_eq!(after.logs_clearable_bytes, 0);
+        assert_eq!(after.logs_bytes, 3_000);
     }
 }

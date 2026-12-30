@@ -528,7 +528,7 @@ impl MobileUi {
                     "mesh" | "devices" => self.select(Tab::Mesh, now, out),
                     "settings" => {
                         self.select(Tab::Settings, now, out);
-                        self.settings.close_sub();
+                        self.settings.close_all_subs();
                     }
                     _ => self.select(Tab::Home, now, out),
                 }
@@ -545,7 +545,7 @@ impl MobileUi {
                 match settings::SubPage::from_shot_arg(arg) {
                     Some(sub) => self.settings.open_sub(sub),
                     None => {
-                        self.settings.close_sub();
+                        self.settings.close_all_subs();
                     }
                 }
                 30
@@ -701,7 +701,7 @@ impl MobileUi {
                 // Desktop settings are disabled on mobile; open native mobile Settings root.
                 self.player.close(now, state);
                 self.select(Tab::Settings, now, out);
-                self.settings.close_sub();
+                self.settings.close_all_subs();
                 30
             }
             "onboarding" => {
@@ -1432,7 +1432,7 @@ impl MobileUi {
         if re_tap {
             self.reset_scroll = true;
             if tab == Tab::Settings {
-                self.settings.close_sub();
+                self.settings.close_all_subs();
             }
         }
         if tab == Tab::Search && self.nav.depth() == 0 {

@@ -819,6 +819,7 @@ fn route(e: Event, generation: u64, current: u64) -> Routed {
         Event::Resumed => Some(PlaybackEvent::Resumed),
         Event::Ended { id } => Some(PlaybackEvent::Ended { id }),
         Event::Error { id: Some(id), message } => Some(PlaybackEvent::Error { id, message }),
+        Event::StemError { id, message } => Some(PlaybackEvent::StemError { id, message }),
         Event::DeviceChanged { device, sample_rate, channels } => {
             log::info!("audio output: {device} {sample_rate} Hz × {channels}");
             None

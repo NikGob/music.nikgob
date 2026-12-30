@@ -4,6 +4,10 @@ impl Worker {
     /// Advances queue & player state after the audio engine took over
     /// preloaded entry `to` gaplessly.
     fn advance_gapless(&mut self, to: u64, at_pos: Option<Duration>) {
+        self.clear_async_failures();
+        self.restarted = None;
+        self.stream_retried = None;
+        self.official_player_tried = None;
         let handed = self.playback.take_next(to);
         let sleep_boundary = self.sleep_ends_with_playing();
         self.record_end(false, EndReason::Ended);
@@ -163,6 +167,7 @@ impl Worker {
                 {
                     log::info!("backend moved from {ended} to stale preloaded {to}; switching to current queue");
                     self.playback.let_go(to);
+                    self.clear_async_failures();
                     self.record_end(false, EndReason::Ended);
                     if self.sleep_ended(ended) {
                         return;
@@ -222,6 +227,12 @@ impl Worker {
                     return;
                 }
                 if self.playing.map(|e| e.id) == Some(id) {
+                    // Only reset the async failure streak once playback has
+                    // actually sustained audible progress, so tracks that fail
+                    // immediately after opening cannot bypass the loop guard.
+                    if self.status == Status::Playing && position >= Duration::from_secs(3) {
+                        self.clear_async_failures();
+                    }
                     let stalled = self.reported == Some((id, position));
                     self.reported = Some((id, position));
                     if self.status != Status::Playing {
@@ -387,6 +398,7 @@ impl Worker {
             PlaybackEvent::Ended { id } => {
                 self.playback.let_go(id);
                 if self.playing.map(|e| e.id) == Some(id) {
+                    self.clear_async_failures();
                     self.record_end(false, EndReason::Ended);
                     if self.sleep_ended(id) {
                         return;
@@ -533,11 +545,12 @@ impl Worker {
                     None => self.toast_err(msg, None),
                 }
                 if playing.is_some() {
-                    match self.queue.skip_forward() {
-                        Some(e) if e.id != id => self.start(e),
-                        _ => self.stop(),
-                    }
+                    self.skip_after_async_failure(id, false);
                 }
+            }
+            PlaybackEvent::StemError { id, message } => {
+                log::warn!("karaoke stems error on {id}: {message}");
+                self.karaoke_on_stem_error(id, message);
             }
         }
     }

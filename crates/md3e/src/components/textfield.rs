@@ -419,21 +419,27 @@ impl<'a> TextField<'a> {
         let edit = {
             let ui = &mut child;
             {
+                let mut layouter = |ui: &Ui, text: &dyn egui::TextBuffer, _: f32| {
+                    crate::typography::layout_text_edit_bidi(ui, text, font.clone(), text_color, f32::INFINITY)
+                };
                 let mut te = TextEdit::singleline(text)
                     .id(edit_id)
                     .frame(Frame::NONE)
                     .margin(Margin::ZERO)
-                    .font(font)
+                    .font(font.clone())
                     .text_color(text_color)
                     .desired_width(text_rect.width())
                     .min_size(vec2(text_rect.width(), row_h))
                     .vertical_align(Align::Center)
                     .interactive(enabled)
                     .password(password);
+                if !password {
+                    te = te.layouter(&mut layouter);
+                }
                 if (float > 0.5 || self.label.is_empty())
                     && let Some(p) = placeholder
                 {
-                    te = te.hint_text(RichText::new(p).color(hint_color));
+                    te = te.hint_text(RichText::new(crate::typography::bidi_visual_runs(&p)).color(hint_color));
                 }
                 te.show(ui)
             }

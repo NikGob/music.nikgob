@@ -273,7 +273,7 @@ impl Worker {
         let at = self.resume_at.take().unwrap_or_default();
         if let Some(e) = self.queue.current() {
             self.start(e);
-            if !at.is_zero() {
+            if !at.is_zero() && self.playing.is_some_and(|p| p.id == e.id) {
                 self.seek(at);
             }
         }

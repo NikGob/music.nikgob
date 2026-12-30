@@ -193,7 +193,19 @@ impl ZoneSnapshot {
             },
             None => (None, true),
         };
-        let original: Vec<usize> = self.original.iter().filter_map(|&o| at(o)).collect();
+        let mut seen = vec![false; kept.len()];
+        let original: Vec<usize> = self
+            .original
+            .iter()
+            .filter_map(|&o| at(o))
+            .filter(|&new| {
+                if seen[new] {
+                    return false;
+                }
+                seen[new] = true;
+                true
+            })
+            .collect();
         let original = if original.len() == kept.len() { original } else { Vec::new() };
         let autoplay_at = self.autoplay_at.iter().filter_map(|&(p, t)| Some((at(p)?, t))).collect();
         let mut radio = self.radio.clone();
@@ -1115,5 +1127,22 @@ mod tests {
         assert_eq!(parked.duration_ms, Some(180_000));
         assert_eq!(parked.current.as_ref().map(|c| (c.id, c.title.as_str())), Some((own_row.id, "Own")));
         assert!(parked.prev.is_empty() && parked.next.is_empty());
+    }
+
+    #[test]
+    fn zone_snapshot_keep_drops_malformed_duplicate_original() {
+        let a = TrackId::new();
+        let b = TrackId::new();
+        let c = TrackId::new();
+        let snap = ZoneSnapshot {
+            tracks: vec![a, b, c],
+            original: vec![0, 1, 0],
+            index: Some(0),
+            shuffle: true,
+            ..ZoneSnapshot::default()
+        };
+        let (kept, skipped) = snap.keep(|_| true);
+        assert!(skipped.is_empty());
+        assert!(kept.original.is_empty(), "duplicate original indices must be discarded");
     }
 }

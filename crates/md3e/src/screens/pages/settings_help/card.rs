@@ -256,6 +256,7 @@ pub fn item<R>(ui: &mut Ui, id: SettingId, label: &str, add: impl FnOnce(&mut Ui
     let bg = ui.painter().add(Shape::Noop);
     let inner = ui.scope(add);
     let rect = inner.response.rect;
+    let parts = ctx.data_mut(|d| d.remove_temp::<Parts>(parts_key())).unwrap_or_default();
     if let Some(f) = ctx.data(|d| d.get_temp::<Focus>(focus_key()))
         && f.id == id
         && f.group
@@ -269,6 +270,9 @@ pub fn item<R>(ui: &mut Ui, id: SettingId, label: &str, add: impl FnOnce(&mut Ui
     } else if let Some(mut f) = ctx.data(|d| d.get_temp::<Focus>(focus_key()))
         && f.id == id
     {
+        // Storage can be taller than the viewport. Its reported control is
+        // the summary for search, or the category requested by a cache link.
+        let anchor = if id == SettingId::Storage { parts.control.unwrap_or(rect) } else { rect };
         let t = (anim::now(&ctx) - f.start) as f32;
         let a = glow_at(t);
         if a > 0.0 {
@@ -276,8 +280,12 @@ pub fn item<R>(ui: &mut Ui, id: SettingId, label: &str, add: impl FnOnce(&mut Ui
             // The whole row of the column, with room around the text. It
             // may reach past the page's left edge, so only the vertical clip
             // of the scroll area applies.
-            let row = Rect::from_x_y_ranges(ui.max_rect().x_range(), rect.y_range());
-            let r = Rect::from_min_max(pos2(row.left() - 12.0, row.top() - 11.0), pos2(row.right() + 12.0, row.bottom() + 7.0));
+            let r = if id == SettingId::Storage {
+                anchor.expand(2.0)
+            } else {
+                let row = Rect::from_x_y_ranges(ui.max_rect().x_range(), rect.y_range());
+                Rect::from_min_max(pos2(row.left() - 12.0, row.top() - 11.0), pos2(row.right() + 12.0, row.bottom() + 7.0))
+            };
             let clip = ui.clip_rect();
             let mut painter = ui.painter().clone();
             painter.set_clip_rect(Rect::from_x_y_ranges(r.x_range(), clip.y_range()));
@@ -285,12 +293,11 @@ pub fn item<R>(ui: &mut Ui, id: SettingId, label: &str, add: impl FnOnce(&mut Ui
             painter.rect_stroke(r, shape::LARGE, Stroke::new(2.0, s.primary.gamma_multiply(0.7 * a)), egui::StrokeKind::Inside);
             ctx.request_repaint();
         }
-        f.rect = Some(rect);
+        f.rect = Some(anchor);
         ctx.data_mut(|d| d.insert_temp(focus_key(), f));
     }
-    let parts = ctx.data_mut(|d| d.remove_temp::<Parts>(parts_key())).unwrap_or_default();
     let button = parts.button.unwrap_or_else(|| {
-        if matches!(id, SettingId::Preset(_)) {
+        if matches!(id, SettingId::Preset(_) | SettingId::Storage) {
             return Rect::NOTHING;
         }
         // Blocks of fields: beside the first field, on its centre line.

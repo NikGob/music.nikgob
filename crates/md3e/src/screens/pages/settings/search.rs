@@ -682,6 +682,10 @@ fn synonyms(id: SettingId) -> &'static str {
         S::AppUpdates => {
             "обновление релиз версия github проверить update release version check"
         }
+        S::Storage => {
+            "хранилище память место диск размер очистить очистка кэш кеш стримы караоке обложки временные файлы база логи \
+             storage space disk usage clear cleanup cache streams karaoke covers temporary temp files database logs"
+        }
         S::DiagnosticLogs => {
             "логи диагностика отчёт ошибка краш ссылка загрузить файл log logs diagnostics crash bug report upload share key"
         }
@@ -807,6 +811,17 @@ mod tests {
             assert!(!is_visible(SettingId::ProtocolNikgob, true, Some(&st)));
             assert!(!is_visible(SettingId::ProtocolSpotify, true, Some(&st)));
             assert!(!is_visible(SettingId::LyricsGpu, true, Some(&st)));
+        }
+    }
+
+    #[test]
+    fn storage_search_opens_system_in_both_languages() {
+        for query in ["хранилище", "очистить кеш", "место", "storage", "cache cleanup", "temporary files"] {
+            let hits = search_unified(query, false, false);
+            assert!(
+                hits.iter().any(|h| h.id == SettingId::Storage && h.id.tab() == super::super::settings_help::TAB_SYSTEM),
+                "{query:?}: {hits:?}"
+            );
         }
     }
 

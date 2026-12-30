@@ -21,7 +21,7 @@ use super::super::settings_help::{self, SettingId as Id};
 use super::rows::{self, Note, Num, dimmed, group, item, row, row_note, segments, switch};
 use crate::{
     Icon, Theme, TypeRole,
-    components::{Button, Card, Dialog, DialogAction, LoadingIndicator, Size, Style, Switch, TextField},
+    components::{Button, Card, Dialog, DialogAction, IconButton, LoadingIndicator, Size, Style, Switch, TextField},
 };
 
 /// Where the user's own Spotify app is made and what it must allow.
@@ -59,11 +59,11 @@ pub(super) fn show(ui: &mut Ui, state: &ViewState, p: &mut Prefs, pages: &mut Pa
     imports(ui, p, out);
 
     group(ui, st.g_streaming);
-    stream_cache(ui, state, p, out);
+    stream_cache(ui, state, p, pages);
 }
 
-/// «Кэш стриминга»: its limit per service, current disk usage, and «Очистить».
-fn stream_cache(ui: &mut Ui, state: &ViewState, p: &mut Prefs, out: &mut Vec<Command>) {
+/// Shared stream cache limit, current disk usage and a link to Storage.
+fn stream_cache(ui: &mut Ui, state: &ViewState, p: &mut Prefs, pages: &mut PageState) {
     let st = i18n::settings_tabs();
     let loc = rows::current_locale(ui.ctx());
     let used = state.stream_cache_bytes;
@@ -80,19 +80,22 @@ fn stream_cache(ui: &mut Ui, state: &ViewState, p: &mut Prefs, out: &mut Vec<Com
         }
     };
     let limit = p.stream_cache_mb.min(4000) as f32;
-    let clear = |ui: &mut Ui| {
-        if ui.add(Button::new(i18n::common().clear).style(Style::Text).enabled(used > 0).id_salt("stream-cache-clear")).clicked() {
-            out.push(Command::ClearStreamCache);
-        }
-    };
+    let open = IconButton::new(Icon::ArrowForward)
+        .tooltip(i18n::storage_in(loc).tip_open_streams_in_storage)
+        .id_salt("stream-cache-storage");
+    let target = crate::tokens::spacing::TARGET;
     if let Some(v) = rows::slider_note_with(
         ui,
         Id::StreamCache,
         Some(Note::Value(&usage)),
         limit,
         Num::new(0.0, 4000.0, 100.0, 0, st.suffix_mb),
-        104.0,
-        clear,
+        target + 8.0,
+        |ui| {
+            if ui.add_sized([target, target], open).clicked() {
+                super::storage::open_category(pages, Id::StreamCache);
+            }
+        },
     ) {
         p.stream_cache_mb = v as u32;
     }

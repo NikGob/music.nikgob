@@ -974,6 +974,8 @@ pub struct EvictionReport {
     pub freed_bytes: u64,
     pub removed_corrupt: usize,
     pub removed_tmp: usize,
+    pub skipped_protected: usize,
+    pub failed_removals: usize,
 }
 
 #[derive(Default)]
@@ -1825,6 +1827,64 @@ impl StemCache {
         stats
     }
 
+    /// Removes all non-active, non-saved entries (preserving `saved == true`
+    /// offline karaoke tracks and any currently [`PinGuard`]-pinned entries,
+    /// plus cleaning stale temp / corrupt directories). Used by the Storage
+    /// Center's safe cache cleanup.
+    pub fn clear_unsaved(&self, keep_key: Option<&str>) -> Result<EvictionReport, Error> {
+        let io = lock(&self.io_lock);
+        let mut report = EvictionReport {
+            removed_tmp: self.cleanup_stale_tmp_locked(&io)?,
+            ..EvictionReport::default()
+        };
+        for item in self.scan_entries() {
+            match item {
+                ScannedEntry::Corrupt { key, dir } => {
+                    if self.is_protected(&key, keep_key) {
+                        report.skipped_protected += 1;
+                    } else if entry_confirmed_unsaved(&dir) {
+                        match fs::remove_dir_all(long_path(&dir)) {
+                            Ok(()) => {
+                                lock(&self.state).recent_touches.remove(&key);
+                                report.removed_corrupt += 1;
+                            }
+                            Err(e) => {
+                                log::warn!("stems: failed to remove corrupt entry {key}: {e}");
+                                report.failed_removals += 1;
+                            }
+                        }
+                    }
+                }
+                ScannedEntry::Valid {
+                    key,
+                    dir,
+                    meta,
+                    actual_bytes,
+                } => {
+                    if meta.saved {
+                        continue;
+                    }
+                    if self.is_protected(&key, keep_key) {
+                        report.skipped_protected += 1;
+                        continue;
+                    }
+                    match fs::remove_dir_all(long_path(&dir)) {
+                        Ok(()) => {
+                            lock(&self.state).recent_touches.remove(&key);
+                            report.evicted_entries += 1;
+                            report.freed_bytes = report.freed_bytes.saturating_add(actual_bytes);
+                        }
+                        Err(e) => {
+                            log::warn!("stems: failed to remove cache entry {key}: {e}");
+                            report.failed_removals += 1;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(report)
+    }
+
     /// Removes all non-active entries (including `saved == true` entries when
     /// the user explicitly clears cache in Settings, plus stale temp / corrupt
     /// directories), keeping `keep_key` and any currently [`PinGuard`]-pinned
@@ -2026,6 +2086,24 @@ fn read_valid_entry(dir: &Path) -> Option<(StemMeta, u64)> {
     let inst_len = plain_nonempty_size(&audio_dir.join(INST_FILE))?;
     let vocals_len = plain_nonempty_size(&audio_dir.join(VOCALS_FILE))?;
     Some((meta, inst_len.saturating_add(vocals_len)))
+}
+
+/// Returns `true` only when `dir`'s metadata does not mark the entry as saved:
+/// either `meta.json` does not exist (`NotFound`) or it parses cleanly with
+/// `saved == false`. Preserves entries whose `saved` flag is `true` or cannot
+/// be established due to a transient I/O or parse failure.
+fn entry_confirmed_unsaved(dir: &Path) -> bool {
+    let meta_path = dir.join(META_FILE);
+    match fs::symlink_metadata(long_path(&meta_path)) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+        Err(_) => false,
+        Ok(stat) if !stat.file_type().is_file() => false,
+        Ok(_) => match fs::read_to_string(long_path(&meta_path)) {
+            Ok(raw) => serde_json::from_str::<StemMeta>(&raw).is_ok_and(|m| !m.saved),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+            Err(_) => false,
+        },
+    }
 }
 
 fn cached_from_parts(key: &str, dir: &Path, meta: &StemMeta, actual_bytes: u64) -> CachedStems {

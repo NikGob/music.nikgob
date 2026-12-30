@@ -66,6 +66,7 @@ pub mod settings_tabs;
 pub mod spotify_auth;
 pub mod stats;
 pub mod status;
+pub mod storage;
 pub mod streams_ui;
 pub mod update;
 pub mod view;
@@ -81,6 +82,10 @@ pub use pages::{PagesStrings, pages, pages_in};
 pub use downloads::{DownloadsStrings, downloads, downloads_in};
 pub use status::{StatusStrings, status, status_in};
 pub use stats::{StatsStrings, stats, stats_in};
+pub use storage::{
+    StorageStrings, fmt_clear_cta_in, fmt_freed_toast_in, fmt_limit_in, fmt_saved_in,
+    fmt_storage_disk_in, fmt_to_clear_in, storage, storage_in,
+};
 pub use export_import::{ExportImportStrings, export_import, export_import_in};
 pub use streams_ui::{StreamsUiStrings, streams_ui, streams_ui_in};
 pub use update::{UpdateStrings, update, update_in};

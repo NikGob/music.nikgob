@@ -183,6 +183,62 @@ async fn better_lyrics_keeps_the_failure_when_the_mirror_has_nothing() {
 }
 
 #[tokio::test]
+async fn better_lyrics_mirrors_auth_gated_primary() {
+    for status in [401, 403] {
+        let server = MockServer::start().await;
+        let mirror = MockServer::start().await;
+        Mock::given(path("/getLyrics"))
+            .respond_with(ResponseTemplate::new(status))
+            .mount(&server)
+            .await;
+        Mock::given(path("/getLyrics"))
+            .and(query_param("s", "Song"))
+            .and(query_param("a", "Artist"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"ttml": TTML})),
+            )
+            .expect(1)
+            .mount(&mirror)
+            .await;
+        let client =
+            BetterLyrics::with_base_urls(common::http(), &server.uri(), &mirror.uri()).unwrap();
+        let lines = client.find("Artist", "Song").await.unwrap().unwrap();
+        assert_eq!(lines[0].text, "Hi");
+    }
+
+    // When the mirror answers 404 on a 401 primary, treat it as a normal miss
+    // (`Ok(None)`) so a single missing track does not trigger a 24h `NeedsKey`
+    // pause on a working mirror; if the mirror ALSO returns 401, propagate 401.
+    let server = MockServer::start().await;
+    let mirror = MockServer::start().await;
+    Mock::given(path("/getLyrics"))
+        .respond_with(ResponseTemplate::new(401))
+        .mount(&server)
+        .await;
+    Mock::given(path("/getLyrics"))
+        .respond_with(ResponseTemplate::new(404))
+        .expect(1)
+        .mount(&mirror)
+        .await;
+    let client =
+        BetterLyrics::with_base_urls(common::http(), &server.uri(), &mirror.uri()).unwrap();
+    assert!(client.find("Artist", "Song").await.unwrap().is_none());
+
+    let mirror_gated = MockServer::start().await;
+    Mock::given(path("/getLyrics"))
+        .respond_with(ResponseTemplate::new(401))
+        .expect(1)
+        .mount(&mirror_gated)
+        .await;
+    let client =
+        BetterLyrics::with_base_urls(common::http(), &server.uri(), &mirror_gated.uri()).unwrap();
+    assert!(matches!(
+        client.find("Artist", "Song").await,
+        Err(MetadataError::Status { status: 401, .. })
+    ));
+}
+
+#[tokio::test]
 async fn better_lyrics_mirrors_transport_failures() {
     let mirror = MockServer::start().await;
     Mock::given(path("/getLyrics"))

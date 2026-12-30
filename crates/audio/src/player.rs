@@ -1379,6 +1379,9 @@ impl Control {
                 }
                 self.emit(Event::Error { id, message });
             }
+            DecEvent::StemError { id, message } => {
+                self.emit(Event::StemError { id, message });
+            }
             DecEvent::SeekDropped { gen_id } => {
                 let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
                 if pending.is_some_and(|p| p.gen_id == gen_id) {
@@ -2155,14 +2158,43 @@ mod tests {
         player.attach_stems(1, dir.path().join("does_not_exist.wav"), &vocals);
         let after = dev.render(4800);
         let ev = recv_matching(&events, Duration::from_secs(2), |e| {
-            matches!(e, Event::Error { id: Some(1), .. })
+            matches!(e, Event::StemError { id: 1, .. } | Event::Error { .. })
         });
-        assert!(matches!(ev, Event::Error { id: Some(1), .. }));
+        assert!(
+            matches!(ev, Event::StemError { id: 1, .. }),
+            "expected non-fatal StemError, got {ev:?}"
+        );
         assert!(
             (after[after.len() - 1] - 0.35).abs() < 1e-4,
             "playback broke after failed attach: {}",
             after[after.len() - 1]
         );
+    }
+
+    #[test]
+    fn opening_item_with_broken_stems_falls_back_to_original_audio() {
+        let dir = tempfile::tempdir().unwrap();
+        let orig = dir.path().join("orig.wav");
+        let missing_inst = dir.path().join("missing_inst.wav");
+        let missing_voc = dir.path().join("missing_voc.wav");
+        write_const_wav(&orig, 48_000, 48_000, 0.42);
+
+        let (player, events, mut dev) = Player::offline(OfflineOptions::default()).unwrap();
+        player.play(PlayItem::file(1, &orig).with_stems(StemPaths::new(&missing_inst, &missing_voc)));
+        let out = dev.render(4800);
+        assert!(
+            (out[out.len() - 1] - 0.42).abs() < 1e-4,
+            "expected fallback to original audio, got {}",
+            out[out.len() - 1]
+        );
+        let mut saw_stem_err = false;
+        while let Ok(ev) = events.try_recv() {
+            assert!(!matches!(ev, Event::Error { .. }), "unexpected fatal error: {ev:?}");
+            if matches!(ev, Event::StemError { id: 1, .. }) {
+                saw_stem_err = true;
+            }
+        }
+        assert!(saw_stem_err, "expected non-fatal StemError on fallback");
     }
 
     #[test]

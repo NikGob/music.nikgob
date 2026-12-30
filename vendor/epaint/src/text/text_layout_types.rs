@@ -10,6 +10,7 @@ use crate::{Color32, FontId, Mesh, Stroke, text::FontsView};
 use emath::{Align, GuiRounding as _, NumExt as _, OrderedFloat, Pos2, Rect, Vec2, pos2, vec2};
 pub use font_types::Tag;
 use smallvec::SmallVec;
+pub use unicode_segmentation::UnicodeSegmentation;
 
 /// Describes the task of laying out text.
 ///
@@ -1004,11 +1005,10 @@ impl Row {
     /// X of the caret before logical glyph `index`, or after the last glyph.
     fn caret_x(&self, index: usize) -> f32 {
         if index >= self.glyphs.len() {
-            return if self.glyphs.last().is_some_and(|glyph| glyph.rtl) {
-                self.glyphs[self.glyphs.len() - 1].pos.x
-            } else {
-                self.size.x
-            };
+            // The final logical run can end in the middle of a mixed row.
+            return self.glyphs.last().map_or(self.size.x, |glyph| {
+                if glyph.rtl { glyph.pos.x } else { glyph.max_x() }
+            });
         }
         let glyph = &self.glyphs[index];
         if glyph.rtl {
@@ -1441,24 +1441,41 @@ impl Galley {
                 column: CharIndex(column),
             });
         }
-        if left {
+        let rtl_row = row.glyphs.first().is_some_and(|g| g.rtl);
+        let step_forward = if rtl_row { left } else { !left };
+        if !step_forward {
             if layout.row == 0 {
-                return CCursor::default();
+                return *cursor;
             }
             let previous = layout.row - 1;
-            let column = self.rows[previous].glyphs.len();
+            let column = Self::visual_edge_column(&self.rows[previous], !rtl_row);
             self.cursor_from_layout(LayoutCursor {
                 row: previous,
-                column: CharIndex(column),
+                column,
             })
         } else if layout.row + 1 < self.rows.len() {
+            let next = layout.row + 1;
+            let column = Self::visual_edge_column(&self.rows[next], rtl_row);
             self.cursor_from_layout(LayoutCursor {
-                row: layout.row + 1,
-                column: CharIndex::ZERO,
+                row: next,
+                column,
             })
         } else {
-            self.end()
+            *cursor
         }
+    }
+
+    fn visual_edge_column(row: &PlacedRow, rightmost: bool) -> CharIndex {
+        let mut best_col = 0usize;
+        let mut best_x = row.x_offset(CharIndex::ZERO);
+        for index in 1..=row.glyphs.len() {
+            let x = row.x_offset(CharIndex(index));
+            if (rightmost && x > best_x) || (!rightmost && x < best_x) {
+                best_x = x;
+                best_col = index;
+            }
+        }
+        CharIndex(best_col)
     }
 
     pub fn clamp_cursor(&self, cursor: &CCursor) -> CCursor {
@@ -1570,5 +1587,60 @@ impl Galley {
         }
 
         self.cursor_from_layout(layout_cursor)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Fixed advances isolate caret geometry from font coverage and shaping.
+    fn row(text: &str, columns: &[usize], rtl: Range<usize>) -> Row {
+        assert_eq!(text.chars().count(), columns.len());
+        Row {
+            section_index_at_start: 0,
+            glyphs: text.char_indices().enumerate().map(|(i, (byte, chr))| Glyph {
+                chr,
+                pos: pos2(columns[i] as f32 * 10.0, 8.0),
+                advance_width: 10.0,
+                line_height: 10.0,
+                font_ascent: 8.0,
+                font_height: 10.0,
+                font_face_ascent: 8.0,
+                font_face_height: 10.0,
+                uv_rect: UvRect::default(),
+                section_index: 0,
+                first_vertex: 0,
+                cluster: byte as u32,
+                rtl: rtl.contains(&i),
+            }).collect(),
+            size: vec2(columns.len() as f32 * 10.0, 10.0),
+            visuals: RowVisuals::default(),
+        }
+    }
+
+    #[test]
+    fn end_caret_follows_the_last_logical_run() {
+        let digits = row("באה 123", &[6, 5, 4, 3, 0, 1, 2], 0..4);
+        assert_eq!(digits.x_offset(CharIndex(7)), 30.0);
+        assert_eq!(digits.caret_x(usize::MAX), 30.0);
+        assert_eq!(digits.char_at(30.0), CharIndex(7));
+        assert_eq!(digits.char_at(70.0), CharIndex(0));
+        let mixed = row("abc אב", &[0, 1, 2, 3, 5, 4], 4..6);
+        assert_eq!(mixed.caret_x(6), 40.0);
+        assert_eq!(mixed.char_at(40.0), CharIndex(6));
+        let mut empty = row("", &[], 0..0);
+        empty.size.x = 5.0;
+        assert_eq!(empty.caret_x(0), 5.0);
+    }
+
+    #[test]
+    fn rtl_trailing_space_is_reachable_by_hit_testing() {
+        let row = row("באה ", &[3, 2, 1, 0], 0..4);
+        for i in 0..=4 {
+            let x = (4 - i) as f32 * 10.0;
+            assert_eq!(row.x_offset(CharIndex(i)), x);
+            assert_eq!(row.char_at(x), CharIndex(i));
+        }
     }
 }

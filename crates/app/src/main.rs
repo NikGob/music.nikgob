@@ -665,7 +665,10 @@ impl eframe::App for Window {
         // take their time on the display's vsync grid, so an animation
         // moves by whole refresh periods from one shown frame to the next.
         #[cfg(feature = "dev")]
-        let synthetic = self.core.shot.as_mut().and_then(|s| s.synthetic_time(self.core.started.elapsed().as_secs_f64()));
+        let synthetic = {
+            let elapsed = self.core.started.elapsed().as_secs_f64();
+            self.core.shot.as_mut().and_then(|s| s.synthetic_time(elapsed))
+        };
         #[cfg(not(feature = "dev"))]
         let synthetic: Option<f64> = None;
         // Pace *between* frames (immediately after the previous frame's swap,

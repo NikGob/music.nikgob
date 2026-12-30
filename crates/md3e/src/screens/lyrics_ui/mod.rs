@@ -837,7 +837,13 @@ pub(crate) fn text_card(ui: &mut Ui, size: egui::Vec2, state: &ViewState, out: &
         super::lyrics::made_preview(&mut child, inner.size(), state, &l.lines, out);
     } else if let Some(text) = l.plain.as_deref() {
         egui::ScrollArea::vertical().id_salt("lyrics-ui-plain").auto_shrink([false, false]).show(&mut child, |ui| {
-            ui.label(TypeRole::BodyLarge.style().rich_para(text.trim(), s.on_surface));
+            crate::typography::paint_bidi_paragraph(
+                ui,
+                text.trim(),
+                TypeRole::BodyLarge.style(),
+                s.on_surface,
+                state.prefs.lyrics_align_center,
+            );
         });
     } else {
         let text = if l.loading { nikgob_core::i18n::lyrics().searching } else { nikgob_core::i18n::lyrics().no_text };

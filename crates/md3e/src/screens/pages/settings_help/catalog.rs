@@ -59,7 +59,7 @@ pub const ALL: &[SettingId] = {
         // Межсеть.
         MeshEnabled, MeshDevices, MeshNearby, MeshKeepMasters, CloudBackupEnabled, CloudBackupProvider, CloudBackupAccount, CloudBackupLimit,
         // Система.
-        UserName, AppUpdates, DiagnosticLogs, Autostart, AutostartHidden, ProtocolNikgob, ProtocolSpotify,
+        UserName, AppUpdates, Storage, DiagnosticLogs, Autostart, AutostartHidden, ProtocolNikgob, ProtocolSpotify,
         LowBandwidth, NetBgRecs, NetBgEnrichment, NetBgUpgrades, NetBgPreviews,
         Preset(Area::Load), FpsLimit, TrayKeepWindow, AutoDownloads, StreamAnalysis, LyricsSeparate, LyricsDeep,
         LyricsWordsAll, ToastTime, DownloadToasts, LibraryDir, MastersDir, Inbox, Trash, ExportData, FirstRun,
@@ -207,7 +207,7 @@ impl SettingId {
             | SoulseekUpload => TAB_DOWNLOADS,
             MeshEnabled | MeshDevices | MeshNearby | MeshKeepMasters
             | CloudBackupEnabled | CloudBackupProvider | CloudBackupAccount | CloudBackupLimit => TAB_NET,
-            UserName | AppUpdates | DiagnosticLogs | Autostart | AutostartHidden | ProtocolNikgob | ProtocolSpotify
+            UserName | AppUpdates | Storage | DiagnosticLogs | Autostart | AutostartHidden | ProtocolNikgob | ProtocolSpotify
             | LowBandwidth | NetBgRecs | NetBgEnrichment | NetBgUpgrades | NetBgPreviews
             | FpsLimit | TrayKeepWindow | AutoDownloads | StreamAnalysis | LyricsSeparate
             | LyricsDeep | LyricsWordsAll | ToastTime | DownloadToasts | LibraryDir | MastersDir | Inbox | Trash | ExportData | FirstRun
@@ -252,7 +252,7 @@ impl SettingId {
             // Межсеть: devices/phone connect.
             | MeshEnabled | MeshDevices | MeshNearby
             // Система: greeting name, updates, diagnostics, autostart, data saver, performance preset, notifications, library folder & trash.
-            | UserName | AppUpdates | DiagnosticLogs | Autostart | AutostartHidden | LowBandwidth | DownloadToasts | LibraryDir | Trash | Preset(_) => Level::Simple,
+            | UserName | AppUpdates | Storage | DiagnosticLogs | Autostart | AutostartHidden | LowBandwidth | DownloadToasts | LibraryDir | Trash | Preset(_) => Level::Simple,
             LyricsUi | LyricsGpu | LyricsModelsAuto | MusicBrainz | AcoustId
             | BackgroundCountsLess | ProfilesSplit | GraphServices | GraphOpenData | GraphPersonal | LibraryAsTaste
             | DislikeInRecs | DemoProfile => Level::Dev,
@@ -543,6 +543,7 @@ impl SettingId {
             NetBgUpgrades => l.net_bg_upgrades,
             NetBgPreviews => l.net_bg_previews,
             AppUpdates => l.app_updates,
+            Storage => nikgob_core::i18n::storage_in(loc).group_title,
             DiagnosticLogs => l.diagnostic_logs,
             CloudBackupEnabled => l.cloud_backup_enabled,
             CloudBackupProvider => l.cloud_backup_provider,
@@ -737,6 +738,10 @@ impl SettingId {
             NetBgUpgrades => h.net_bg_upgrades,
             NetBgPreviews => h.net_bg_previews,
             AppUpdates => h.app_updates,
+            Storage => match loc {
+                Locale::Ru => "Посмотри, что занимает место на диске, и очисти кэш. Музыка и сохранённое караоке останутся.",
+                Locale::En => "Check disk usage and clear caches while keeping your music and saved karaoke tracks.",
+            },
             DiagnosticLogs => h.diagnostic_logs,
             CloudBackupEnabled => h.cloud_backup_enabled,
             CloudBackupProvider => h.cloud_backup_provider,

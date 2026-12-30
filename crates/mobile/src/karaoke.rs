@@ -1,19 +1,20 @@
 use egui::{
-    Color32, Context, Id, Key, LayerId, Modifiers, Order, Pos2, Rect, RichText, Sense, Stroke, Ui,
+    Color32, Context, Id, Key, LayerId, Modifiers, Order, Pos2, Rect, Sense, Stroke, Ui,
     UiBuilder, pos2, vec2,
 };
 use nikgob_core::i18n::{KaraokeStrings, Locale, karaoke_in};
 use nikgob_md3e::components::paint::{self, Radii};
-use nikgob_md3e::components::{anim, wavy_progress, wavy_progress_indeterminate};
+use nikgob_md3e::components::{Switch, anim, wavy_progress, wavy_progress_indeterminate};
 use nikgob_md3e::screens::karaoke_ui;
 use nikgob_md3e::tokens::Elevation;
 use nikgob_md3e::{Icon, Theme, TypeRole};
-use nikgob_view::{Command, KaraokePhase, KaraokeScope, KaraokeSource, StemModelUsed, ViewState};
+use nikgob_view::{
+    Command, KaraokeNext, KaraokePhase, KaraokeScope, KaraokeSource, StemModelUsed, ViewState,
+};
 
 use crate::gesture::{self, Sprung};
 use crate::text;
 
-const MIC_SLOT: f32 = 32.0;
 const SLIDER_HANDLE_INSET: f32 = 3.0;
 
 fn phase_pct(phase: &KaraokePhase) -> Option<u8> {
@@ -40,13 +41,18 @@ fn mic_button(
     id: Id,
     slider_id: Id,
     suppress_clicks: bool,
+    interactive: bool,
     out: &mut Vec<Command>,
 ) -> bool {
     let theme = Theme::get(ui.ctx());
     let s = theme.scheme;
-    let hit = rect.expand2(vec2(6.0, 6.0));
-    let resp = ui.interact(hit, id, Sense::click());
-    if resp.is_pointer_button_down_on() {
+    let hit = Rect::from_center_size(rect.center(), vec2(48.0, 48.0));
+    let resp = if interactive {
+        ui.interact(hit, id, Sense::click())
+    } else {
+        ui.interact(hit, id, Sense::hover())
+    };
+    if interactive && resp.is_pointer_button_down_on() {
         paint::container(
             ui.painter(),
             rect,
@@ -56,8 +62,9 @@ fn mic_button(
         );
     }
     let ink = s.on_secondary_container;
-    let glyph = rect.shrink(5.0);
-    let ready = matches!(state.karaoke.phase, KaraokePhase::Ready { .. } | KaraokePhase::Idle);
+    let glyph = rect.shrink(7.0);
+    let ready = state.karaoke.active
+        && matches!(state.karaoke.phase, KaraokePhase::Ready { .. } | KaraokePhase::Idle);
     if ready && !state.karaoke.solo_vocal && state.karaoke.vocal_level < 0.02 {
         karaoke_ui::paint_mic_off_glyph(ui.painter(), glyph, ink, s.secondary_container);
     } else {
@@ -68,12 +75,12 @@ fn mic_button(
         ui.painter(),
         id,
         rect.center(),
-        rect.width() * 0.5 + 2.0,
+        rect.width() * 0.5 + 0.5,
         &state.karaoke.phase,
         state.karaoke.streaming_progress,
         (s.primary, s.outline_variant.gamma_multiply(0.42)),
     );
-    if suppress_clicks || !resp.clicked() {
+    if !interactive || suppress_clicks || !resp.clicked() {
         return false;
     }
     if ready {
@@ -119,179 +126,119 @@ fn status_text(state: &ViewState) -> String {
     }
 }
 
-/// Compact karaoke control pill pinned above the lyrics canvas in full-screen
-/// Lyrics mode. Returns `true` when the user taps `⋮` (or the status body while
-/// preparing/offline) to open [`KaraokeSheet`].
-pub fn show_lyrics_pill(ui: &mut Ui, rect: Rect, state: &ViewState, out: &mut Vec<Command>) -> bool {
-    let theme = Theme::get(ui.ctx());
-    let s = theme.scheme;
-    let id = ui.id().with("karaoke-lyrics-pill");
-    let slider_id = id.with("slider");
-    paint::container(
-        ui.painter(),
-        rect,
-        Radii::all(rect.height() * 0.5),
-        s.secondary_container,
-        Stroke::new(1.0, s.outline_variant.gamma_multiply(0.62)),
-    );
-
-    let mic = Rect::from_center_size(pos2(rect.left() + 21.0, rect.center().y), vec2(MIC_SLOT, MIC_SLOT));
-    let mut open_sheet = mic_button(ui, mic, state, id.with("mic"), slider_id, false, out);
-
-    let more = Rect::from_center_size(pos2(rect.right() - 21.0, rect.center().y), vec2(32.0, 32.0));
-    let more_hit = more.expand2(vec2(6.0, 6.0));
-    let more_resp = ui.interact(more_hit, id.with("more"), Sense::click());
-    if more_resp.is_pointer_button_down_on() {
-        paint::container(
-            ui.painter(),
-            more,
-            Radii::all(16.0),
-            s.on_secondary_container.gamma_multiply(0.16),
-            Stroke::NONE,
-        );
-    }
-    Icon::MoreVert
-        .widget(false, s.on_secondary_container, 20.0)
-        .paint_at(ui, Rect::from_center_size(more.center(), vec2(20.0, 20.0)));
-    if more_resp.clicked() {
-        open_sheet = true;
-    }
-
-    let ready = matches!(state.karaoke.phase, KaraokePhase::Ready { .. } | KaraokePhase::Idle);
-    if ready {
-        let solo = Rect::from_min_size(pos2(more.left() - 40.0, rect.center().y - 15.0), vec2(36.0, 30.0));
-        let solo_hit = solo.expand2(vec2(4.0, 6.0));
-        let solo_resp = ui.interact(solo_hit, id.with("solo"), Sense::click());
-        let solo_bg = if state.karaoke.solo_vocal {
-            s.primary
-        } else if solo_resp.is_pointer_button_down_on() {
-            s.on_secondary_container.gamma_multiply(0.16)
-        } else {
-            Color32::TRANSPARENT
-        };
-        if solo_bg.a() > 0 {
-            paint::container(ui.painter(), solo, Radii::all(15.0), solo_bg, Stroke::NONE);
+/// Short passive label shown in the mini-player subtitle when karaoke is active.
+pub fn mini_badge_text(state: &ViewState) -> String {
+    let loc = state.prefs.resolved_locale();
+    let k = karaoke_in(loc);
+    match &state.karaoke.phase {
+        KaraokePhase::Separating { progress, .. } | KaraokePhase::DownloadingModel { progress } => {
+            if *progress > 0.005 {
+                format!("{}%", (progress.clamp(0.0, 1.0) * 100.0).round() as u8)
+            } else {
+                "…".to_owned()
+            }
         }
-        let solo_fg = if state.karaoke.solo_vocal { s.on_primary } else { s.on_secondary_container };
-        karaoke_ui::paint_solo_vocal_glyph(
-            ui.painter(),
-            Rect::from_center_size(solo.center(), vec2(20.0, 20.0)),
-            solo_fg,
-            state.karaoke.solo_vocal,
-        );
-        if solo_resp.clicked() {
-            out.push(Command::KaraokeSetSolo(!state.karaoke.solo_vocal));
-        }
-
-        let divider_x = solo.left() - 7.0;
-        let divider = Rect::from_min_max(
-            pos2(divider_x, rect.top() + 9.0),
-            pos2(divider_x + 1.0, rect.bottom() - 9.0),
-        );
-        ui.painter().rect_filled(divider, 0.0, s.outline_variant.gamma_multiply(0.5));
-
-        let pct_right = divider_x - 6.0;
-        let pct_w = 34.0;
-        let slider_left = mic.right() + 8.0;
-        let slider_right = (pct_right - pct_w - 6.0).max(slider_left + 48.0);
-        let slider = Rect::from_min_max(
-            pos2(slider_left, rect.center().y - 17.0),
-            pos2(slider_right, rect.center().y + 17.0),
-        );
-        let value = karaoke_ui::vocal_slider(
-            ui,
-            slider_id,
-            slider,
-            state.karaoke.vocal_level,
-            state.revision,
-            state.karaoke.solo_vocal,
-            out,
-        );
-        let pct = format!("{}%", (value.clamp(0.0, 1.0) * 100.0).round() as u8);
-        let g = text::line(ui, pct, TypeRole::LabelMedium.emphasized(), s.on_secondary_container, pct_w);
-        ui.painter().galley(
-            pos2(pct_right - g.size().x, rect.center().y - g.size().y * 0.5),
-            g,
-            s.on_secondary_container,
-        );
-    } else {
-        let body = Rect::from_min_max(pos2(mic.right() + 8.0, rect.top()), pos2(more.left() - 4.0, rect.bottom()));
-        let st = TypeRole::BodyMedium.style();
-        text::paint_line(
-            ui,
-            pos2(body.left(), body.center().y - st.line_height * 0.5),
-            status_text(state),
-            st,
-            s.on_secondary_container,
-            body.width().max(24.0),
-        );
-        if ui.interact(body, id.with("status"), Sense::click()).clicked() {
-            open_sheet = true;
+        KaraokePhase::WaitingBuffer => "…".to_owned(),
+        KaraokePhase::NeedsPeer => k.peer_disconnected.to_owned(),
+        KaraokePhase::Error(_) | KaraokePhase::Unavailable => "!".to_owned(),
+        KaraokePhase::Ready { .. } | KaraokePhase::Idle => {
+            if state.karaoke.solo_vocal {
+                match loc {
+                    Locale::Ru => "Соло".to_owned(),
+                    Locale::En => "Solo".to_owned(),
+                }
+            } else {
+                format!("{}%", (state.karaoke.vocal_level.clamp(0.0, 1.0) * 100.0).round() as u8)
+            }
         }
     }
-    open_sheet
 }
 
-/// Passive status chip shown centered above the cover while karaoke is active in
-/// Cover mode. Measures its text dynamically and centers itself inside `bounds`.
-pub fn show_cover_chip(ui: &mut Ui, bounds: Rect, state: &ViewState) -> bool {
+/// Compact 40 dp circular MD3E button placed in the mobile Now Playing bottom
+/// action row while karaoke is active (between the 5-button group and `⋮`),
+/// keeping the cover and lyrics canvas completely unobstructed. Tapping opens
+/// [`KaraokeSheet`] with the full vocal slider and settings.
+pub fn show_bottom_button(
+    ui: &mut Ui,
+    rect: Rect,
+    id: Id,
+    state: &ViewState,
+    allow_clicks: bool,
+) -> bool {
     let theme = Theme::get(ui.ctx());
     let s = theme.scheme;
-    let id = ui.id().with("karaoke-cover-chip");
-    let label = status_text(state);
-    let style = TypeRole::LabelLarge.emphasized();
-    let max_text_w = (bounds.width().min(220.0) - 52.0).max(24.0);
-    let g = text::line(ui, label, style, s.on_secondary_container, max_text_w);
-    let w = (38.0 + g.size().x + 14.0).clamp(84.0, bounds.width().min(220.0));
-    let rect = Rect::from_center_size(bounds.center(), vec2(w, 32.0));
+    let hit = Rect::from_center_size(rect.center(), vec2(48.0, 48.0));
+    let resp = ui.interact(hit, id, Sense::click());
+    let radii = Radii::all(rect.width() * 0.5);
 
-    let hit = rect.expand2(vec2(6.0, 6.0));
-    let resp = ui.interact(hit, id.with("hit"), Sense::click());
-    let fill = if resp.is_pointer_button_down_on() {
-        s.secondary_container.lerp_to_gamma(s.on_secondary_container, 0.12)
-    } else {
-        s.secondary_container
-    };
-    paint::container(
-        ui.painter(),
-        rect,
-        Radii::all(16.0),
-        fill,
-        Stroke::new(1.0, s.outline_variant.gamma_multiply(0.50)),
-    );
-    let mic_center = pos2(rect.left() + 19.0, rect.center().y);
     let ready = matches!(state.karaoke.phase, KaraokePhase::Ready { .. } | KaraokePhase::Idle);
-    if ready && !state.karaoke.solo_vocal && state.karaoke.vocal_level < 0.02 {
-        karaoke_ui::paint_mic_off_glyph(
-            ui.painter(),
-            Rect::from_center_size(mic_center, vec2(18.0, 18.0)),
-            s.on_secondary_container,
-            fill,
-        );
+    let is_preparing = matches!(
+        state.karaoke.phase,
+        KaraokePhase::Separating { .. }
+            | KaraokePhase::DownloadingModel { .. }
+            | KaraokePhase::WaitingBuffer
+    );
+    let is_offline = matches!(state.karaoke.phase, KaraokePhase::NeedsPeer);
+    let is_error = matches!(
+        state.karaoke.phase,
+        KaraokePhase::Error(_) | KaraokePhase::Unavailable
+    );
+
+    let (fill, ink, stroke) = if is_error {
+        (s.error_container, s.on_error_container, Stroke::NONE)
+    } else if is_offline {
+        (
+            s.surface_container_high,
+            s.on_surface_variant,
+            Stroke::new(1.0, s.outline_variant.gamma_multiply(0.75)),
+        )
+    } else if is_preparing {
+        (s.secondary_container, s.on_secondary_container, Stroke::NONE)
     } else {
-        karaoke_ui::paint_mic_glyph(
-            ui.painter(),
-            Rect::from_center_size(mic_center, vec2(18.0, 18.0)),
-            s.on_secondary_container,
-            true,
-        );
-    }
-    karaoke_ui::paint_phase_ring(
+        (s.primary, s.on_primary, Stroke::NONE)
+    };
+
+    paint::container(ui.painter(), rect, radii, fill, stroke);
+    let layer = anim::fraction(
         ui.ctx(),
-        ui.painter(),
-        id,
-        mic_center,
-        12.0,
-        &state.karaoke.phase,
-        state.karaoke.streaming_progress,
-        (s.primary, s.outline_variant.gamma_multiply(0.4)),
+        id.with("l"),
+        if resp.is_pointer_button_down_on() { 0.12 } else { 0.0 },
+        theme.motion.fast_effects,
     );
-    ui.painter().galley(
-        pos2(rect.left() + 36.0, rect.center().y - g.size().y * 0.5),
-        g,
-        s.on_secondary_container,
-    );
-    resp.clicked()
+    paint::state_layer(ui.painter(), rect, radii, ink, layer);
+
+    let icon_rect = Rect::from_center_size(rect.center(), vec2(21.0, 21.0));
+    if is_error {
+        Icon::Error.widget(true, ink, 21.0).paint_at(ui, icon_rect);
+    } else if ready && state.karaoke.solo_vocal {
+        karaoke_ui::paint_solo_vocal_glyph(ui.painter(), icon_rect, ink, true);
+    } else if ready && state.karaoke.vocal_level < 0.02 {
+        karaoke_ui::paint_mic_off_glyph(ui.painter(), icon_rect, ink, fill);
+    } else {
+        karaoke_ui::paint_mic_glyph(ui.painter(), icon_rect, ink, ready);
+    }
+
+    if is_preparing || (ready && state.karaoke.streaming_progress.is_some()) {
+        let ring_fg = if is_preparing { s.primary } else { s.on_primary };
+        let ring_bg = ring_fg.gamma_multiply(0.24);
+        karaoke_ui::paint_phase_ring(
+            ui.ctx(),
+            ui.painter(),
+            id.with("ring"),
+            rect.center(),
+            rect.width() * 0.5 - 1.5,
+            &state.karaoke.phase,
+            state.karaoke.streaming_progress,
+            (ring_fg, ring_bg),
+        );
+    } else if is_offline {
+        // Subtle status dot so offline/retry state stands out at a glance.
+        let dot = pos2(rect.right() - 5.0, rect.top() + 5.0);
+        ui.painter().circle_filled(dot, 4.5, s.surface);
+        ui.painter().circle_filled(dot, 3.0, s.tertiary);
+    }
+
+    allow_clicks && resp.clicked()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -387,30 +334,51 @@ impl KaraokeSheet {
         let loc = state.prefs.resolved_locale();
         let kstr = karaoke_in(loc);
         let active = state.karaoke.active;
-        let is_preparing = matches!(
+        let is_offline = matches!(state.karaoke.phase, KaraokePhase::NeedsPeer)
+            || (!active && state.karaoke.cache_entries == 0 && state.karaoke.peer_name.is_none());
+        let is_preparing = !is_offline && matches!(
             state.karaoke.phase,
             KaraokePhase::Separating { .. }
                 | KaraokePhase::DownloadingModel { .. }
                 | KaraokePhase::WaitingBuffer
         );
-        let is_offline = matches!(state.karaoke.phase, KaraokePhase::NeedsPeer)
-            || (!active && state.karaoke.cache_entries == 0 && state.karaoke.peer_name.is_none());
-        let is_error = matches!(
+        let is_error = !is_offline && matches!(
             state.karaoke.phase,
             KaraokePhase::Error(_) | KaraokePhase::Unavailable
         );
 
         let screen = ctx.content_rect();
         let bottom_inset = nikgob_md3e::components::sheet::bottom_inset(ctx);
-        let want_h = if is_offline {
-            436.0 + bottom_inset
+        let ready = !is_offline && !is_preparing && !is_error;
+        let next = match state.karaoke.next {
+            KaraokeNext::Preparing => Some(kstr.status_next_preparing),
+            KaraokeNext::Ready => Some(kstr.status_next_ready),
+            KaraokeNext::None => None,
+        }.filter(|_| ready && state.karaoke.scope == KaraokeScope::Session);
+        let error_galleys = is_error.then(|| {
+            let card_w = (screen.width() - 32.0).max(200.0);
+            let text_w = ((card_w - 28.0).max(120.0) - 36.0 - 12.0).max(80.0);
+            let title_g = wrap_galley(ctx, status_text(state), TypeRole::BodyLarge.emphasized(), s.on_surface, text_w);
+            let sub_g = wrap_galley(
+                ctx,
+                kstr.plays_with_vocals.to_owned(),
+                TypeRole::BodySmall.style(),
+                s.on_surface_variant,
+                text_w,
+            );
+            (title_g, sub_g)
+        });
+        let content_h = if is_offline {
+            if active { 402.0 } else { 356.0 }
         } else if is_preparing {
-            444.0 + bottom_inset
-        } else if is_error {
-            304.0 + bottom_inset
+            320.0
+        } else if let Some((ref title_g, ref sub_g)) = error_galleys {
+            let row_h = (title_g.size().y + 4.0 + sub_g.size().y).max(40.0);
+            (176.0 + row_h).ceil()
         } else {
-            612.0 + bottom_inset
+            400.0
         };
+        let want_h = content_h + bottom_inset;
         let h = want_h
             .min(screen.height() * 0.88)
             .min((screen.bottom() - min_top).max(1.0));
@@ -454,10 +422,10 @@ impl KaraokeSheet {
                 paint::container(ui.painter(), rect, radii, s.surface_container_low, Stroke::NONE);
                 ui.interact(rect, sheet.with("bg"), Sense::click());
 
-                let handle_h = 24.0;
+                let handle_h = 20.0;
                 let header = Rect::from_min_max(
-                    pos2(rect.left() + 20.0, rect.top() + handle_h),
-                    pos2(rect.right() - 20.0, rect.top() + handle_h + 52.0),
+                    pos2(rect.left() + 16.0, rect.top() + handle_h),
+                    pos2(rect.right() - 16.0, rect.top() + handle_h + 48.0),
                 );
 
                 // Swipe-down dismissal from handle/header or body at scroll top,
@@ -549,7 +517,7 @@ impl KaraokeSheet {
                 let dragging_sheet = self.drag.is_some_and(|d| d.active);
                 let suppress_clicks = dragging_sheet || ended_drag;
 
-                let handle = Rect::from_center_size(pos2(rect.center().x, rect.top() + 12.0), vec2(36.0, 4.0));
+                let handle = Rect::from_center_size(pos2(rect.center().x, rect.top() + handle_h * 0.5), vec2(36.0, 4.0));
                 paint::container(
                     ui.painter(),
                     handle,
@@ -559,11 +527,13 @@ impl KaraokeSheet {
                 );
 
                 let slider_id = sheet.with("slider");
-                let mic = Rect::from_center_size(pos2(header.left() + 16.0, header.center().y), vec2(32.0, 32.0));
-                mic_button(ui, mic, state, sheet.with("header-mic"), slider_id, suppress_clicks, out);
+                let mic = Rect::from_center_size(pos2(header.left() + 20.0, header.center().y), vec2(36.0, 36.0));
+                paint::container(ui.painter(), mic, Radii::all(18.0), s.secondary_container, Stroke::NONE);
+                let mic_interactive = active && matches!(state.karaoke.phase, KaraokePhase::Ready { .. });
+                mic_button(ui, mic, state, sheet.with("header-mic"), slider_id, suppress_clicks, mic_interactive, out);
 
                 let close = Rect::from_min_size(pos2(header.right() - 40.0, header.center().y - 20.0), vec2(40.0, 40.0));
-                let close_resp = ui.interact(close, sheet.with("close"), Sense::click());
+                let close_resp = ui.interact(close.expand(4.0), sheet.with("close"), Sense::click());
                 if close_resp.is_pointer_button_down_on() {
                     paint::container(
                         ui.painter(),
@@ -580,61 +550,23 @@ impl KaraokeSheet {
                     close_now = true;
                 }
 
-                let mut title_right = close.left() - 8.0;
-                if active && !is_preparing && !is_offline && !is_error {
-                    let save_label = if state.karaoke.saved {
-                        match loc {
-                            Locale::Ru => "Сохранено",
-                            Locale::En => "Saved",
-                        }
-                    } else {
-                        kstr.save_offline
-                    };
-                    let save_fill = if state.karaoke.saved { s.primary } else { s.secondary_container };
-                    let save_ink = if state.karaoke.saved { s.on_primary } else { s.on_secondary_container };
-                    let sg = text::line(ui, save_label, TypeRole::LabelMedium.emphasized(), save_ink, 128.0);
-                    let save_w = (10.0 + 18.0 + 6.0 + sg.size().x + 12.0).min(156.0);
-                    let save = Rect::from_min_size(
-                        pos2(close.left() - 8.0 - save_w, header.center().y - 18.0),
-                        vec2(save_w, 36.0),
+                let title_style = TypeRole::TitleLarge.emphasized();
+                let title_x = mic.right() + 12.0;
+                let title_w = close.left() - 8.0 - title_x;
+                let subtitle = TypeRole::BodySmall.style();
+                let title_y = header.center().y - (title_style.line_height
+                    + if next.is_some() { subtitle.line_height } else { 0.0 }) * 0.5;
+                text::paint_line(ui, pos2(title_x, title_y), kstr.title, title_style, s.on_surface, title_w);
+                if let Some(next) = next {
+                    text::paint_line(
+                        ui, pos2(title_x, title_y + title_style.line_height),
+                        next, subtitle, s.on_surface_variant, title_w,
                     );
-                    let save_resp = ui.interact(save, sheet.with("header-save"), Sense::click());
-                    let bg = if save_resp.is_pointer_button_down_on() {
-                        save_fill.lerp_to_gamma(save_ink, 0.14)
-                    } else {
-                        save_fill
-                    };
-                    paint::container(ui.painter(), save, Radii::all(18.0), bg, Stroke::NONE);
-                    karaoke_ui::paint_bookmark_glyph(
-                        ui.painter(),
-                        Rect::from_center_size(pos2(save.left() + 19.0, save.center().y), vec2(18.0, 18.0)),
-                        save_ink,
-                        state.karaoke.saved,
-                    );
-                    ui.painter().galley(
-                        pos2(save.left() + 34.0, save.center().y - sg.size().y * 0.5),
-                        sg,
-                        save_ink,
-                    );
-                    if !suppress_clicks && save_resp.clicked() {
-                        out.push(Command::KaraokeSetSaved(!state.karaoke.saved));
-                    }
-                    title_right = save.left() - 8.0;
                 }
-
-                let title_style = TypeRole::HeadlineSmall.emphasized();
-                text::paint_line(
-                    ui,
-                    pos2(mic.right() + 10.0, header.center().y - title_style.line_height * 0.5),
-                    kstr.title,
-                    title_style,
-                    s.on_surface,
-                    (title_right - (mic.right() + 10.0)).max(60.0),
-                );
 
                 self.slider_rect = None;
                 let body = Rect::from_min_max(
-                    pos2(rect.left() + 16.0, header.bottom() + 6.0),
+                    pos2(rect.left() + 16.0, header.bottom() + 8.0),
                     pos2(rect.right() - 16.0, screen.bottom()),
                 );
                 let mut bui = ui.new_child(UiBuilder::new().max_rect(body).id_salt("phone-karaoke-sheet-body"));
@@ -646,8 +578,7 @@ impl KaraokeSheet {
                         ui.spacing_mut().item_spacing.y = 0.0;
 
                         if is_offline {
-                            // 1) Offline peer status card.
-                            surface_card(ui, w, s.surface_container_high, |ui| {
+                            surface_card(ui, w, s.surface_container, |ui| {
                                 let badge_g = text::line(
                                     ui,
                                     kstr.peer_offline_badge,
@@ -672,51 +603,25 @@ impl KaraokeSheet {
                                     badge_g,
                                     s.on_secondary_container,
                                 );
-                                ui.add_space(10.0);
-                                wrapped_text(ui, kstr.peer_offline_body, TypeRole::BodyMedium.style(), s.on_surface_variant);
-                            });
-
-                            ui.add_space(12.0);
-
-                            // 2) Offline saved stems summary card.
-                            surface_card(ui, w, s.surface_container, |ui| {
+                                ui.add_space(12.0);
+                                wrapped_text(ui, kstr.peer_offline_body, TypeRole::BodyLarge.style(), s.on_surface_variant);
+                                ui.add_space(12.0);
+                                let (line, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
+                                ui.painter().rect_filled(line, 0.0, s.outline_variant.gamma_multiply(0.6));
+                                ui.add_space(12.0);
                                 let summary = KaraokeStrings::saved_offline_summary_in(
-                                    loc,
-                                    state.karaoke.saved_entries,
-                                    state.karaoke.saved_bytes,
+                                    loc, state.karaoke.cache_entries, state.karaoke.cache_bytes,
                                 );
                                 ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 12.0;
-                                    let (ic, _) = ui.allocate_exact_size(vec2(36.0, 36.0), Sense::hover());
-                                    paint::container(ui.painter(), ic, Radii::all(18.0), s.secondary_container, Stroke::NONE);
-                                    Icon::DownloadDone
-                                        .widget(true, s.on_secondary_container, 20.0)
-                                        .paint_at(ui, Rect::from_center_size(ic.center(), vec2(20.0, 20.0)));
-                                    ui.vertical(|ui| {
-                                        ui.spacing_mut().item_spacing.y = 4.0;
-                                        wrapped_text(ui, &summary, TypeRole::BodyLarge.emphasized(), s.on_surface);
-                                        wrapped_text(ui, kstr.saved_offline_sub, TypeRole::BodySmall.style(), s.on_surface_variant);
-                                    });
+                                    ui.spacing_mut().item_spacing.x = 8.0;
+                                    let (ic, _) = ui.allocate_exact_size(vec2(20.0, 20.0), Sense::hover());
+                                    Icon::DownloadDone.widget(true, s.primary, 20.0).paint_at(ui, ic);
+                                    wrapped_text(ui, &summary, TypeRole::LabelLarge.emphasized(), s.on_surface);
                                 });
                             });
-
-                            ui.add_space(16.0);
-
-                            let (btn_r, _) = ui.allocate_exact_size(vec2(w, 52.0), Sense::hover());
-                            if action_button(
-                                ui,
-                                btn_r,
-                                kstr.open_mesh,
-                                s.primary,
-                                s.on_primary,
-                                sheet.with("mesh"),
-                                suppress_clicks,
-                            ) {
-                                close_now = true;
-                                action = KaraokeSheetAction::OpenMesh;
-                            }
                         } else if is_preparing {
                             surface_card(ui, w, s.surface_container, |ui| {
+                                ui.add_space(6.0);
                                 wrapped_text(ui, &status_text(state), TypeRole::BodyLarge.emphasized(), s.on_surface);
                                 ui.add_space(14.0);
                                 let bar_w = ui.available_width();
@@ -735,74 +640,30 @@ impl KaraokeSheet {
                                     _ => kstr.model_auto,
                                 };
                                 wrapped_text(ui, model, TypeRole::LabelMedium.style(), s.on_surface_variant);
+                                ui.add_space(12.0);
+                                wrapped_text(ui, kstr.keeps_playing_title, TypeRole::BodyMedium.style(), s.on_surface_variant);
+                                ui.add_space(6.0);
                             });
-
-                            ui.add_space(12.0);
-
-                            surface_card(ui, w, s.surface_container_high, |ui| {
-                                wrapped_text(ui, kstr.keeps_playing_title, TypeRole::BodyMedium.emphasized(), s.on_surface);
-                                ui.add_space(4.0);
-                                wrapped_text(ui, kstr.keeps_playing_sub, TypeRole::BodySmall.style(), s.on_surface_variant);
-                            });
-
-                            ui.add_space(16.0);
-
-                            let cancel_label = match loc {
-                                Locale::Ru => "Отмена",
-                                Locale::En => "Cancel",
-                            };
-                            let (btn_r, _) = ui.allocate_exact_size(vec2(w, 52.0), Sense::hover());
-                            if action_button(
-                                ui,
-                                btn_r,
-                                cancel_label,
-                                s.surface_container_high,
-                                s.on_surface,
-                                sheet.with("cancel"),
-                                suppress_clicks,
-                            ) {
-                                out.push(Command::KaraokeOff);
-                                close_now = true;
-                            }
-                        } else if is_error {
-                            surface_card(ui, w, s.surface_container_high, |ui| {
-                                ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 12.0;
-                                    let (ic, _) = ui.allocate_exact_size(vec2(36.0, 36.0), Sense::hover());
-                                    paint::container(ui.painter(), ic, Radii::all(18.0), s.error_container, Stroke::NONE);
-                                    Icon::Error
-                                        .widget(true, s.on_error_container, 20.0)
-                                        .paint_at(ui, Rect::from_center_size(ic.center(), vec2(20.0, 20.0)));
-                                    ui.vertical(|ui| {
-                                        wrapped_text(ui, &status_text(state), TypeRole::BodyLarge.style(), s.on_surface);
-                                    });
-                                });
-                            });
-
-                            ui.add_space(16.0);
-
-                            let (btn_r, _) = ui.allocate_exact_size(vec2(w, 52.0), Sense::hover());
-                            if action_button(
-                                ui,
-                                btn_r,
-                                kstr.close_karaoke,
-                                s.error_container,
-                                s.on_error_container,
-                                sheet.with("off"),
-                                suppress_clicks,
-                            ) {
-                                out.push(Command::KaraokeOff);
-                                close_now = true;
-                            }
-                        } else {
-                            // 1) Vocal Mix card: live % + vocal slider + aligned detents + solo row.
+                        } else if let Some((title_g, sub_g)) = error_galleys {
                             surface_card(ui, w, s.surface_container, |ui| {
                                 let inner_w = ui.available_width();
-                                let live_val = karaoke_ui::read_shadow_vocal(
-                                    ui.ctx(),
-                                    slider_id,
-                                    state.karaoke.vocal_level,
-                                );
+                                let title_h = title_g.size().y;
+                                let text_h = title_h + 4.0 + sub_g.size().y;
+                                let row_h = text_h.max(40.0);
+                                let (row, _) = ui.allocate_exact_size(vec2(inner_w, row_h), Sense::hover());
+                                let ic = Rect::from_center_size(pos2(row.left() + 18.0, row.center().y), vec2(36.0, 36.0));
+                                paint::container(ui.painter(), ic, Radii::all(18.0), s.error_container, Stroke::NONE);
+                                Icon::Error
+                                    .widget(true, s.on_error_container, 20.0)
+                                    .paint_at(ui, Rect::from_center_size(ic.center(), vec2(20.0, 20.0)));
+                                let tx = ic.right() + 12.0;
+                                let ty = row.center().y - text_h * 0.5;
+                                ui.painter().galley(pos2(tx, ty), title_g, s.on_surface);
+                                ui.painter().galley(pos2(tx, ty + title_h + 4.0), sub_g, s.on_surface_variant);
+                            });
+                        } else {
+                            surface_card(ui, w, s.surface_container, |ui| {
+                                let inner_w = ui.available_width();
                                 let head_style = TypeRole::TitleMedium.emphasized();
                                 let (hr, _) = ui.allocate_exact_size(vec2(inner_w, head_style.line_height), Sense::hover());
                                 text::paint_line(
@@ -813,16 +674,8 @@ impl KaraokeSheet {
                                     s.on_surface,
                                     inner_w - 56.0,
                                 );
-                                let pct = format!("{}%", (live_val.clamp(0.0, 1.0) * 100.0).round() as u8);
-                                let pg = text::line(ui, pct, head_style, s.primary, 52.0);
-                                ui.painter().galley(
-                                    pos2(hr.right() - pg.size().x, hr.center().y - pg.size().y * 0.5),
-                                    pg,
-                                    s.primary,
-                                );
-
-                                ui.add_space(10.0);
-                                let (slider_r, _) = ui.allocate_exact_size(vec2(inner_w, 40.0), Sense::hover());
+                                ui.add_space(4.0);
+                                let (slider_r, _) = ui.allocate_exact_size(vec2(inner_w, 48.0), Sense::hover());
                                 self.slider_rect = Some(slider_r);
                                 let val = karaoke_ui::vocal_slider(
                                     ui,
@@ -834,9 +687,20 @@ impl KaraokeSheet {
                                     out,
                                 );
 
-                                // Tick labels mathematically aligned to the 4 slider detents.
+                                let readout = if state.karaoke.solo_vocal {
+                                    mini_badge_text(state)
+                                } else {
+                                    format!("{}%", (val.clamp(0.0, 1.0) * 100.0).round() as u8)
+                                };
+                                let pg = text::line(ui, readout, head_style, s.primary, 52.0);
+                                ui.painter().galley(
+                                    pos2(hr.right() - pg.size().x, hr.center().y - pg.size().y * 0.5),
+                                    pg,
+                                    s.primary,
+                                );
+
                                 let tick_style = TypeRole::LabelSmall.style();
-                                let (tr, _) = ui.allocate_exact_size(vec2(inner_w, tick_style.line_height + 2.0), Sense::hover());
+                                let (tr, _) = ui.allocate_exact_size(vec2(inner_w, tick_style.line_height), Sense::hover());
                                 let track_left = slider_r.left() + SLIDER_HANDLE_INSET;
                                 let track_w = (slider_r.width() - SLIDER_HANDLE_INSET * 2.0).max(1.0);
                                 for (tick, lbl) in karaoke_ui::VOCAL_TICKS
@@ -858,85 +722,59 @@ impl KaraokeSheet {
                                     ui.painter().galley(pos2(gx, tr.top()), g, col);
                                 }
 
-                                ui.add_space(12.0);
+                                ui.add_space(8.0);
                                 let (div, _) = ui.allocate_exact_size(vec2(inner_w, 1.0), Sense::hover());
-                                ui.painter().rect_filled(div, 0.0, s.outline_variant.gamma_multiply(0.35));
-                                ui.add_space(12.0);
+                                ui.painter().rect_filled(div, 0.0, s.outline_variant.gamma_multiply(0.45));
+                                ui.add_space(6.0);
 
-                                // Styled «Чисто вокал» toggle row with On/Off pill.
-                                let (solo_r, _) = ui.allocate_exact_size(vec2(inner_w, 52.0), Sense::hover());
-                                let solo_resp = ui.interact(solo_r, sheet.with("solo"), Sense::click());
-                                let solo_fill = if state.karaoke.solo_vocal {
-                                    s.secondary_container
-                                } else {
-                                    s.surface_container_high
-                                };
-                                let solo_ink = if state.karaoke.solo_vocal {
-                                    s.on_secondary_container
-                                } else {
-                                    s.on_surface
-                                };
-                                let solo_bg = if solo_resp.is_pointer_button_down_on() {
-                                    solo_fill.lerp_to_gamma(solo_ink, 0.10)
-                                } else {
-                                    solo_fill
-                                };
-                                paint::container(ui.painter(), solo_r, Radii::all(16.0), solo_bg, Stroke::NONE);
-                                karaoke_ui::paint_solo_vocal_glyph(
-                                    ui.painter(),
-                                    Rect::from_center_size(pos2(solo_r.left() + 24.0, solo_r.center().y), vec2(22.0, 22.0)),
-                                    solo_ink,
-                                    state.karaoke.solo_vocal,
+                                let (solo_row, _) = ui.allocate_exact_size(vec2(inner_w, 40.0), Sense::hover());
+                                let solo_hit = solo_row.expand2(vec2(0.0, 4.0));
+                                let solo_resp = ui.interact(solo_hit, sheet.with("solo"), Sense::click());
+                                if solo_resp.is_pointer_button_down_on() {
+                                    paint::container(
+                                        ui.painter(),
+                                        solo_hit.expand2(vec2(6.0, 0.0)),
+                                        Radii::all(12.0),
+                                        s.on_surface.gamma_multiply(0.08),
+                                        Stroke::NONE,
+                                    );
+                                }
+                                let solo = state.karaoke.solo_vocal;
+                                let icon_col = if solo { s.primary } else { s.on_surface_variant };
+                                let icon_r = Rect::from_center_size(
+                                    pos2(solo_row.left() + 10.0, solo_row.center().y),
+                                    vec2(20.0, 20.0),
                                 );
-                                let badge_lbl = match (loc, state.karaoke.solo_vocal) {
-                                    (Locale::Ru, true) => "Вкл",
-                                    (Locale::Ru, false) => "Выкл",
-                                    (Locale::En, true) => "On",
-                                    (Locale::En, false) => "Off",
-                                };
-                                let badge_fill = if state.karaoke.solo_vocal {
-                                    s.primary
-                                } else {
-                                    s.surface_container_highest
-                                };
-                                let badge_ink = if state.karaoke.solo_vocal {
-                                    s.on_primary
-                                } else {
-                                    s.on_surface_variant
-                                };
-                                let bg_g = text::line(ui, badge_lbl, TypeRole::LabelMedium.emphasized(), badge_ink, 56.0);
-                                let bw = (bg_g.size().x + 20.0).max(46.0);
-                                let br = Rect::from_min_size(
-                                    pos2(solo_r.right() - 12.0 - bw, solo_r.center().y - 13.0),
-                                    vec2(bw, 26.0),
-                                );
-                                paint::container(ui.painter(), br, Radii::all(13.0), badge_fill, Stroke::NONE);
-                                ui.painter().galley(
-                                    pos2(br.center().x - bg_g.size().x * 0.5, br.center().y - bg_g.size().y * 0.5),
-                                    bg_g,
-                                    badge_ink,
-                                );
-                                let ls = TypeRole::BodyLarge.emphasized();
+                                karaoke_ui::paint_solo_vocal_glyph(ui.painter(), icon_r, icon_col, solo);
+                                let label_x = icon_r.right() + 10.0;
+                                let label_w = (solo_row.right() - 62.0 - label_x).max(40.0);
+                                let solo_style = TypeRole::BodyLarge.emphasized();
                                 text::paint_line(
                                     ui,
-                                    pos2(solo_r.left() + 46.0, solo_r.center().y - ls.line_height * 0.5),
+                                    pos2(label_x, solo_row.center().y - solo_style.line_height * 0.5),
                                     kstr.solo_vocal,
-                                    ls,
-                                    solo_ink,
-                                    (br.left() - solo_r.left() - 56.0).max(40.0),
+                                    solo_style,
+                                    s.on_surface,
+                                    label_w,
                                 );
-                                if !suppress_clicks && solo_resp.clicked() {
-                                    out.push(Command::KaraokeSetSolo(!state.karaoke.solo_vocal));
+                                let mut next_solo = solo;
+                                let sw = Rect::from_min_size(
+                                    pos2(solo_row.right() - 52.0, solo_row.center().y - 16.0),
+                                    vec2(52.0, 32.0),
+                                );
+                                crate::parts::put(
+                                    ui,
+                                    sw,
+                                    Switch::new(&mut next_solo).id_salt(sheet.with("solo-sw")),
+                                );
+                                if !suppress_clicks && (next_solo != solo || solo_resp.clicked()) {
+                                    out.push(Command::KaraokeSetSolo(!solo));
                                 }
                             });
 
-                            ui.add_space(14.0);
+                            ui.add_space(10.0);
 
-                            // 2) Scope section (connected 22/6dp MD3E segmented buttons).
-                            let sec_style = TypeRole::TitleSmall.emphasized();
-                            let (sr, _) = ui.allocate_exact_size(vec2(w, sec_style.line_height + 6.0), Sense::hover());
-                            text::paint_line(ui, pos2(sr.left() + 4.0, sr.top()), kstr.scope_label, sec_style, s.primary, w - 8.0);
-                            let (seg, _) = ui.allocate_exact_size(vec2(w, 50.0), Sense::hover());
+                            let (seg, _) = ui.allocate_exact_size(vec2(w, 48.0), Sense::hover());
                             let gap = 3.0;
                             let half = (seg.width() - gap) * 0.5;
                             for (i, label) in [kstr.scope_session, kstr.scope_single].into_iter().enumerate() {
@@ -959,7 +797,7 @@ impl KaraokeSheet {
                                 } else {
                                     fill
                                 };
-                                paint::container(ui.painter(), r, radii, bg, Stroke::NONE);
+                                paint::container(ui.painter(), r.shrink2(vec2(0.0, 2.0)), radii, bg, Stroke::NONE);
                                 let g = text::line(ui, label, TypeRole::LabelLarge.emphasized(), ink, r.width() - 16.0);
                                 ui.painter().galley(
                                     pos2(r.center().x - g.size().x * 0.5, r.center().y - g.size().y * 0.5),
@@ -975,87 +813,76 @@ impl KaraokeSheet {
                                 }
                             }
 
-                            ui.add_space(14.0);
-
-                            // 3) Passive source & model card with leading icon and Ready badge.
-                            let (src_icon, source_text) = match &state.karaoke.source {
-                                Some(KaraokeSource::MeshPeer { name }) => (
-                                    Icon::Computer,
-                                    KaraokeStrings::from_peer_in(loc, name, state.karaoke.active_bytes),
-                                ),
-                                _ => (
-                                    Icon::DownloadDone,
-                                    KaraokeStrings::offline_cache_in(loc, state.karaoke.active_bytes),
-                                ),
+                            ui.add_space(8.0);
+                            let source = match &state.karaoke.source {
+                                Some(KaraokeSource::MeshPeer { name }) => {
+                                    KaraokeStrings::from_peer_in(loc, name, state.karaoke.active_bytes)
+                                }
+                                _ => KaraokeStrings::offline_cache_in(loc, state.karaoke.active_bytes),
                             };
                             let model = match state.karaoke.phase {
-                                KaraokePhase::Ready { model, .. } | KaraokePhase::Separating { model, .. } => {
-                                    model_label(model, loc)
-                                }
+                                KaraokePhase::Ready { model, .. } => model_label(model, loc),
                                 _ => kstr.model_auto,
                             };
-                            surface_card(ui, w, s.surface_container_high, |ui| {
-                                let inner_w = ui.available_width();
-                                let (row_r, _) = ui.allocate_exact_size(vec2(inner_w, 42.0), Sense::hover());
-                                let ic = Rect::from_min_size(pos2(row_r.left(), row_r.center().y - 18.0), vec2(36.0, 36.0));
-                                paint::container(ui.painter(), ic, Radii::all(18.0), s.secondary_container, Stroke::NONE);
-                                src_icon
-                                    .widget(true, s.on_secondary_container, 20.0)
-                                    .paint_at(ui, Rect::from_center_size(ic.center(), vec2(20.0, 20.0)));
+                            let caption = text::centred(
+                                ui, format!("{model} · {source}"), TypeRole::BodySmall.style(),
+                                s.on_surface_variant, w, usize::MAX,
+                            );
+                            let (row, _) = ui.allocate_exact_size(vec2(w, caption.size().y), Sense::hover());
+                            ui.painter().galley(row.center_top(), caption, s.on_surface_variant);
+                        }
 
-                                let ready_g = text::line(
-                                    ui,
-                                    kstr.ready_short,
-                                    TypeRole::LabelMedium.emphasized(),
-                                    s.on_secondary_container,
-                                    76.0,
-                                );
-                                let badge_w = ready_g.size().x + 18.0;
-                                let badge_r = Rect::from_min_size(
-                                    pos2(row_r.right() - badge_w, row_r.center().y - 12.0),
-                                    vec2(badge_w, 24.0),
-                                );
-                                paint::container(ui.painter(), badge_r, Radii::all(12.0), s.secondary_container, Stroke::NONE);
-                                ui.painter().galley(
-                                    pos2(badge_r.center().x - ready_g.size().x * 0.5, badge_r.center().y - ready_g.size().y * 0.5),
-                                    ready_g,
-                                    s.on_secondary_container,
-                                );
-
-                                let text_x = ic.right() + 12.0;
-                                let text_w = (badge_r.left() - text_x - 10.0).max(48.0);
-                                let ms = TypeRole::BodyMedium.emphasized();
-                                let ss = TypeRole::BodySmall.style();
-                                text::paint_line(ui, pos2(text_x, row_r.top() + 2.0), model, ms, s.on_surface, text_w);
-                                text::paint_line(
-                                    ui,
-                                    pos2(text_x, row_r.top() + ms.line_height + 4.0),
-                                    source_text,
-                                    ss,
-                                    s.on_surface_variant,
-                                    text_w,
-                                );
-                            });
-
+                        if is_offline || is_error {
                             ui.add_space(16.0);
+                            let (row, _) = ui.allocate_exact_size(vec2(w, 48.0), Sense::hover());
+                            let split = (w - 8.0) * if is_offline { 0.43 } else { 0.5 };
+                            let retry = Rect::from_min_size(row.min, vec2(split, row.height()));
+                            let other = Rect::from_min_max(pos2(retry.right() + 8.0, row.top()), row.max);
+                            if action_button(ui, retry, kstr.retry, s.primary, s.on_primary, sheet.with("retry"), suppress_clicks) {
+                                out.push(Command::KaraokeRetryCurrent);
+                            }
+                            if is_offline {
+                                if action_button(
+                                    ui, other, kstr.open_mesh, s.secondary_container, s.on_secondary_container,
+                                    sheet.with("mesh"), suppress_clicks,
+                                ) {
+                                    action = KaraokeSheetAction::OpenMesh;
+                                    close_now = true;
+                                }
+                            } else {
+                                let off = match loc {
+                                    Locale::Ru => "Выключить",
+                                    Locale::En => "Turn off",
+                                };
+                                if action_button(
+                                    ui, other, off, s.surface_container_high, s.on_surface, sheet.with("off"), suppress_clicks,
+                                ) {
+                                    out.push(Command::KaraokeOff);
+                                    close_now = true;
+                                }
+                            }
+                        }
 
-                            // 4) Close Karaoke pill button.
-                            let (btn_r, _) = ui.allocate_exact_size(vec2(w, 52.0), Sense::hover());
+                        if ready || (is_offline && active) || is_preparing {
+                            ui.add_space(if is_preparing { 16.0 } else { 10.0 });
+                            let (label, id) = if is_preparing {
+                                (match loc {
+                                    Locale::Ru => "Отмена",
+                                    Locale::En => "Cancel",
+                                }, "cancel")
+                            } else {
+                                (kstr.turn_off, "off")
+                            };
+                            let (btn, _) = ui.allocate_exact_size(vec2(w, 48.0), Sense::hover());
                             if action_button(
-                                ui,
-                                btn_r,
-                                kstr.close_karaoke,
-                                s.error_container,
-                                s.on_error_container,
-                                sheet.with("off"),
-                                suppress_clicks,
+                                ui, btn, label, s.surface_container_high, s.on_surface, sheet.with(id), suppress_clicks,
                             ) {
                                 out.push(Command::KaraokeOff);
                                 close_now = true;
                             }
                         }
 
-                        ui.add_space(20.0 + bottom_inset);
+                        ui.add_space(8.0 + bottom_inset);
                     });
 
                 let pin_watching = self.drag.is_some_and(|d| !d.active)
@@ -1078,20 +905,28 @@ fn surface_card(ui: &mut Ui, width: f32, fill: Color32, add_contents: impl FnOnc
     egui::Frame::NONE
         .fill(fill)
         .corner_radius(egui::CornerRadius::same(20))
-        .inner_margin(egui::Margin::same(16))
+        .inner_margin(egui::Margin::same(14))
         .show(ui, |ui| {
-            ui.set_width((width - 32.0).max(120.0));
+            ui.set_width((width - 28.0).max(120.0));
             ui.spacing_mut().item_spacing.y = 0.0;
             add_contents(ui);
         });
 }
 
+fn wrap_galley(
+    ctx: &Context,
+    text: String,
+    style: nikgob_md3e::TypeStyle,
+    color: Color32,
+    max_width: f32,
+) -> std::sync::Arc<egui::Galley> {
+    let mut job = egui::text::LayoutJob::single_section(text, style.text_format(color));
+    job.wrap = egui::text::TextWrapping { max_width: max_width.max(1.0), ..Default::default() };
+    ctx.fonts_mut(|f| f.layout_job(job))
+}
+
 fn wrapped_text(ui: &mut Ui, text_str: &str, style: nikgob_md3e::TypeStyle, color: Color32) {
-    let mut rt = RichText::new(text_str).font(style.font_id()).color(color);
-    if style.tracking != 0.0 {
-        rt = rt.extra_letter_spacing(style.tracking);
-    }
-    ui.add(egui::Label::new(rt).wrap().selectable(false));
+    ui.add(egui::Label::new(style.rich_para(text_str, color)).wrap().selectable(false));
 }
 
 fn action_button(
@@ -1187,46 +1022,121 @@ mod tests {
     }
 
     #[test]
-    fn renders_all_states_on_phone_canvas() {
-        let phases = [
-            KaraokePhase::Ready { model: StemModelUsed::RoFormer, fallback: None },
-            KaraokePhase::Separating { progress: 0.46, model: StemModelUsed::RoFormer },
-            KaraokePhase::NeedsPeer,
-            KaraokePhase::Error("failed".to_owned()),
-        ];
-        for phase in phases {
-            let ctx = context();
-            let mut sheet = KaraokeSheet::default();
-            sheet.open();
-            sheet.reveal.hold(1.0, 1.0);
-            let state = state(phase);
-            frame(&ctx, Vec::new(), |ui| {
-                let _ = sheet.show(ui.ctx(), &state, 0.0, &mut Vec::new());
-            });
+    fn compact_sheet_fits_both_phone_sizes_without_elision() {
+        use nikgob_view::LangPref;
+        let id = Id::new("phone-karaoke-sheet");
+        let inset = 24.0;
+        for size in [vec2(360.0, 800.0), vec2(392.0, 852.0)] {
+            let screen = Rect::from_min_size(Pos2::ZERO, size);
+            for lang in [LangPref::Ru, LangPref::En] {
+                let ctx = context();
+                nikgob_md3e::components::sheet::set_bottom_inset(&ctx, inset);
+                for (phase, height, last) in [
+                    (KaraokePhase::Ready { model: StemModelUsed::KimVocal2, fallback: None }, 400.0, "off"),
+                    (KaraokePhase::Ready { model: StemModelUsed::RoFormer, fallback: None }, 400.0, "off"),
+                    (KaraokePhase::Separating { progress: 0.46, model: StemModelUsed::RoFormer }, 320.0, "cancel"),
+                    (KaraokePhase::DownloadingModel { progress: 0.5 }, 320.0, "cancel"),
+                    (KaraokePhase::WaitingBuffer, 320.0, "cancel"),
+                    (KaraokePhase::NeedsPeer, 402.0, "off"),
+                    (KaraokePhase::NeedsPeer, 356.0, "mesh"),
+                    (KaraokePhase::Error(karaoke_in(lang.resolve_system()).err_offline_models.into()), 284.0, "off"),
+                    (KaraokePhase::Unavailable, 284.0, "off"),
+                ] {
+                    let mut sheet = KaraokeSheet::default();
+                    sheet.open();
+                    sheet.reveal.hold(1.0, 1.0);
+                    let mut st = state(phase);
+                    st.prefs.language = lang;
+                    st.karaoke.active = last != "mesh";
+                    st.karaoke.scope = KaraokeScope::Session;
+                    st.karaoke.active_bytes = 9 << 20;
+                    st.karaoke.cache_entries = 4;
+                    st.karaoke.cache_bytes = 36 << 20;
+                    st.karaoke.peer_name = Some("Desktop".into());
+                    if matches!(st.karaoke.phase, KaraokePhase::Ready { model: StemModelUsed::KimVocal2, .. }) {
+                        st.karaoke.next = KaraokeNext::Ready;
+                        st.karaoke.source = Some(KaraokeSource::MeshPeer { name: "Desktop".into() });
+                    } else {
+                        st.karaoke.next = KaraokeNext::Preparing;
+                        st.karaoke.saved = true;
+                        st.karaoke.solo_vocal = true;
+                    }
+                    let mut render = || ctx.run_ui(RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                        sheet.show(ui.ctx(), &st, 0.0, &mut Vec::new());
+                    });
+                    let _ = render();
+                    let output = render();
+                    let top = ctx.read_response(id.with("bg")).unwrap().rect.top();
+                    let actual = screen.bottom() - top - inset;
+                    if matches!(st.karaoke.phase, KaraokePhase::Error(_) | KaraokePhase::Unavailable) {
+                        assert!((216.0..=height).contains(&actual), "{:?}: {actual}", st.karaoke.phase);
+                    } else {
+                        assert_eq!(actual, height);
+                    }
+                    let hit = |key| {
+                        let r = ctx.read_response(id.with(key)).unwrap().rect;
+                        assert!(r.width() >= 48.0 && r.height() >= 48.0, "{key} {r:?}");
+                        r
+                    };
+                    hit("header-mic");
+                    hit("close");
+                    let bottom = hit(last).bottom();
+                    assert!(bottom + 8.0 <= screen.bottom() - inset, "{:?} {size:?} {lang:?}", st.karaoke.phase);
+                    if matches!(st.karaoke.phase, KaraokePhase::NeedsPeer) {
+                        assert_eq!(hit("mesh").left() - hit("retry").right(), 8.0);
+                    }
+                    if matches!(st.karaoke.phase, KaraokePhase::Ready { .. }) {
+                        assert!(actual <= 410.0);
+                        assert_eq!(sheet.slider_rect, Some(hit("slider")));
+                        hit("solo");
+                        assert!(ctx.read_response(id.with("save")).is_none(), "save button should be absent");
+                        for i in 0..2usize {
+                            assert!(ctx.read_response(id.with(("scope", i))).unwrap().rect.height() >= 48.0);
+                        }
+                    }
+                    for shape in &output.shapes {
+                        if let egui::Shape::Text(t) = &shape.shape {
+                            assert!(!t.galley.elided, "truncated {:?} at {size:?}", t.galley.text());
+                            assert!(
+                                shape.clip_rect.contains_rect(t.visual_bounding_rect()),
+                                "clipped {:?} at {size:?}", t.galley.text(),
+                            );
+                        }
+                    }
+                }
+            }
         }
     }
 
     #[test]
     fn active_sheet_off_button_emits_off_command() {
-        let ctx = context();
-        let mut sheet = KaraokeSheet::default();
-        sheet.open();
-        sheet.reveal.hold(1.0, 1.0);
-        let state = state(KaraokePhase::Ready { model: StemModelUsed::RoFormer, fallback: None });
-        let mut out = Vec::new();
-        frame(&ctx, Vec::new(), |ui| {
-            let _ = sheet.show(ui.ctx(), &state, 0.0, &mut out);
-        });
-        let pos = widget_center(&ctx, Id::new("phone-karaoke-sheet").with("off"));
-        click_at(&ctx, pos, |ui| {
-            let _ = sheet.show(ui.ctx(), &state, 0.0, &mut out);
-        });
-        assert!(out.contains(&Command::KaraokeOff), "expected KaraokeOff in {out:?}");
-        assert!(!sheet.is_open());
+        for (phase, id) in [
+            (KaraokePhase::Ready { model: StemModelUsed::RoFormer, fallback: None }, "off"),
+            (KaraokePhase::WaitingBuffer, "cancel"),
+            (KaraokePhase::NeedsPeer, "off"),
+            (KaraokePhase::Error("failed".into()), "off"),
+            (KaraokePhase::Unavailable, "off"),
+        ] {
+            let ctx = context();
+            let mut sheet = KaraokeSheet::default();
+            sheet.open();
+            sheet.reveal.hold(1.0, 1.0);
+            let state = state(phase);
+            let mut out = Vec::new();
+            frame(&ctx, Vec::new(), |ui| {
+                let _ = sheet.show(ui.ctx(), &state, 0.0, &mut out);
+            });
+            let pos = widget_center(&ctx, Id::new("phone-karaoke-sheet").with(id));
+            click_at(&ctx, pos, |ui| {
+                let _ = sheet.show(ui.ctx(), &state, 0.0, &mut out);
+            });
+            assert_eq!(out, [Command::KaraokeOff]);
+            assert!(!sheet.is_open());
+        }
     }
 
     #[test]
-    fn active_sheet_save_and_solo_emit_real_commands() {
+    fn active_sheet_solo_and_scope_emit_real_commands() {
         let ctx = context();
         let mut sheet = KaraokeSheet::default();
         sheet.open();
@@ -1234,17 +1144,19 @@ mod tests {
         let state = state(KaraokePhase::Ready { model: StemModelUsed::RoFormer, fallback: None });
         let mut out = Vec::new();
         frame(&ctx, Vec::new(), |ui| {
-            let _ = sheet.show(ui.ctx(), &state, 0.0, &mut out);
-        });
-        let save_pos = widget_center(&ctx, Id::new("phone-karaoke-sheet").with("header-save"));
-        click_at(&ctx, save_pos, |ui| {
             let _ = sheet.show(ui.ctx(), &state, 0.0, &mut out);
         });
         let solo_pos = widget_center(&ctx, Id::new("phone-karaoke-sheet").with("solo"));
         click_at(&ctx, solo_pos, |ui| {
             let _ = sheet.show(ui.ctx(), &state, 0.0, &mut out);
         });
-        assert!(out.contains(&Command::KaraokeSetSaved(true)), "expected KaraokeSetSaved(true) in {out:?}");
+        for (i, scope) in [KaraokeScope::Session, KaraokeScope::SingleTrack].into_iter().enumerate() {
+            let pos = widget_center(&ctx, Id::new("phone-karaoke-sheet").with(("scope", i)));
+            click_at(&ctx, pos, |ui| {
+                let _ = sheet.show(ui.ctx(), &state, 0.0, &mut out);
+            });
+            assert_eq!(out.last(), Some(&Command::KaraokeSetScope(scope)));
+        }
         assert!(out.contains(&Command::KaraokeSetSolo(true)), "expected KaraokeSetSolo(true) in {out:?}");
     }
 
@@ -1271,33 +1183,47 @@ mod tests {
     }
 
     #[test]
-    fn lyrics_pill_more_button_opens_sheet_and_mic_toggles_vocals() {
-        let ctx = context();
-        let mut state = state(KaraokePhase::Ready { model: StemModelUsed::RoFormer, fallback: None });
-        let rect = Rect::from_min_size(pos2(12.0, 44.0), vec2(368.0, 42.0));
-        let mut out = Vec::new();
-        let mut opened = false;
-        let more_pos = pos2(rect.right() - 21.0, rect.center().y);
-        click_at(&ctx, more_pos, |ui| {
-            if show_lyrics_pill(ui, rect, &state, &mut out) {
-                opened = true;
-            }
-        });
-        assert!(opened, "tapping more icon on lyrics pill should open KaraokeSheet");
+    fn bottom_button_renders_all_phases_with_48dp_hitbox_and_opens_sheet() {
+        let phases = [
+            KaraokePhase::Ready { model: StemModelUsed::KimVocal2, fallback: None },
+            KaraokePhase::Separating { progress: 0.64, model: StemModelUsed::RoFormer },
+            KaraokePhase::NeedsPeer,
+            KaraokePhase::Error("failed".into()),
+        ];
+        let rect = Rect::from_min_size(pos2(276.0, 770.0), vec2(40.0, 40.0));
+        for phase in phases {
+            let ctx = context();
+            let st = state(phase);
+            let id = Id::new("test-karaoke-bottom-btn");
+            let mut opened = false;
+            click_at(&ctx, rect.center(), |ui| {
+                if show_bottom_button(ui, rect, id, &st, true) {
+                    opened = true;
+                }
+            });
+            assert!(opened, "tapping bottom karaoke button must open KaraokeSheet");
+            let hit = ctx.read_response(id).expect("button response").rect;
+            assert!(hit.width() >= 48.0 && hit.height() >= 48.0, "expected >=48dp hitbox, got {hit:?}");
+        }
+    }
 
-        out.clear();
-        opened = false;
-        state.karaoke.vocal_level = 0.2;
-        let mic_pos = pos2(rect.left() + 21.0, rect.center().y);
-        click_at(&ctx, mic_pos, |ui| {
-            if show_lyrics_pill(ui, rect, &state, &mut out) {
-                opened = true;
-            }
-        });
-        assert!(!opened, "tapping mic on ready pill should toggle vocal mute, not open sheet");
-        assert!(
-            out.iter().any(|c| matches!(c, Command::KaraokeSetVocal(v) if *v <= 0.01 || *v >= 0.99)),
-            "expected vocal mute/restore command in {out:?}"
-        );
+    #[test]
+    fn offline_and_error_sheets_emit_retry_command() {
+        for phase in [KaraokePhase::NeedsPeer, KaraokePhase::Error("failed".into()), KaraokePhase::Unavailable] {
+            let ctx = context();
+            let mut sheet = KaraokeSheet::default();
+            sheet.open();
+            sheet.reveal.hold(1.0, 1.0);
+            let st = state(phase);
+            let mut out = Vec::new();
+            frame(&ctx, Vec::new(), |ui| {
+                let _ = sheet.show(ui.ctx(), &st, 0.0, &mut out);
+            });
+            let pos = widget_center(&ctx, Id::new("phone-karaoke-sheet").with("retry"));
+            click_at(&ctx, pos, |ui| {
+                let _ = sheet.show(ui.ctx(), &st, 0.0, &mut out);
+            });
+            assert!(out.contains(&Command::KaraokeRetryCurrent), "expected retry in {out:?} for {:?} at {pos:?}", st.karaoke.phase);
+        }
     }
 }

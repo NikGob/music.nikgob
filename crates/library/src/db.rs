@@ -680,6 +680,101 @@ impl Library {
         Ok(())
     }
 
+    /// Returns `(total_bytes, reclaimable_bytes)` for the on-disk SQLite
+    /// database files (`library.sqlite`, `-wal`, `-shm`). `reclaimable_bytes`
+    /// estimates `-wal` plus unused freelist pages (`freelist_count * page_size`).
+    /// Returns `(0, 0)` for in-memory databases.
+    pub fn db_disk_usage(&self) -> (u64, u64) {
+        let Some(path) = self.inner.path.as_deref() else {
+            return (0, 0);
+        };
+        let main_len = std::fs::metadata(path).map_or(0, |m| m.len());
+        let wal_path = {
+            let mut s = path.as_os_str().to_os_string();
+            s.push("-wal");
+            std::path::PathBuf::from(s)
+        };
+        let shm_path = {
+            let mut s = path.as_os_str().to_os_string();
+            s.push("-shm");
+            std::path::PathBuf::from(s)
+        };
+        let wal_len = std::fs::metadata(&wal_path).map_or(0, |m| m.len());
+        let shm_len = std::fs::metadata(&shm_path).map_or(0, |m| m.len());
+        let total = main_len.saturating_add(wal_len).saturating_add(shm_len);
+
+        let freelist_bytes = self
+            .read(|c| {
+                let page_size: i64 = c.query_row("PRAGMA page_size", [], |r| r.get(0))?;
+                let freelist: i64 = c.query_row("PRAGMA freelist_count", [], |r| r.get(0))?;
+                Ok((page_size.max(0) as u64).saturating_mul(freelist.max(0) as u64))
+            })
+            .unwrap_or(0);
+        // Only count WAL as reclaimable once it grows past a tiny active tail
+        // so normal idle operation doesn't suggest optimization for a few KB.
+        let wal_reclaim = if wal_len >= 256 * 1024 { wal_len } else { 0 };
+        let free_reclaim = if freelist_bytes >= 256 * 1024 { freelist_bytes } else { 0 };
+        (total, wal_reclaim.saturating_add(free_reclaim))
+    }
+
+    /// Reclaims disposable SQLite storage safely without stalling writers:
+    /// prunes expired ephemeral `cache.*` meta rows, runs incremental vacuum
+    /// and `PRAGMA optimize` BEFORE checkpointing (so relocated freelist pages
+    /// are flushed and `-wal` is actually truncated), runs a nonblocking passive
+    /// WAL checkpoint followed by a short bounded (`250 ms`) truncate attempt,
+    /// and releases idle SQLite page-cache memory without re-growing `-wal`.
+    /// Returns `(freed_bytes, partial)` where `partial` is `true` if a reader
+    /// held the WAL busy during truncation.
+    pub fn optimize_storage(&self) -> Result<(u64, bool)> {
+        let before = self.db_disk_usage().0;
+        let mut partial = false;
+        if let Err(e) = self.prune_ephemeral_cache(14 * 86_400_000, 64) {
+            log::warn!("db: prune_ephemeral_cache failed during optimize: {e}");
+            partial = true;
+        }
+        {
+            let conn = lock(&self.inner.writer);
+            // Vacuum and optimize BEFORE checkpointing so WAL truncation
+            // flushes the relocated pages and shrinks both `library.sqlite`
+            // and `-wal` in one pass.
+            conn.execute_batch("PRAGMA incremental_vacuum(1000); PRAGMA optimize;")?;
+            let passive_busy: i64 = conn
+                .query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |r| r.get(0))
+                .unwrap_or(1);
+            // Briefly lower busy_timeout so TRUNCATE never stalls runtime
+            // writes for the default 5-second timeout when a reader is active.
+            let _ = conn.busy_timeout(std::time::Duration::from_millis(250));
+            let trunc = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?))
+            });
+            let _ = conn.busy_timeout(std::time::Duration::from_millis(5000));
+            match trunc {
+                Ok((busy, log_pages, checkpointed)) => {
+                    if busy != 0 || (log_pages > 0 && checkpointed < log_pages) {
+                        partial = true;
+                    }
+                }
+                Err(e) => {
+                    log::warn!("db: wal_checkpoint(TRUNCATE) failed: {e}");
+                    if passive_busy != 0 {
+                        return Err(e.into());
+                    }
+                    partial = true;
+                }
+            }
+            let _ = conn.execute_batch("PRAGMA shrink_memory;");
+        }
+        *lock(&self.inner.listening) = None;
+        if let Some(pool) = &self.inner.readers {
+            let conns = lock(&pool.conns);
+            for conn in conns.iter() {
+                let _ = conn.execute_batch("PRAGMA shrink_memory;");
+            }
+        }
+        let after = self.db_disk_usage().0;
+        Ok((before.saturating_sub(after), partial))
+    }
+
     /// Releases idle SQLite page-cache memory across the writer and every
     /// currently idle pooled reader connection (`PRAGMA shrink_memory`),
     /// reclaims a small slice of freelist pages, and clears cached listening

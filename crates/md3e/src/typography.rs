@@ -13,13 +13,14 @@
 //! display text is not optically adjusted.
 
 use std::borrow::Cow;
+use std::ops::Range;
 use std::sync::Arc;
 
 use egui::{
     Align, Color32, FontData, FontDefinitions, FontFamily, FontId, RichText, TextFormat,
     WidgetText,
-    epaint::text::VariationCoords,
-    text::LayoutJob,
+    epaint::text::{Glyph, Row, UnicodeSegmentation as _, VariationCoords},
+    text::{LayoutJob, TextWrapping},
 };
 
 /// Roboto Flex variable font (SIL OFL, see `assets/fonts/OFL.txt`).
@@ -305,9 +306,12 @@ impl TypeStyle {
     /// paragraphs use [`Self::text_format`] / [`Self::rich_para`].
     pub fn job(&self, text: impl Into<String>, color: Color32) -> LayoutJob {
         let raw = text.into();
-        let visual = bidi_visual_runs(&raw).into_owned();
+        self.line_job(bidi_visual_runs(&raw).into_owned(), color)
+    }
+
+    fn line_job(&self, text: String, color: Color32) -> LayoutJob {
         let mut job = LayoutJob::single_section(
-            visual,
+            text,
             TextFormat {
                 line_height: None,
                 valign: Align::Center,
@@ -422,20 +426,274 @@ fn sync_kept_pass(ctx: &egui::Context, k: &mut Kept, pass: u64) -> f64 {
     k.now
 }
 
-/// `painter.layout_job(job)`, from the galleys kept across frames when the
-/// same job was laid out lately (the same galley egui would make).
-pub fn layout(painter: &egui::Painter, job: LayoutJob) -> Arc<egui::Galley> {
-    use std::hash::{Hash, Hasher};
+/// Keep each glyph's mesh adjacent to it in logical order. TextEdit colors a
+/// selection by slicing between the first vertices of its two logical ends.
+fn pack_logical_glyphs(row: &Row, body_len: usize) -> Row {
+    let mut out = row.clone();
+    let glyphs = &row.glyphs;
+    if glyphs[..body_len].is_sorted_by_key(|g| g.cluster) {
+        return out;
+    }
+    let visuals = &mut out.visuals;
+    let range = visuals.glyph_vertex_range.clone();
+    let mesh = &mut visuals.mesh;
+    let vertices = &row.visuals.mesh.vertices;
+    let first_index = visuals.glyph_index_start;
+    let indices = &row.visuals.mesh.indices;
+
+    // Spaces and invisible continuations own empty slices and may share
+    // their next vertex. Keep the synthetic ellipsis last even on a tie.
+    let mut order: Vec<_> = (0..glyphs.len()).collect();
+    order[..body_len].sort_unstable_by_key(|&i| (glyphs[i].cluster, i));
+    let mut dst = range.start;
+    let mut index = first_index;
+    for (glyph, i) in out.glyphs.iter_mut().zip(order) {
+        let old = glyphs[i];
+        *glyph = old;
+        glyph.first_vertex = dst as u32;
+        let src = old.first_vertex as usize;
+        let end = glyphs.get(i + 1).map_or(range.end, |g| g.first_vertex as usize);
+        let count = end - src;
+        mesh.vertices[dst..dst + count].copy_from_slice(&vertices[src..end]);
+        let start = first_index + (src - range.start) / 4 * 6;
+        for &v in &indices[start..start + count / 4 * 6] {
+            mesh.indices[index] = glyph.first_vertex + (v - old.first_vertex);
+            index += 1;
+        }
+        dst += count;
+    }
+    debug_assert_eq!(dst, range.end);
+    debug_assert_eq!(index, first_index + range.len() / 4 * 6);
+    out
+}
+
+struct Cluster {
+    byte: usize,
+    glyphs: Range<usize>,
+}
+
+/// A shaping cluster may contain multiple drawn glyphs, or a ligature
+/// followed by invisible placeholders with their own source byte offsets.
+fn logical_clusters(glyphs: &[Glyph]) -> Vec<Cluster> {
+    let mut clusters = Vec::with_capacity(glyphs.len());
+    let mut start = 0;
+    for group in glyphs.chunk_by(|a, b| {
+        a.cluster == b.cluster || (b.advance_width == 0.0 && b.uv_rect.is_nothing())
+    }) {
+        let end = start + group.len();
+        clusters.push(Cluster { byte: group[0].cluster as usize, glyphs: start..end });
+        start = end;
+    }
+    clusters
+}
+
+/// Runs from the Unicode bidi algorithm cover disjoint byte ranges. Select
+/// whole clusters by their first byte, even when a mark crosses a run boundary.
+fn reorder_row(
+    row: &mut Row,
+    job: &LayoutJob,
+    bidi: &unicode_bidi::BidiInfo<'_>,
+    para: &unicode_bidi::ParagraphInfo,
+    elided: bool,
+    ppp: f32,
+) {
+    let body_len = row.glyphs.len() - usize::from(elided);
+    let clusters = logical_clusters(&row.glyphs[..body_len]);
+    let rtl = para.level.is_rtl();
+    let ellipsis = body_len..row.glyphs.len();
+    let ellipsis_byte = row.glyphs[ellipsis.end - 1].cluster as usize;
+    // The shaper reports the first scalar of the cluster for every mark.
+    // Restore the logical scalars for Row::text without changing the quads.
+    let mut row_end = para.range.start;
+    for (idx, cluster) in clusters.iter().enumerate() {
+        let next_byte = clusters
+            .get(idx + 1)
+            .map_or(para.range.end, |n| n.byte.min(para.range.end));
+        let mut chars = job
+            .text
+            .get(cluster.byte..next_byte.max(cluster.byte))
+            .unwrap_or_default()
+            .chars();
+        row_end = cluster.byte;
+        for glyph in &mut row.glyphs[cluster.glyphs.clone()] {
+            if let Some(ch) = chars.next() {
+                glyph.chr = ch;
+                row_end += ch.len_utf8();
+            }
+        }
+    }
+
+    let mut pen_x = 0.0;
+    let mut first = true;
+    let mut place = |range: Range<usize>, byte: usize, rtl: bool| {
+        if !first {
+            pen_x += job.format_at_byte(byte.into()).extra_letter_spacing;
+        }
+        first = false;
+        let end = row.glyphs.get(range.end).map_or(row.visuals.glyph_vertex_range.end, |g| g.first_vertex as usize);
+        let glyphs = &mut row.glyphs[range];
+        let start = glyphs[0].first_vertex as usize;
+        let origin = glyphs.iter().find(|g| g.advance_width > 0.0).unwrap_or(&glyphs[0]);
+        let dx = ((pen_x - origin.pos.x) * ppp).round() / ppp;
+        // Move base and marks together, preserving the shaper's GPOS offsets.
+        for glyph in glyphs {
+            glyph.rtl = rtl;
+            glyph.pos.x += dx;
+            pen_x += glyph.advance_width;
+        }
+        for vertex in &mut row.visuals.mesh.vertices[start..end] {
+            vertex.pos.x += dx;
+        }
+    };
+    if elided && rtl {
+        place(ellipsis.clone(), ellipsis_byte, true);
+    }
+    let start = clusters.first().map_or(para.range.end, |c| c.byte);
+    let last = row_end.min(para.range.end);
+    let end = start + job.text.get(start..last).unwrap_or_default().trim_end_matches(['\r', '\n']).len();
+    if start < end {
+        let (levels, runs) = bidi.visual_runs(para, start..end);
+        for run in runs {
+            let from = clusters.partition_point(|c| c.byte < run.start);
+            let to = clusters.partition_point(|c| c.byte < run.end);
+            if levels[run.start].is_rtl() {
+                for c in clusters[from..to].iter().rev() {
+                    place(c.glyphs.clone(), c.byte, true);
+                }
+            } else {
+                for c in &clusters[from..to] {
+                    place(c.glyphs.clone(), c.byte, false);
+                }
+            }
+        }
+    }
+    let covered = clusters.partition_point(|c| c.byte < end);
+    // A CR or a paragraph separator retained by single-line shaping still
+    // occupies a logical slot, even outside the trimmed bidi range.
+    for c in &clusters[covered..] {
+        place(c.glyphs.clone(), c.byte, rtl);
+    }
+    if elided && !rtl {
+        place(ellipsis, ellipsis_byte, false);
+    }
+    row.size.x = pen_x;
+    row.visuals.mesh_bounds = row.visuals.mesh.calc_bounds();
+}
+
+/// Resolve the visual order of a logically shaped galley, keeping its glyph
+/// and selection indices in source order. The original font cache is shared.
+pub fn reorder_galley_bidi(galley: Arc<egui::Galley>) -> Arc<egui::Galley> {
+    layout_rows(galley, None)
+}
+
+/// With a paragraph box, anchor each row inside it according to the paragraph
+/// level. Otherwise preserve the job's alignment about x = 0.
+fn layout_rows(mut galley: Arc<egui::Galley>, paragraph: Option<(f32, bool)>) -> Arc<egui::Galley> {
+    if galley.rows.is_empty() {
+        return galley;
+    }
+    let job = Arc::clone(&galley.job);
+    let bidi = has_rtl(&job.text).then(|| unicode_bidi::BidiInfo::new(&job.text, None)).filter(|b| b.has_rtl());
+    if bidi.is_none() && !matches!(paragraph, Some((_, true))) {
+        return galley;
+    }
+    let out = Arc::make_mut(&mut galley);
+    let ppp = out.pixels_per_point;
+    let num_rows = out.rows.len();
+    out.rect = egui::Rect::NOTHING;
+    out.mesh_bounds = egui::Rect::NOTHING;
+    for (i, placed) in out.rows.iter_mut().enumerate() {
+        let mut rtl = false;
+        if let Some(bidi) = &bidi && !placed.glyphs.is_empty() {
+            let elided = out.elided && i + 1 == num_rows && job.wrap.overflow_character.is_some();
+            let body_len = placed.glyphs.len() - usize::from(elided);
+            let mut row = pack_logical_glyphs(&placed.row, body_len);
+            let start = row.glyphs[0].cluster as usize;
+            let pi = bidi.paragraphs.partition_point(|p| p.range.end <= start);
+            if let Some(para) = bidi.paragraphs.get(pi) {
+                rtl = para.level.is_rtl();
+                reorder_row(&mut row, &job, bidi, para, elided, ppp);
+            }
+            placed.row = Arc::new(row);
+        }
+        let x = match paragraph {
+            Some((width, center)) => {
+                let free = (width - placed.size.x).max(0.0);
+                if center { free * 0.5 } else if rtl { free } else { 0.0 }
+            }
+            None => -job.halign.to_factor() * placed.size.x,
+        };
+        placed.pos.x = (x * ppp).round() / ppp;
+        out.rect |= placed.rect();
+        out.mesh_bounds |= placed.visuals.mesh_bounds.translate(placed.pos.to_vec2());
+    }
+    galley
+}
+
+/// Single-line TextEdit layout. Preserve trailing spaces as cursor positions.
+pub fn layout_text_edit_bidi(
+    ui: &egui::Ui,
+    text: &dyn egui::TextBuffer,
+    font_id: FontId,
+    color: Color32,
+    wrap_width: f32,
+) -> Arc<egui::Galley> {
+    let mut job = LayoutJob::simple_singleline(text.as_str().to_owned(), font_id, color);
+    job.wrap.max_width = wrap_width;
+    job.keep_trailing_whitespace = true;
+    let galley = ui.fonts_mut(|f| {
+        let format = &mut job.sections[0].format;
+        format.line_height = Some(f.row_height(&format.font_id) + ui.spacing().extra_text_line_spacing);
+        f.layout_job(job)
+    });
+    reorder_galley_bidi(galley)
+}
+
+/// Keep the final, aligned rows so scrolling does not repeat bidi resolution
+/// or copy lyric meshes on every frame.
+pub fn layout_bidi_paragraph(
+    painter: &egui::Painter,
+    text: &str,
+    style: TypeStyle,
+    color: Color32,
+    max_width: f32,
+    center_align: bool,
+) -> Arc<egui::Galley> {
+    let width = max_width.max(1.0);
+    let format = style.text_format(color);
+    let key = egui::util::hash(("paragraph", text, &format, width.to_bits(), center_align));
+    kept_layout(painter, key, || {
+        let mut job = LayoutJob::single_section(text.to_owned(), format);
+        job.wrap = TextWrapping::wrap_at_width(width);
+        let galley = painter.layout_job(job);
+        let width = if width.is_finite() { width } else { galley.size().x };
+        layout_rows(galley, Some((width, center_align)))
+    })
+}
+
+pub fn paint_bidi_paragraph(
+    ui: &mut egui::Ui,
+    text: &str,
+    style: TypeStyle,
+    color: Color32,
+    center_align: bool,
+) {
+    let width = ui.available_width().max(1.0);
+    let galley = layout_bidi_paragraph(ui.painter(), text, style, color, width, center_align);
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, galley.size().y), egui::Sense::hover());
+    ui.painter().galley(rect.min, galley, color);
+}
+
+/// Reuse the same DPI and font-atlas invalidation for raw and post-processed text.
+fn kept_layout(
+    painter: &egui::Painter,
+    key: u64,
+    make: impl FnOnce() -> Arc<egui::Galley>,
+) -> Arc<egui::Galley> {
     let ctx = painter.ctx();
     let kept = kept_cache(ctx);
     let pass = ctx.cumulative_pass_nr();
-    let key = {
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        0x4A0B_u64.hash(&mut h);
-        job.hash(&mut h);
-        painter.pixels_per_point().to_bits().hash(&mut h);
-        h.finish()
-    };
+    let key = egui::util::hash((key, painter.pixels_per_point().to_bits()));
     let now = {
         let mut k = kept.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let now = sync_kept_pass(ctx, &mut k, pass);
@@ -445,7 +703,7 @@ pub fn layout(painter: &egui::Painter, job: LayoutJob) -> Arc<egui::Galley> {
         }
         now
     };
-    let g = painter.layout_job(job);
+    let g = make();
     let atlas_gen = ctx.fonts(|f| f.font_atlas_generation());
     let mut k = kept.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     if k.atlas_gen != atlas_gen {
@@ -456,6 +714,62 @@ pub fn layout(painter: &egui::Painter, job: LayoutJob) -> Arc<egui::Galley> {
     g
 }
 
+/// The same galley as `painter.layout_job(job)`, kept across frames.
+pub fn layout(painter: &egui::Painter, job: LayoutJob) -> Arc<egui::Galley> {
+    kept_layout(painter, egui::util::hash(("layout", &job)), || painter.layout_job(job))
+}
+
+/// Shape in logical order. A truncated row keeps the original job so even a
+/// prefix containing only numbers inherits the paragraph's base direction.
+fn layout_rtl_line(
+    painter: &egui::Painter,
+    text: &str,
+    style: TypeStyle,
+    color: Color32,
+    width: f32,
+) -> Arc<egui::Galley> {
+    let line = text.split('\n').next().unwrap_or_default();
+    let shape = |value: String| {
+        let mut job = style.line_job(value, color);
+        job.wrap = TextWrapping::no_max_width();
+        job.round_output_to_gui = false;
+        painter.layout_job(job)
+    };
+    let full = shape(line.to_owned());
+    if line.len() == text.len() && full.size().x <= width + 0.25 {
+        return reorder_galley_bidi(full);
+    }
+
+    // Only cut at grapheme boundaries. Verify the shaped width because the
+    // last character's kerning or contextual form can change at the cut.
+    let ellipsis = shape("…".to_owned());
+    let budget = width - ellipsis.size().x - style.tracking;
+    let ends: Vec<_> = line.grapheme_indices(true)
+        .filter(|(_, s)| !s.trim().is_empty())
+        .map(|(i, s)| i + s.len())
+        .collect();
+    let count = ends.partition_point(|&end| shape(line[..end].to_owned()).size().x <= budget);
+    let mut g = if count == 0 {
+        ellipsis
+    } else {
+        let end = ends[count - 1];
+        // An independent section prevents a trailing RTL punctuation run
+        // in the same font from absorbing and reversing the ellipsis.
+        let mut job = style.line_job(format!("{}…", &line[..end]), color);
+        let mut tail = job.sections[0].clone();
+        job.sections[0].byte_range.end = end.into();
+        tail.byte_range.start = end.into();
+        job.sections.push(tail);
+        painter.layout_job(job)
+    };
+    let out = Arc::make_mut(&mut g);
+    let mut original = style.line_job(text.to_owned(), color);
+    original.wrap = TextWrapping::truncate_at_width(width);
+    out.job = Arc::new(original);
+    out.elided = true;
+    reorder_galley_bidi(g)
+}
+
 fn layout_one_line_whole(
     painter: &egui::Painter,
     text: &str,
@@ -463,45 +777,20 @@ fn layout_one_line_whole(
     color: Color32,
     max_width: Option<f32>,
 ) -> Arc<egui::Galley> {
-    use std::hash::{Hash, Hasher};
-    let ctx = painter.ctx();
-    let kept = kept_cache(ctx);
-    let pass = ctx.cumulative_pass_nr();
-    let key = {
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        0x51A9_u64.hash(&mut h);
-        text.hash(&mut h);
-        style.size.to_bits().hash(&mut h);
-        style.line_height.to_bits().hash(&mut h);
-        style.weight.hash(&mut h);
-        style.tracking.to_bits().hash(&mut h);
-        color.hash(&mut h);
-        max_width.map(f32::to_bits).hash(&mut h);
-        painter.pixels_per_point().to_bits().hash(&mut h);
-        h.finish()
-    };
-    let now = {
-        let mut k = kept.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let now = sync_kept_pass(ctx, &mut k, pass);
-        if let Some((g, used)) = k.galleys.get_mut(&key) {
-            *used = now;
-            return g.clone();
+    let key = egui::util::hash((
+        "line", text, style.size.to_bits(), style.line_height.to_bits(), style.weight,
+        style.tracking.to_bits(), color, max_width.map(f32::to_bits),
+    ));
+    kept_layout(painter, key, || {
+        if let Some(width) = max_width && has_rtl(text) {
+            return layout_rtl_line(painter, text, style, color, width);
         }
-        now
-    };
-    let mut job = style.job(text, color);
-    if let Some(w) = max_width {
-        job.wrap = egui::text::TextWrapping::truncate_at_width(w.max(1.0));
-    }
-    let g = painter.layout_job(job);
-    let atlas_gen = ctx.fonts(|f| f.font_atlas_generation());
-    let mut k = kept.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    if k.atlas_gen != atlas_gen {
-        k.galleys.clear();
-        k.atlas_gen = atlas_gen;
-    }
-    k.galleys.insert(key, (g.clone(), now));
-    g
+        let mut job = style.job(text, color);
+        if let Some(width) = max_width {
+            job.wrap = TextWrapping::truncate_at_width(width);
+        }
+        painter.layout_job(job)
+    })
 }
 
 /// Zero-allocation cache-hit single-line galley lookup (matches `style.job` +
@@ -685,6 +974,7 @@ impl TypeRole {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use egui::text::CharIndex;
 
     #[test]
     fn scale_matches_tokens_md() {
@@ -908,5 +1198,262 @@ mod tests {
             assert!(bold.size().x > thin.size().x);
         });
         out.textures_delta.clear();
+    }
+
+    fn with_fonts(run: impl FnMut(&mut egui::Ui)) {
+        let ctx = egui::Context::default();
+        let mut defs = FontDefinitions::default();
+        install_fonts(&mut defs);
+        ctx.set_fonts(defs);
+        let mut output = ctx.run_ui(egui::RawInput::default(), run);
+        output.textures_delta.clear();
+    }
+
+    fn visual_text(row: &Row) -> String {
+        let mut glyphs = row.glyphs.clone();
+        glyphs.sort_by(|a, b| a.pos.x.total_cmp(&b.pos.x));
+        glyphs.iter().map(|g| g.chr).collect()
+    }
+
+    fn edit(ui: &egui::Ui, text: &str) -> Arc<egui::Galley> {
+        layout_text_edit_bidi(ui, &text, TypeRole::BodyLarge.font_id(), Color32::WHITE, f32::INFINITY)
+    }
+
+    #[test]
+    fn text_edit_keeps_logical_indices_and_paints_hebrew_words_right_to_left() {
+        with_fonts(|ui| {
+            for text in ["באה מאהבה", "הלוואי שיכולנו לשמוח מכל הלב", "באה "] {
+                let mut value = text.to_owned();
+                let result = egui::TextEdit::singleline(&mut value)
+                    .desired_width(80.0)
+                    .layouter(&mut |ui, buffer, _| edit(ui, buffer.as_str()))
+                    .show(ui);
+                let g = result.galley;
+                assert_eq!(g.rows.len(), 1);
+                let row = &g.rows[0];
+                assert_eq!(g.text(), text);
+                assert_eq!(row.text(), text);
+                assert_eq!(row.glyphs.len(), text.chars().count());
+                assert!(row.glyphs.iter().all(|gl| gl.rtl));
+                assert!(row.glyphs.windows(2).all(|p| p[0].pos.x > p[1].pos.x));
+                assert!(row.glyphs.windows(2).all(|p| p[0].first_vertex <= p[1].first_vertex));
+                assert_eq!(row.glyphs.last().unwrap().pos.x, 0.0);
+                assert_eq!(g.pos_from_cursor(g.end()).min.x, 0.0);
+                assert_eq!(row.char_at(0.0), g.end().index);
+                assert_eq!(g.cursor_left_one_character(&g.begin()).index, CharIndex(1));
+                assert_eq!(g.cursor_right_one_character(&g.end()).index, g.end().index - 1);
+            }
+        });
+    }
+
+    #[test]
+    fn mixed_run_cursors_follow_visual_positions_and_hit_the_logical_end() {
+        use egui::text::CCursor;
+        with_fonts(|ui| {
+            for (text, visual, column, left, right) in [
+                ("באה 123", "123 האב", 5, 4, 6),
+                ("Hello שלום עולם", "Hello םלוע םולש", 8, 9, 7),
+            ] {
+                let g = edit(ui, text);
+                let row = &g.rows[0];
+                assert_eq!(row.text(), text);
+                assert_eq!(visual_text(row), visual);
+                let last = row.glyphs.last().unwrap();
+                let end = if last.rtl { last.pos.x } else { last.max_x() };
+                assert!(end > 0.0 && end < row.size.x);
+                assert_eq!(g.pos_from_cursor(g.end()).min.x, end);
+                assert_eq!(row.char_at(end), g.end().index);
+                let cursor = CCursor::new(column);
+                assert_eq!(row.char_at(row.x_offset(cursor.index)), cursor.index);
+                assert_eq!(g.cursor_left_one_character(&cursor).index, CharIndex(left));
+                assert_eq!(g.cursor_right_one_character(&cursor).index, CharIndex(right));
+            }
+        });
+    }
+
+    #[test]
+    fn logical_selection_recolors_only_its_glyph_quads_and_preserves_decorations() {
+        use egui::text::{CCursor, CCursorRange};
+        with_fonts(|ui| {
+            let text = "באה מאהבה";
+            let mut format = TypeRole::BodyLarge.style().text_format(Color32::WHITE);
+            format.background = Color32::BLACK;
+            format.underline = egui::Stroke::new(1.0, Color32::RED);
+            format.strikethrough = format.underline;
+            let raw = ui.painter().layout_job(LayoutJob::single_section(text.into(), format));
+            let mut g = reorder_galley_bidi(raw.clone());
+            let before = &raw.rows[0].visuals;
+            let after = &g.rows[0].visuals;
+            let range = after.glyph_vertex_range.clone();
+            let indices = after.glyph_index_start..after.glyph_index_start + range.len() / 4 * 6;
+            assert!(range.start > 0 && range.end < after.mesh.vertices.len());
+            assert_eq!(before.mesh.vertices[..range.start], after.mesh.vertices[..range.start]);
+            assert_eq!(before.mesh.vertices[range.end..], after.mesh.vertices[range.end..]);
+            assert_eq!(before.mesh.indices[..indices.start], after.mesh.indices[..indices.start]);
+            assert_eq!(before.mesh.indices[indices.end..], after.mesh.indices[indices.end..]);
+            for (i, quad) in after.mesh.indices[indices].chunks_exact(6).enumerate() {
+                let first = (range.start + 4 * i) as u32;
+                assert!(quad.iter().all(|v| (first..first + 4).contains(v)));
+            }
+            for glyph in &g.rows[0].glyphs {
+                if glyph.uv_rect.is_nothing() {
+                    continue;
+                }
+                let old = raw.rows[0].glyphs.iter().find(|gl| gl.cluster == glyph.cluster).unwrap();
+                let v0 = before.mesh.vertices[old.first_vertex as usize];
+                let v1 = after.mesh.vertices[glyph.first_vertex as usize];
+                assert_eq!(v0.uv, v1.uv);
+                assert!(((v1.pos.x - v0.pos.x) - (glyph.pos.x - old.pos.x)).abs() < 0.001);
+            }
+            let selection = CCursorRange::two(CCursor::new(0), CCursor::new(3));
+            assert_eq!(selection.slice_str(g.text()), "באה");
+            let mut visuals = ui.visuals().clone();
+            visuals.selection.stroke.color = Color32::GREEN;
+            egui::text_selection::visuals::paint_text_selection(&mut g, &visuals, &selection, None);
+            let mesh = &g.rows[0].visuals.mesh;
+            assert!(mesh.is_valid());
+            let split = g.rows[0].glyphs[3].first_vertex as usize;
+            assert!(mesh.vertices[range.start..split].iter().all(|v| v.color == Color32::GREEN));
+            assert!(mesh.vertices[split..range.end].iter().all(|v| v.color == Color32::WHITE));
+        });
+    }
+
+    #[test]
+    fn niqqud_keeps_shaped_offsets_and_continuations_keep_character_slots() {
+        with_fonts(|ui| {
+            let text = "בָּרֵךְ שלום";
+            let format = TypeRole::BodyLarge.style().text_format(Color32::WHITE);
+            let raw = ui.painter().layout_job(LayoutJob::single_section(text.into(), format));
+            let g = reorder_galley_bidi(raw.clone());
+            assert_eq!(g.rows[0].text(), text);
+            let cluster = |row: &Row| row.glyphs.iter().filter(|g| g.cluster == 0).copied().collect::<Vec<_>>();
+            let before = cluster(&raw.rows[0]);
+            let after = cluster(&g.rows[0]);
+            assert!(before.len() >= 2);
+            assert_eq!(before.len(), after.len());
+            let dx = after[0].pos.x - before[0].pos.x;
+            assert!(dx > 0.0);
+            for (a, b) in before.iter().zip(&after) {
+                assert!((b.pos.x - a.pos.x - dx).abs() < 0.001);
+                assert_eq!(a.pos.y, b.pos.y);
+                assert_eq!(a.uv_rect, b.uv_rect);
+            }
+            for text in ["אב e\u{301}", "באה 👩‍👩‍👧‍👦", "באה 🇮🇱"] {
+                let g = edit(ui, text);
+                assert_eq!(g.rows[0].text(), text);
+                assert_eq!(g.end().index.0, text.chars().count());
+            }
+        });
+    }
+
+    #[test]
+    fn wrapped_lyrics_follow_the_paragraph_direction_and_cache_final_rows() {
+        with_fonts(|ui| {
+            let style = TypeRole::BodyLarge.style();
+            let text = "הלוואי שיכולנו לשמוח מכל הלב\n\nHello שלום\nבאה מאהבה\n";
+            let width = 128.0;
+            let make = |center| layout_bidi_paragraph(ui.painter(), text, style, Color32::WHITE, width, center);
+            let right = make(false);
+            let centered = make(true);
+            assert!(Arc::ptr_eq(&right, &make(false)));
+            assert!(Arc::ptr_eq(&centered, &make(true)));
+            assert!(right.rows[0].text().starts_with("הלוואי"));
+            assert!(!right.rows[0].ends_with_newline);
+            assert!(!right.rows[1].text().is_empty());
+            assert_eq!(right.rows.len(), centered.rows.len());
+            let mut logical = String::new();
+            for (r, c) in right.rows.iter().zip(&centered.rows) {
+                assert_eq!(r.text(), c.text());
+                assert_eq!(r.pos.y, c.pos.y);
+                let free = (width - r.size.x).max(0.0);
+                if r.text().starts_with("Hello") || r.glyphs.is_empty() {
+                    assert_eq!(r.pos.x, 0.0);
+                } else {
+                    assert!(r.glyphs.windows(2).all(|p| p[0].pos.x > p[1].pos.x));
+                    assert_eq!(r.pos.x, free.round());
+                }
+                assert_eq!(c.pos.x, (free * 0.5).round());
+                logical += &r.text();
+                if r.ends_with_newline {
+                    logical.push('\n');
+                }
+            }
+            assert_eq!(logical, text);
+            assert!(right.rows.last().unwrap().glyphs.is_empty());
+            assert_eq!(right.end().index.0, text.chars().count());
+        });
+    }
+
+    #[test]
+    fn rtl_elision_keeps_the_longest_logical_prefix_at_the_correct_edge() {
+        with_fonts(|ui| {
+            let style = TypeRole::BodyLarge.style();
+            let line = |text: &str, w| layout_one_line(ui.painter(), text, style, Color32::WHITE, Some(w));
+            for (text, prefix, rtl) in [
+                ("גידי גוב ויהודית רביץ - רמיקס", "גידי גוב", true),
+                ("Track: גידי גוב ויהודית רביץ", "Track: גידי", false),
+                ("שלום world music", "שלום wor", true),
+                ("123 באה מאהבה", "123", true),
+                ("בָּרֵךְ שלום", "בָּ", true),
+                ("אב 👩‍👩‍👧‍👦 שלום", "אב 👩‍👩‍👧‍👦", true),
+            ] {
+                let width = line(&format!("{prefix}…"), 1000.0).size().x + 0.2;
+                let g = line(text, width);
+                assert!(g.elided && g.rows.len() == 1, "{text}");
+                assert!(g.size().x <= width + 0.001, "{text}");
+                assert_eq!(g.text(), text);
+                let row = &g.rows[0];
+                assert_eq!(row.text(), format!("{prefix}…"));
+                let (ellipsis, body) = row.glyphs.split_last().unwrap();
+                assert_eq!(ellipsis.chr, '…');
+                assert_eq!(ellipsis.rtl, rtl);
+                assert!(body.iter().all(|gl| if rtl { gl.pos.x > ellipsis.pos.x } else { gl.pos.x < ellipsis.pos.x }));
+                if !rtl {
+                    assert!(visual_text(row).starts_with("Track: "));
+                }
+            }
+            let tiny = line("באה מאהבה", 1.0);
+            assert_eq!(tiny.rows[0].text(), "…");
+            assert!(tiny.elided && tiny.rows[0].glyphs[0].rtl);
+            let full = line("באה מאהבה", 1000.0);
+            assert!(!full.elided);
+            assert_eq!(full.rows[0].text(), "באה מאהבה");
+        });
+    }
+
+    #[test]
+    fn rtl_arrow_keys_clamp_at_visual_edges_without_wrapping() {
+        with_fonts(|ui| {
+            let text = "שלום עולם";
+            let g = layout_text_edit_bidi(
+                ui,
+                &text,
+                TypeRole::BodyLarge.font_id(),
+                Color32::WHITE,
+                f32::INFINITY,
+            );
+            let start = egui::text::CCursor::new(0); // visual right edge on pure RTL
+            let end = g.end(); // visual left edge on pure RTL
+            assert_eq!(
+                g.cursor_right_one_character(&start).index,
+                start.index,
+                "pressing Right at the visual right edge must not wrap to the left edge"
+            );
+            assert_eq!(
+                g.cursor_left_one_character(&end).index,
+                end.index,
+                "pressing Left at the visual left edge must not wrap to the right edge"
+            );
+            assert_ne!(
+                g.cursor_left_one_character(&start).index,
+                start.index,
+                "pressing Left from visual right edge advances into the RTL word"
+            );
+            assert_ne!(
+                g.cursor_right_one_character(&end).index,
+                end.index,
+                "pressing Right from visual left edge moves back into the RTL word"
+            );
+        });
     }
 }

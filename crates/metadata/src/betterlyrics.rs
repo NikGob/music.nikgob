@@ -58,9 +58,12 @@ impl BetterLyrics {
     }
 
     /// The text from the main address; when it cannot answer (no network,
-    /// a server error), from the mirror. That failure is logged, and stays
-    /// the answer when the mirror has no text: the main one could not say,
-    /// so it is no miss to keep (asked again later).
+    /// auth gate on uncached queries, or a server error), from the mirror.
+    /// When the main address failed with a transport/server error, a mirror
+    /// miss keeps that error so the lookup is retried later. When the main
+    /// address requires an API key (`401`/`403`) on uncached queries, a mirror
+    /// miss is accepted as `Ok(None)` so a working mirror is not paused for
+    /// 24 hours by `NeedsKey`.
     pub async fn find(&self, artist: &str, title: &str) -> Result<Option<Vec<LyricLine>>> {
         match self.get(&self.base, artist, title).await {
             Err(
@@ -74,6 +77,14 @@ impl BetterLyrics {
                     Ok(None) => Err(e),
                     other => other,
                 }
+            }
+            Err(
+                e @ MetadataError::Status {
+                    status: 401 | 403, ..
+                },
+            ) => {
+                log::info!("betterlyrics: «{artist} — {title}»: {e}; asking the mirror");
+                self.get(&self.mirror, artist, title).await
             }
             result => result,
         }

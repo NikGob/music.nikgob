@@ -28,7 +28,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::import::Internal;
 use crate::queue::Entry;
-use crate::{PlayStems, StemLink, Worker};
+use crate::{PlayStems, StemLink, StemOffloadAction, Worker};
 
 const INST_FILE: &str = "inst.opus";
 const VOCALS_FILE: &str = "vocals.opus";
@@ -74,7 +74,11 @@ fn now_unix_ms() -> u64 {
 }
 
 fn cache_budget_bytes(mb: u32) -> u64 {
-    u64::from(v::clamp_karaoke_cache_mb(mb)) * 1024 * 1024
+    match v::clamp_karaoke_cache_mb(mb) {
+        v::KARAOKE_CACHE_MB_OFF => 0,
+        v::KARAOKE_CACHE_MB_UNLIMITED => u64::MAX,
+        finite => u64::from(finite) * 1024 * 1024,
+    }
 }
 
 fn write_meta_atomic(dir: &Path, meta: &StemMeta) -> std::io::Result<()> {
@@ -280,6 +284,56 @@ impl RemoteStemCache {
         }
     }
 
+    /// Clears only unsaved entries not protected by `keep_track_ids`,
+    /// preserving `meta.saved == true` offline karaoke tracks and active playback.
+    /// Removes entries from memory only after disk deletion succeeds so failed
+    /// deletions stay accounted for and report `partial = true`.
+    fn clear_unsaved(&mut self, keep_track_ids: &[&str]) -> (u64, bool) {
+        let mut skipped_protected = false;
+        let to_remove: Vec<(String, PathBuf, u64)> = self
+            .entries
+            .values()
+            .filter_map(|e| {
+                if e.meta.saved {
+                    return None;
+                }
+                if keep_track_ids.contains(&e.track_id.as_str()) {
+                    skipped_protected = true;
+                    return None;
+                }
+                Some((e.track_id.clone(), e.dir.clone(), e.meta.size_bytes))
+            })
+            .collect();
+        let mut freed = 0u64;
+        let mut partial = skipped_protected;
+        for (id, dir, bytes) in to_remove {
+            match fs::remove_dir_all(&dir) {
+                Ok(()) => {
+                    self.entries.remove(&id);
+                    freed = freed.saturating_add(bytes);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    self.entries.remove(&id);
+                }
+                Err(e) => {
+                    log::warn!("stems_remote: failed to remove cache entry {id}: {e}");
+                    partial = true;
+                }
+            }
+        }
+        (freed, partial)
+    }
+
+    /// Removes one entry (e.g. corrupt stem files that failed to open) from
+    /// disk and the in-memory index.
+    fn remove_entry(&mut self, track_id: &str) {
+        let dir = self
+            .entries
+            .remove(track_id)
+            .map_or_else(|| self.entry_dir(track_id), |e| e.dir);
+        let _ = fs::remove_dir_all(dir);
+    }
+
     /// Clears all entries not protected by `keep_track_ids` (matching desktop
     /// `KaraokeClearCache` semantics: active playing track stays pinned).
     fn clear(&mut self, keep_track_ids: &[&str]) -> u64 {
@@ -402,7 +456,15 @@ impl KaraokeState {
     pub(crate) fn shutdown(&mut self) {
         self.bump_fg();
         self.bump_bg();
+        self.cancel_offload(false);
+        self.cancel_offload(true);
         self.link = None;
+    }
+
+    fn cancel_offload(&self, background: bool) {
+        if let Some(link) = &self.link {
+            let _ = link(StemOffloadAction::Cancel { background });
+        }
     }
 
     fn bump_fg(&self) -> u64 {
@@ -589,6 +651,7 @@ impl Worker {
         match scope {
             v::KaraokeScope::SingleTrack => {
                 self.karaoke.bump_bg();
+                self.karaoke.cancel_offload(true);
                 self.karaoke.prefetch_in_flight = None;
                 self.karaoke.next = v::KaraokeNext::None;
                 self.playback.clear_next_stems();
@@ -606,6 +669,8 @@ impl Worker {
     pub(crate) fn karaoke_off(&mut self) {
         self.karaoke.bump_fg();
         self.karaoke.bump_bg();
+        self.karaoke.cancel_offload(false);
+        self.karaoke.cancel_offload(true);
         self.karaoke.active = false;
         self.karaoke.vocal_level = 1.0;
         self.karaoke.solo_vocal = false;
@@ -626,15 +691,85 @@ impl Worker {
         }
         self.karaoke.attached_track = None;
         self.playback.clear_next_stems();
+        self.karaoke_prune_if_cache_off();
         self.publish_karaoke();
     }
 
+    /// `Command::KaraokeRetryCurrent`: retries Mesh offload or local stem
+    /// attachment for the currently playing track without turning karaoke off.
+    pub(crate) fn karaoke_retry_current(&mut self) {
+        self.karaoke.bump_fg();
+        if !self.karaoke.active {
+            self.karaoke.active = true;
+            self.karaoke.solo_vocal = false;
+            self.karaoke.vocal_level = self.karaoke.target_vocal.clamp(0.0, 1.0);
+            self.playback.set_vocal_solo(false);
+            self.playback.set_vocal_level(self.karaoke.vocal_level);
+        }
+        self.karaoke_activate_current();
+        self.publish_karaoke();
+    }
+
+    /// Track IDs whose cached stems are actively attached or preloaded for
+    /// gapless playback and must not be deleted out from under `Playback`.
+    fn karaoke_protected_keys(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        if let Some(t) = self.karaoke.attached_track {
+            out.push(t.to_string());
+        }
+        if self.karaoke.next == v::KaraokeNext::Ready
+            && let Some(next) = self.queue.peek_auto_next()
+        {
+            let k = next.track.to_string();
+            if !out.contains(&k) {
+                out.push(k);
+            }
+        }
+        out
+    }
+
+    pub(crate) fn karaoke_refresh_cache_stats(&mut self) {
+        self.karaoke.cache.scan();
+        self.karaoke.refresh_stats();
+        self.karaoke.saved = self
+            .playing
+            .is_some_and(|e| self.karaoke.cache.is_saved(&e.track.to_string()));
+        self.publish_karaoke();
+    }
+
+    /// Handles a non-fatal stem open/attach failure reported by the audio
+    /// engine while original audio continues playing: evicts the broken stem
+    /// entry and clears `Ready` UI state so sliders don't appear active.
+    pub(crate) fn karaoke_on_stem_error(&mut self, entry_id: u64, message: String) {
+        let mut changed = false;
+        if self.playing.map(|e| e.id) == Some(entry_id) || self.karaoke.attached_entry == Some(entry_id) {
+            if let Some(track) = self.karaoke.attached_track.or_else(|| self.playing.map(|e| e.track)) {
+                self.karaoke.cache.remove_entry(&track.to_string());
+                self.karaoke.refresh_stats();
+            }
+            self.karaoke.attached_entry = None;
+            self.karaoke.attached_track = None;
+            self.karaoke.saved = false;
+            if self.karaoke.active {
+                self.karaoke.phase = v::KaraokePhase::Error(message);
+            }
+            changed = true;
+        } else if self.queue.peek_auto_next().map(|e| e.id) == Some(entry_id) {
+            if let Some(next) = self.queue.peek_auto_next() {
+                self.karaoke.cache.remove_entry(&next.track.to_string());
+                self.karaoke.refresh_stats();
+            }
+            self.karaoke.next = v::KaraokeNext::None;
+            changed = true;
+        }
+        if changed {
+            self.publish_karaoke();
+        }
+    }
+
     pub(crate) fn karaoke_clear_cache(&mut self) {
-        let keep_str = self
-            .karaoke
-            .attached_track
-            .map(|t| t.to_string());
-        let keep: Vec<&str> = keep_str.as_deref().into_iter().collect();
+        let keep_owned = self.karaoke_protected_keys();
+        let keep: Vec<&str> = keep_owned.iter().map(String::as_str).collect();
         let freed = self.karaoke.cache.clear(&keep);
         self.karaoke.refresh_stats();
         self.karaoke.saved = self
@@ -644,6 +779,34 @@ impl Worker {
         self.publish_karaoke();
         let msg = KaraokeStrings::cache_cleared_in(self.locale(), freed, kept_pinned);
         self.toast_ok(msg, None);
+    }
+
+    /// Safely clears ONLY unsaved, non-active karaoke stems on Android,
+    /// preserving `saved == true` offline karaoke and active/preloaded playback.
+    /// Returns `(freed_bytes, partial_failure)`.
+    pub(crate) fn karaoke_clear_unsaved_cache(&mut self, emit_toast: bool) -> (u64, bool) {
+        let keep_owned = self.karaoke_protected_keys();
+        let keep: Vec<&str> = keep_owned.iter().map(String::as_str).collect();
+        let (freed, partial) = self.karaoke.cache.clear_unsaved(&keep);
+        self.karaoke.refresh_stats();
+        self.karaoke.saved = self
+            .playing
+            .is_some_and(|e| self.karaoke.cache.is_saved(&e.track.to_string()));
+        self.publish_karaoke();
+        if emit_toast {
+            let loc = self.locale();
+            let st = nikgob_core::i18n::storage_in(loc);
+            if freed > 0 {
+                let sz = v::size_in(loc, freed);
+                let msg = nikgob_core::i18n::fmt_freed_toast_in(loc, Some(&sz), partial);
+                self.toast_ok(msg, None);
+            } else if partial {
+                self.toast_err(st.toast_failed, None);
+            } else {
+                self.toast_info(st.toast_nothing, None);
+            }
+        }
+        (freed, partial)
     }
 
     pub(crate) fn karaoke_set_saved(&mut self, saved: bool) {
@@ -712,7 +875,7 @@ impl Worker {
             save_after: true,
             background: true,
         };
-        if link(job) {
+        if link(StemOffloadAction::Run(Box::new(job))) {
             let title = self
                 .lib
                 .get_track_row(track)
@@ -737,9 +900,11 @@ impl Worker {
 
     pub(crate) fn karaoke_unload_model(&mut self) {}
 
+    pub(crate) fn karaoke_on_seek(&mut self, _pos: Duration) {}
+
     pub(crate) fn karaoke_budget_changed(&mut self, mb: u32) {
-        let keep_str = self.karaoke.attached_track.map(|t| t.to_string());
-        let keep: Vec<&str> = keep_str.as_deref().into_iter().collect();
+        let keep_owned = self.karaoke_protected_keys();
+        let keep: Vec<&str> = keep_owned.iter().map(String::as_str).collect();
         self.karaoke
             .cache
             .enforce_budget(cache_budget_bytes(mb), &keep);
@@ -747,16 +912,32 @@ impl Worker {
         self.publish_karaoke();
     }
 
+    fn karaoke_prune_if_cache_off(&mut self) -> bool {
+        if self.state.read().prefs.karaoke_cache_mb != v::KARAOKE_CACHE_MB_OFF {
+            return false;
+        }
+        let prev = (self.karaoke.stats.entries, self.karaoke.stats.total_bytes);
+        let keep_owned = self.karaoke_protected_keys();
+        let keep: Vec<&str> = keep_owned.iter().map(String::as_str).collect();
+        self.karaoke.cache.enforce_budget(0, &keep);
+        self.karaoke.refresh_stats();
+        (self.karaoke.stats.entries, self.karaoke.stats.total_bytes) != prev
+    }
+
     pub(crate) fn karaoke_prefs_changed(&mut self, _model_changed: bool, _gpu_changed: bool) {}
 
     pub(crate) fn karaoke_on_track_changed(&mut self, e: Entry, had_stems: bool) {
-        self.karaoke.fg_save_pending = false;
+        let same_track = self.karaoke.active_track == Some(e.track);
+        if !same_track {
+            self.karaoke.fg_save_pending = false;
+        }
         let key = e.track.to_string();
         if !self.karaoke.active {
             self.karaoke.attached_entry = None;
             self.karaoke.attached_track = None;
+            let pruned = self.karaoke_prune_if_cache_off();
             let saved = self.karaoke.cache.is_saved(&key);
-            if self.karaoke.saved != saved {
+            if self.karaoke.saved != saved || pruned {
                 self.karaoke.saved = saved;
                 self.publish_karaoke();
             }
@@ -779,6 +960,7 @@ impl Worker {
         if had_stems {
             self.karaoke.attached_entry = Some(e.id);
             self.karaoke.attached_track = Some(e.track);
+            self.karaoke_prune_if_cache_off();
             self.playback.set_vocal_level(self.karaoke.vocal_level);
             self.playback.set_vocal_solo(self.karaoke.solo_vocal);
             if let Some(hit) = self.karaoke.cache.get(&key) {
@@ -810,6 +992,7 @@ impl Worker {
 
         self.karaoke.attached_entry = None;
         self.karaoke.attached_track = None;
+        self.karaoke_prune_if_cache_off();
         self.karaoke_activate_current();
         self.publish_karaoke();
     }
@@ -817,6 +1000,8 @@ impl Worker {
     pub(crate) fn karaoke_on_stop(&mut self) {
         self.karaoke.bump_fg();
         self.karaoke.bump_bg();
+        self.karaoke.cancel_offload(false);
+        self.karaoke.cancel_offload(true);
         self.karaoke.fg_save_pending = false;
         self.karaoke.prefetch_in_flight = None;
         self.karaoke.attached_entry = None;
@@ -826,6 +1011,7 @@ impl Worker {
         self.karaoke.source = None;
         self.karaoke.active_bytes = 0;
         self.karaoke.saved = false;
+        self.karaoke_prune_if_cache_off();
         if !self.karaoke.active {
             self.publish_karaoke();
             return;
@@ -856,6 +1042,7 @@ impl Worker {
 
         // 1. Offline-first instant cache hit on phone.
         if let Some(hit) = self.karaoke.cache.get(&key) {
+            self.karaoke.cancel_offload(false);
             self.karaoke_attach_cached(e.id, e.track, hit, true);
             return;
         }
@@ -867,6 +1054,7 @@ impl Worker {
             pick_stem_peer(&st.mesh.nodes)
         };
         let Some((peer_id, peer_name)) = peer else {
+            self.karaoke.cancel_offload(false);
             self.karaoke.phase = v::KaraokePhase::NeedsPeer;
             self.karaoke.source = None;
             self.karaoke.active_bytes = 0;
@@ -911,7 +1099,7 @@ impl Worker {
             save_after: self.karaoke.fg_save_pending,
             background: false,
         };
-        if !link(job) {
+        if !link(StemOffloadAction::Run(Box::new(job))) {
             self.karaoke.phase = v::KaraokePhase::NeedsPeer;
             self.karaoke.source = None;
         }
@@ -968,6 +1156,7 @@ impl Worker {
             .filter(|n| Some(n.id) != playing_id)
         else {
             self.karaoke.bump_bg();
+            self.karaoke.cancel_offload(true);
             self.karaoke.prefetch_in_flight = None;
             if self.karaoke.next != v::KaraokeNext::None {
                 self.karaoke.next = v::KaraokeNext::None;
@@ -1022,7 +1211,7 @@ impl Worker {
             save_after: false,
             background: true,
         };
-        if !link(job) {
+        if !link(StemOffloadAction::Run(Box::new(job))) {
             self.karaoke.prefetch_in_flight = None;
             self.karaoke.next = v::KaraokeNext::None;
         }
@@ -1070,10 +1259,22 @@ impl Worker {
                 background,
             } => {
                 let key = track.to_string();
-                let want_save = save_after
-                    || (!background
-                        && self.karaoke.fg_save_pending
-                        && self.playing.map(|e| e.id) == entry_id);
+                let budget = cache_budget_bytes(self.state.read().prefs.karaoke_cache_mb);
+                let fg_matches = !background
+                    && self.karaoke.active
+                    && self.karaoke.fg_current() == gen_id
+                    && self.playing.map(|e| e.id) == entry_id;
+                let want_save = save_after || (fg_matches && self.karaoke.fg_save_pending);
+
+                // If the user cancelled/switched away while `karaoke_cache_mb == Off`,
+                // drop the downloaded stems immediately instead of leaking them into cache.
+                if !background && !fg_matches && !want_save && budget == 0 {
+                    let _ = fs::remove_file(&inst_path);
+                    let _ = fs::remove_file(&vocals_path);
+                    self.publish_karaoke();
+                    return;
+                }
+
                 let hit = self.karaoke.cache.register(
                     key.clone(),
                     inst_path,
@@ -1084,12 +1285,21 @@ impl Worker {
                     size_bytes,
                     want_save,
                 );
+                let will_use_now = fg_matches
+                    || (background
+                        && self.karaoke.active
+                        && entry_id.is_some()
+                        && (self.playing.map(|e| e.id) == entry_id
+                            || (self.karaoke.scope == v::KaraokeScope::Session
+                                && self.queue.peek_auto_next().map(|e| e.id) == entry_id)));
                 let keep_active = self.karaoke.attached_track.map(|t| t.to_string());
-                let mut keep: Vec<&str> = vec![key.as_str()];
+                let mut keep: Vec<&str> = Vec::with_capacity(2);
+                if will_use_now || want_save {
+                    keep.push(key.as_str());
+                }
                 if let Some(a) = keep_active.as_deref() {
                     keep.push(a);
                 }
-                let budget = cache_budget_bytes(self.state.read().prefs.karaoke_cache_mb);
                 self.karaoke.cache.enforce_budget(budget, &keep);
                 self.karaoke.refresh_stats();
 
@@ -1126,10 +1336,7 @@ impl Worker {
                     return;
                 }
 
-                if !self.karaoke.active
-                    || self.karaoke.fg_current() != gen_id
-                    || self.playing.map(|e| e.id) != entry_id
-                {
+                if !fg_matches {
                     self.publish_karaoke();
                     return;
                 }
@@ -1183,11 +1390,26 @@ impl Worker {
                 {
                     return;
                 }
-                self.karaoke.phase = v::KaraokePhase::Error(message);
+                let k = karaoke_in(self.locale());
+                let localized = match message.as_str() {
+                    "peer_timeout" => k.err_peer_timeout.to_owned(),
+                    "peer_stalled" => k.err_peer_stalled.to_owned(),
+                    m if m.contains("HTTP 504")
+                        || m.contains("HTTP 503")
+                        || m.contains("HTTP 502")
+                        || m.contains("timed out") =>
+                    {
+                        k.err_peer_timeout.to_owned()
+                    }
+                    _ => message,
+                };
+                self.karaoke.phase = v::KaraokePhase::Error(localized);
                 self.publish_karaoke();
             }
         }
     }
+
+    pub(crate) fn api_karaoke_cancel(&mut self, _track: TrackId) {}
 
     pub(crate) fn api_karaoke_prepare(
         &mut self,
@@ -1303,5 +1525,12 @@ mod tests {
             pick_stem_peer(&nodes),
             Some(("pc".to_owned(), "Desktop".to_owned()))
         );
+    }
+
+    #[test]
+    fn remote_cache_budget_bytes_handles_off_and_unlimited() {
+        assert_eq!(cache_budget_bytes(v::KARAOKE_CACHE_MB_OFF), 0);
+        assert_eq!(cache_budget_bytes(1024), 1024 * 1024 * 1024);
+        assert_eq!(cache_budget_bytes(v::KARAOKE_CACHE_MB_UNLIMITED), u64::MAX);
     }
 }

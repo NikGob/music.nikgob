@@ -50,6 +50,9 @@ const MODEL_IDLE_UNLOAD: Duration = Duration::from_secs(25);
 const FINGERPRINT_CACHE_CAP: usize = 128;
 /// Maximum verified cached stem entries indexed in memory on the runtime thread.
 const KNOWN_STEMS_CAP: usize = 128;
+/// Maximum idle time without a `/status` poll before an in-flight Mesh API
+/// separation job is automatically cancelled as abandoned by the remote peer.
+const API_POLL_STALE_MS: u64 = 90_000;
 /// Maximum progressive chunks kept resident in RAM when a long track (>6 min)
 /// spills chunks to disk.
 const SPILLED_MAX_RESIDENT_CHUNKS: usize = 4;
@@ -178,22 +181,31 @@ pub(crate) enum Msg {
     },
     /// Mesh offload API separation progress update (`0.0..=1.0`).
     ApiPrepareProgress {
+        job_id: u64,
         track: TrackId,
         progress: f32,
         model: v::StemModelUsed,
     },
     /// Mesh offload API separation finished and cached on disk.
     ApiPrepareReady {
+        job_id: u64,
         track: TrackId,
         track_key: String,
         source_path: PathBuf,
         cached: CachedStems,
+        pin: Option<PinGuard>,
         stats: StemCacheStats,
     },
     /// Mesh offload API separation failed or unavailable.
     ApiPrepareFailed {
+        job_id: u64,
         track: TrackId,
         message: String,
+    },
+    /// Mesh offload API separation was cancelled by peer, unload, or poll timeout.
+    ApiPrepareCancelled {
+        job_id: u64,
+        track: TrackId,
     },
 }
 
@@ -260,6 +272,7 @@ struct QuerySavedCmd {
 }
 
 struct ApiPrepareJob {
+    job_id: u64,
     track: TrackId,
     track_key: String,
     source_path: PathBuf,
@@ -268,11 +281,30 @@ struct ApiPrepareJob {
     offline: bool,
     available: bool,
     locale: Locale,
+    cancel: Arc<AtomicBool>,
+    last_polled_ms: Arc<AtomicU64>,
 }
 
-#[derive(Clone, Debug)]
+struct ApiJobControl {
+    job_id: u64,
+    cancel: Arc<AtomicBool>,
+    last_polled_ms: Arc<AtomicU64>,
+}
+
+fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+fn api_poll_stale(last_polled_ms: &AtomicU64) -> bool {
+    let last = last_polled_ms.load(Ordering::Acquire);
+    last > 0 && now_unix_ms().saturating_sub(last) >= API_POLL_STALE_MS
+}
+
 enum ApiJobState {
     Preparing {
+        job_id: u64,
         progress: f32,
         model: v::StemModelUsed,
     },
@@ -283,6 +315,9 @@ enum ApiJobState {
         vocals_path: PathBuf,
         inst_bytes: u64,
         vocals_bytes: u64,
+        /// Keeps freshly separated Mesh stems pinned against `karaoke_cache_mb = Off`
+        /// pruning until the phone downloads them or newer API entries evict it.
+        _pin: Option<PinGuard>,
     },
     Failed(String),
 }
@@ -292,12 +327,34 @@ enum WorkerCmd {
     Background(BgJob),
     PrepareTrack(PrepareJob),
     ApiPrepare(ApiPrepareJob),
+    ApiCancel(TrackId),
     SetSaved(SetSavedCmd),
     QuerySaved(QuerySavedCmd),
     Unload,
     /// Eviction request from the shared [`GpuArbiter`]: drops GPU sessions
     /// without discarding queued background/prepare work.
     UnloadGpu,
+}
+
+/// Identity of the currently running foreground separation job so restarting
+/// or repeating the exact same track preserves its in-flight separation and
+/// already-separated progressive chunks instead of restarting from 0%.
+#[derive(Clone, Debug)]
+struct FgIdentity {
+    gen_id: u64,
+    origin_entry_id: u64,
+    track: TrackId,
+    source_path: PathBuf,
+    model_pref: astems::StemModelPref,
+}
+
+/// Currently attached progressive dual-stem stream kept alongside its metadata
+/// so same-track restarts can reattach without losing model/fallback state.
+struct ActiveProgressive {
+    key: String,
+    stems: Arc<ProgressiveStems>,
+    model: v::StemModelUsed,
+    fallback: Option<v::StemFallbackReason>,
 }
 
 /// Progressive stream waiting for the listener's current chunk to finish
@@ -369,7 +426,8 @@ pub(crate) struct KaraokeState {
     active_entry: Option<u64>,
     active_key: Option<String>,
     attached_entry: Option<u64>,
-    active_progressive: Option<Arc<ProgressiveStems>>,
+    fg_job: Option<FgIdentity>,
+    active_progressive: Option<ActiveProgressive>,
     pending_progressive: Option<PendingProgressive>,
     /// Entry id awaiting stream buffering with a pending «Сохранить караоке» flag.
     save_when_ready_entry: Option<u64>,
@@ -378,6 +436,8 @@ pub(crate) struct KaraokeState {
     /// next requests and saved-flag refreshes stay zero-I/O on the main loop.
     known_stems: HashMap<(String, PathBuf), CachedStems>,
     api_jobs: HashMap<TrackId, ApiJobState>,
+    api_controls: HashMap<TrackId, ApiJobControl>,
+    api_job_seq: u64,
     waiting_buffer: Option<WaitingBuffer>,
     prefetch_in_flight: Option<(u64, PathBuf)>,
     cache_entries: u32,
@@ -419,12 +479,15 @@ impl KaraokeState {
             active_entry: None,
             active_key: None,
             attached_entry: None,
+            fg_job: None,
             active_progressive: None,
             pending_progressive: None,
             save_when_ready_entry: None,
             pins: HashMap::new(),
             known_stems: HashMap::new(),
             api_jobs: HashMap::new(),
+            api_controls: HashMap::new(),
+            api_job_seq: 0,
             waiting_buffer: None,
             prefetch_in_flight: None,
             cache_entries: u32::try_from(stats.entries).unwrap_or(u32::MAX),
@@ -512,12 +575,55 @@ impl KaraokeState {
 
     fn cancel_active_progressive(&mut self) {
         if let Some(prog) = self.active_progressive.take() {
-            prog.cancel();
+            prog.stems.cancel();
         }
         if let Some(pending) = self.pending_progressive.take() {
             pending.stems.cancel();
         }
         self.streaming_progress = None;
+    }
+
+    /// Returns the live playing `entry_id` when a foreground message from
+    /// `(gen_id, msg_entry_id)` still targets the currently playing track
+    /// (including after a same-track restart/repeat that reused the in-flight job).
+    fn matches_fg(&self, gen_id: u64, msg_entry_id: u64, playing: Option<Entry>) -> Option<u64> {
+        if !self.active || self.fg_current() != gen_id {
+            return None;
+        }
+        let live = playing?;
+        if live.id == msg_entry_id {
+            return Some(live.id);
+        }
+        if self.fg_job.as_ref().is_some_and(|fg| {
+            fg.gen_id == gen_id && fg.origin_entry_id == msg_entry_id && fg.track == live.track
+        }) {
+            return Some(live.id);
+        }
+        None
+    }
+
+    fn bump_api_job(&mut self) -> u64 {
+        self.api_job_seq = self.api_job_seq.wrapping_add(1).max(1);
+        self.api_job_seq
+    }
+
+    /// Keeps `api_jobs` bounded without wiping live `Preparing` jobs or active
+    /// `Ready` stems currently being downloaded by a peer.
+    fn evict_finished_api_jobs(&mut self, exclude: TrackId) {
+        const API_JOBS_CAP: usize = 16;
+        if self.api_jobs.len() < API_JOBS_CAP {
+            return;
+        }
+        let drop_ids: Vec<TrackId> = self
+            .api_jobs
+            .iter()
+            .filter(|(id, st)| **id != exclude && !matches!(st, ApiJobState::Preparing { .. }))
+            .map(|(id, _)| *id)
+            .take(self.api_jobs.len().saturating_sub(API_JOBS_CAP / 2))
+            .collect();
+        for id in drop_ids {
+            self.api_jobs.remove(&id);
+        }
     }
 
     fn bump_fg(&self) -> u64 {
@@ -685,7 +791,11 @@ const fn provisional_model(pref: StemModelPref, device: Device) -> v::StemModelU
 }
 
 fn cache_budget_bytes(mb: u32) -> u64 {
-    u64::from(v::clamp_karaoke_cache_mb(mb)) * 1024 * 1024
+    match v::clamp_karaoke_cache_mb(mb) {
+        v::KARAOKE_CACHE_MB_OFF => 0,
+        v::KARAOKE_CACHE_MB_UNLIMITED => u64::MAX,
+        finite => u64::from(finite) * 1024 * 1024,
+    }
 }
 
 fn initial_planned_model(
@@ -894,7 +1004,7 @@ struct PendingWork {
 }
 
 impl PendingWork {
-    fn push(&mut self, cmd: WorkerCmd) {
+    fn push(&mut self, cmd: WorkerCmd, tx: &Sender<Internal>) {
         match cmd {
             WorkerCmd::Foreground(job) => {
                 self.fg = Some(job);
@@ -913,11 +1023,41 @@ impl PendingWork {
                 }
             }
             WorkerCmd::ApiPrepare(job) => {
-                if !self.api_prepare.iter().any(|p| p.track == job.track) {
-                    self.api_prepare.push_back(job);
-                } else if job.cleanup_source {
-                    let _ = std::fs::remove_file(&job.source_path);
+                let mut kept = VecDeque::with_capacity(self.api_prepare.len() + 1);
+                for old in self.api_prepare.drain(..) {
+                    if old.track == job.track {
+                        old.cancel.store(true, Ordering::Release);
+                        if old.cleanup_source {
+                            let _ = std::fs::remove_file(&old.source_path);
+                        }
+                        let _ = tx.send(Internal::Karaoke(Msg::ApiPrepareCancelled {
+                            job_id: old.job_id,
+                            track: old.track,
+                        }));
+                    } else {
+                        kept.push_back(old);
+                    }
                 }
+                kept.push_back(job);
+                self.api_prepare = kept;
+            }
+            WorkerCmd::ApiCancel(track) => {
+                let mut kept = VecDeque::with_capacity(self.api_prepare.len());
+                for j in self.api_prepare.drain(..) {
+                    if j.track == track {
+                        j.cancel.store(true, Ordering::Release);
+                        if j.cleanup_source {
+                            let _ = std::fs::remove_file(&j.source_path);
+                        }
+                        let _ = tx.send(Internal::Karaoke(Msg::ApiPrepareCancelled {
+                            job_id: j.job_id,
+                            track: j.track,
+                        }));
+                    } else {
+                        kept.push_back(j);
+                    }
+                }
+                self.api_prepare = kept;
             }
             WorkerCmd::SetSaved(cmd) => {
                 self.saved.push_back(cmd);
@@ -931,9 +1071,14 @@ impl PendingWork {
                 self.bg = None;
                 self.prepare.clear();
                 for j in self.api_prepare.drain(..) {
+                    j.cancel.store(true, Ordering::Release);
                     if j.cleanup_source {
                         let _ = std::fs::remove_file(&j.source_path);
                     }
+                    let _ = tx.send(Internal::Karaoke(Msg::ApiPrepareCancelled {
+                        job_id: j.job_id,
+                        track: j.track,
+                    }));
                 }
                 self.unload_requested = true;
             }
@@ -994,7 +1139,7 @@ fn stem_worker_loop(
             return;
         }
         while let Ok(cmd) = rx.try_recv() {
-            pending.push(cmd);
+            pending.push(cmd, &env.tx);
         }
 
         if pending.unload_requested {
@@ -1056,6 +1201,7 @@ fn stem_worker_loop(
         }
 
         if let Some(job) = pending.api_prepare.pop_front() {
+            let job_id = job.job_id;
             let track = job.track;
             let locale = job.locale;
             let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -1065,6 +1211,7 @@ fn stem_worker_loop(
                 log::error!("stems: Mesh API prepare panicked for track {track}");
                 env.unload_model(true);
                 let _ = env.tx.send(Internal::Karaoke(Msg::ApiPrepareFailed {
+                    job_id,
                     track,
                     message: karaoke_in(locale).err_failed.to_owned(),
                 }));
@@ -1131,7 +1278,7 @@ fn stem_worker_loop(
                 continue;
             }
             match rx.recv_timeout(remaining) {
-                Ok(cmd) => pending.push(cmd),
+                Ok(cmd) => pending.push(cmd, &env.tx),
                 Err(RecvTimeoutError::Timeout) => continue,
                 Err(RecvTimeoutError::Disconnected) => {
                     env.unload_model(false);
@@ -1140,7 +1287,7 @@ fn stem_worker_loop(
             }
         } else {
             match rx.recv() {
-                Ok(cmd) => pending.push(cmd),
+                Ok(cmd) => pending.push(cmd, &env.tx),
                 Err(_) => return,
             }
         }
@@ -2045,6 +2192,7 @@ fn run_api_prepare_job(env: &mut WorkerEnv, job: ApiPrepareJob) {
     }
     let Some(fingerprint) = env.fp_cache.get_or_compute(&job.source_path) else {
         let _ = env.tx.send(Internal::Karaoke(Msg::ApiPrepareFailed {
+            job_id: job.job_id,
             track: job.track,
             message: karaoke_in(job.locale).status_unavailable.to_owned(),
         }));
@@ -2053,12 +2201,15 @@ fn run_api_prepare_job(env: &mut WorkerEnv, job: ApiPrepareJob) {
     let key = StemCache::cache_key(&job.track_key, &fingerprint);
 
     if let Some(hit) = env.cache.lookup(&key, job.opts.pref) {
+        let pin = env.cache.pin(&hit.key).ok();
         let stats = env.cache.stats();
         let _ = env.tx.send(Internal::Karaoke(Msg::ApiPrepareReady {
+            job_id: job.job_id,
             track: job.track,
             track_key: job.track_key,
             source_path: job.source_path,
             cached: hit,
+            pin,
             stats,
         }));
         return;
@@ -2066,6 +2217,7 @@ fn run_api_prepare_job(env: &mut WorkerEnv, job: ApiPrepareJob) {
 
     if !job.available {
         let _ = env.tx.send(Internal::Karaoke(Msg::ApiPrepareFailed {
+            job_id: job.job_id,
             track: job.track,
             message: karaoke_in(job.locale).status_unavailable.to_owned(),
         }));
@@ -2073,8 +2225,27 @@ fn run_api_prepare_job(env: &mut WorkerEnv, job: ApiPrepareJob) {
     }
 
     let stop = Arc::clone(&env.stop);
-    let cancelled = move || stop.load(Ordering::Acquire);
+    let cancel_flag = Arc::clone(&job.cancel);
+    let last_polled = Arc::clone(&job.last_polled_ms);
+    let cancelled = move || {
+        stop.load(Ordering::Acquire)
+            || cancel_flag.load(Ordering::Acquire)
+            || api_poll_stale(&last_polled)
+    };
+    if cancelled() {
+        let _ = env.tx.send(Internal::Karaoke(Msg::ApiPrepareCancelled {
+            job_id: job.job_id,
+            track: job.track,
+        }));
+        return;
+    }
     let Some(heavy_turn) = env.acquire_heavy_foreground("mesh karaoke prepare", &cancelled) else {
+        if !env.is_stopped() {
+            let _ = env.tx.send(Internal::Karaoke(Msg::ApiPrepareCancelled {
+                job_id: job.job_id,
+                track: job.track,
+            }));
+        }
         return;
     };
     if job.opts.device != Device::Gpu && env.holds_gpu_residency() {
@@ -2088,23 +2259,46 @@ fn run_api_prepare_job(env: &mut WorkerEnv, job: ApiPrepareJob) {
         &env.catalog,
     );
     let _ = env.tx.send(Internal::Karaoke(Msg::ApiPrepareProgress {
+        job_id: job.job_id,
         track: job.track,
-        progress: 0.02,
+        progress: 0.01,
         model: model_hint,
     }));
 
     let started = Instant::now();
+    let tx_dl = env.tx.clone();
+    let job_id_dl = job.job_id;
+    let track_dl = job.track;
+    let mut last_dl_emit = Instant::now() - PROGRESS_EVERY;
     if let Err(err) = ensure_models_for_job(
         &env.catalog,
         job.opts,
         job.offline,
         false,
         &cancelled,
-        &mut |_| {},
+        &mut |p| {
+            if last_dl_emit.elapsed() >= PROGRESS_EVERY {
+                last_dl_emit = Instant::now();
+                let _ = tx_dl.send(Internal::Karaoke(Msg::ApiPrepareProgress {
+                    job_id: job_id_dl,
+                    track: track_dl,
+                    progress: (0.01 + p.clamp(0.0, 1.0) * 0.04).clamp(0.01, 0.05),
+                    model: model_hint,
+                }));
+            }
+        },
     ) {
         drop(heavy_turn);
-        if !matches!(err, AlignError::Stopped) {
+        if matches!(err, AlignError::Stopped) {
+            if !env.is_stopped() {
+                let _ = env.tx.send(Internal::Karaoke(Msg::ApiPrepareCancelled {
+                    job_id: job.job_id,
+                    track: job.track,
+                }));
+            }
+        } else {
             let _ = env.tx.send(Internal::Karaoke(Msg::ApiPrepareFailed {
+                job_id: job.job_id,
                 track: job.track,
                 message: format_align_error(err, job.offline, job.locale),
             }));
@@ -2115,6 +2309,12 @@ fn run_api_prepare_job(env: &mut WorkerEnv, job: ApiPrepareJob) {
     let mut gpu_lease = if job.opts.device == Device::Gpu {
         let Some(lease) = gpu_arbiter().acquire(GpuOwner::Stems, &cancelled) else {
             drop(heavy_turn);
+            if !env.is_stopped() {
+                let _ = env.tx.send(Internal::Karaoke(Msg::ApiPrepareCancelled {
+                    job_id: job.job_id,
+                    track: job.track,
+                }));
+            }
             return;
         };
         Some(lease)
@@ -2123,6 +2323,7 @@ fn run_api_prepare_job(env: &mut WorkerEnv, job: ApiPrepareJob) {
     };
 
     let tx_prog = env.tx.clone();
+    let job_id_prog = job.job_id;
     let track_for_prog = job.track;
     let mut last_emit = Instant::now() - PROGRESS_EVERY;
     let gpu_pace = job.opts.device == Device::Gpu;
@@ -2137,6 +2338,7 @@ fn run_api_prepare_job(env: &mut WorkerEnv, job: ApiPrepareJob) {
             if last_emit.elapsed() >= PROGRESS_EVERY {
                 last_emit = Instant::now();
                 let _ = tx_prog.send(Internal::Karaoke(Msg::ApiPrepareProgress {
+                    job_id: job_id_prog,
                     track: track_for_prog,
                     progress: (0.05 + p.clamp(0.0, 1.0) * 0.88).clamp(0.05, 0.93),
                     model: model_hint,
@@ -2164,8 +2366,17 @@ fn run_api_prepare_job(env: &mut WorkerEnv, job: ApiPrepareJob) {
         Ok(out) => out,
         Err(err) => {
             drop(heavy_turn);
-            if !matches!(err, AlignError::Stopped) {
+            if matches!(err, AlignError::Stopped) {
+                if !env.is_stopped() {
+                    log::info!("stems: Mesh API prepare cancelled for track {}", job.track);
+                    let _ = env.tx.send(Internal::Karaoke(Msg::ApiPrepareCancelled {
+                        job_id: job.job_id,
+                        track: job.track,
+                    }));
+                }
+            } else {
                 let _ = env.tx.send(Internal::Karaoke(Msg::ApiPrepareFailed {
+                    job_id: job.job_id,
                     track: job.track,
                     message: format_align_error(err, job.offline, job.locale),
                 }));
@@ -2175,6 +2386,7 @@ fn run_api_prepare_job(env: &mut WorkerEnv, job: ApiPrepareJob) {
     };
 
     let _ = env.tx.send(Internal::Karaoke(Msg::ApiPrepareProgress {
+        job_id: job.job_id,
         track: job.track,
         progress: 0.95,
         model: from_align_model(output.provenance.model_used),
@@ -2192,6 +2404,7 @@ fn run_api_prepare_job(env: &mut WorkerEnv, job: ApiPrepareJob) {
 
     match store_res {
         Ok(cached) => {
+            let pin = env.cache.pin(&cached.key).ok();
             let stats = env.cache.stats();
             log::info!(
                 "stems: Mesh API prepared track {} via {:?} ({:?}) in {:.1}s",
@@ -2201,16 +2414,26 @@ fn run_api_prepare_job(env: &mut WorkerEnv, job: ApiPrepareJob) {
                 started.elapsed().as_secs_f32()
             );
             let _ = env.tx.send(Internal::Karaoke(Msg::ApiPrepareReady {
+                job_id: job.job_id,
                 track: job.track,
                 track_key: job.track_key,
                 source_path: job.source_path,
                 cached,
+                pin,
                 stats,
             }));
         }
         Err(err) => {
-            if !matches!(err, AlignError::Stopped) {
+            if matches!(err, AlignError::Stopped) {
+                if !env.is_stopped() {
+                    let _ = env.tx.send(Internal::Karaoke(Msg::ApiPrepareCancelled {
+                        job_id: job.job_id,
+                        track: job.track,
+                    }));
+                }
+            } else {
                 let _ = env.tx.send(Internal::Karaoke(Msg::ApiPrepareFailed {
+                    job_id: job.job_id,
                     track: job.track,
                     message: format_align_error(err, job.offline, job.locale),
                 }));
@@ -2668,6 +2891,7 @@ impl Worker {
     pub(crate) fn karaoke_off(&mut self) {
         self.karaoke.bump_fg();
         self.karaoke.bump_bg();
+        self.karaoke.fg_job = None;
         self.karaoke.cancel_active_progressive();
         self.karaoke.fg_save_flag.store(false, Ordering::Release);
         self.karaoke.save_when_ready_entry = None;
@@ -2689,6 +2913,29 @@ impl Worker {
         }
         self.playback.clear_next_stems();
         self.karaoke.pins.clear();
+        self.karaoke_prune_if_cache_off();
+        self.publish_karaoke();
+    }
+
+    /// `Command::KaraokeRetryCurrent`: retries vocal separation for the
+    /// currently playing track without turning karaoke off first.
+    pub(crate) fn karaoke_retry_current(&mut self) {
+        if !self.karaoke.available {
+            return;
+        }
+        self.karaoke.bump_fg();
+        self.karaoke.fg_job = None;
+        self.karaoke.cancel_active_progressive();
+        self.karaoke.waiting_buffer = None;
+        self.karaoke.streaming_progress = None;
+        if !self.karaoke.active {
+            self.karaoke.active = true;
+            self.karaoke.solo_vocal = false;
+            self.karaoke.vocal_level = self.karaoke.target_vocal.clamp(0.0, 1.0);
+            self.playback.set_vocal_solo(false);
+            self.playback.set_vocal_level(self.karaoke.vocal_level);
+        }
+        self.karaoke_activate_current();
         self.publish_karaoke();
     }
 
@@ -2718,6 +2965,71 @@ impl Worker {
         self.publish_karaoke();
         let msg = KaraokeStrings::cache_cleared_in(self.locale(), report.freed_bytes, kept_pinned);
         self.toast_ok(msg, None);
+    }
+
+    /// Prepares a handle to the desktop stem cache for off-thread unsaved
+    /// cleanup, pruning expired playback pins first.
+    pub(crate) fn karaoke_cache_for_cleanup(&mut self) -> StemCache {
+        self.karaoke_prune_pins();
+        self.karaoke.cache.clone()
+    }
+
+    /// Reconciles in-memory karaoke stats and `known_stems` after an off-thread
+    /// `StemCache::clear_unsaved` run finishes.
+    pub(crate) fn karaoke_reconcile_after_cleanup(&mut self) {
+        self.karaoke
+            .known_stems
+            .retain(|_, c| c.inst_path.is_file() && c.vocals_path.is_file());
+        self.karaoke.saved = self
+            .karaoke
+            .active_key
+            .as_deref()
+            .is_some_and(|k| self.karaoke.cache.is_saved(k));
+        let stats = self.karaoke.cache.stats();
+        self.karaoke.apply_stats(stats);
+        self.publish_karaoke();
+    }
+
+    pub(crate) fn karaoke_refresh_cache_stats(&mut self) {
+        self.karaoke_reconcile_after_cleanup();
+    }
+
+    /// Handles a non-fatal stem open/attach failure reported by the audio
+    /// engine while original audio keeps playing: clears `Ready` UI state and
+    /// drops stale cached stem paths so controls never appear active over
+    /// un-separated audio.
+    pub(crate) fn karaoke_on_stem_error(&mut self, entry_id: u64, message: String) {
+        let mut changed = false;
+        if self.playing.map(|e| e.id) == Some(entry_id) || self.karaoke.attached_entry == Some(entry_id) {
+            self.karaoke.attached_entry = None;
+            if let Some(pin) = self.karaoke.pins.remove(&entry_id) {
+                self.karaoke.known_stems.retain(|_, c| {
+                    c.inst_path.is_file() && c.vocals_path.is_file() && c.key != pin.key
+                });
+            } else {
+                self.karaoke
+                    .known_stems
+                    .retain(|_, c| c.inst_path.is_file() && c.vocals_path.is_file());
+            }
+            self.karaoke.saved = false;
+            if self.karaoke.active {
+                self.karaoke.phase = v::KaraokePhase::Error(message);
+            }
+            let stats = self.karaoke.cache.stats();
+            self.karaoke.apply_stats(stats);
+            changed = true;
+        } else if self.queue.peek_auto_next().map(|e| e.id) == Some(entry_id) {
+            if let Some(pin) = self.karaoke.pins.remove(&entry_id) {
+                self.karaoke.known_stems.retain(|_, c| {
+                    c.inst_path.is_file() && c.vocals_path.is_file() && c.key != pin.key
+                });
+            }
+            self.karaoke.next = v::KaraokeNext::None;
+            changed = true;
+        }
+        if changed {
+            self.publish_karaoke();
+        }
     }
 
     /// `Command::KaraokeSetSaved(saved)`: pins or unpins the currently playing
@@ -2890,9 +3202,67 @@ impl Worker {
     pub(crate) fn karaoke_reattach_after_device_switch(&mut self, entry_id: u64) {
         if self.karaoke.active
             && self.karaoke.attached_entry == Some(entry_id)
-            && let Some(prog) = self.karaoke.active_progressive.clone()
+            && let Some(prog) = self.karaoke.active_progressive.as_ref()
         {
-            self.playback.attach_progressive_stems(entry_id, prog);
+            self.playback
+                .attach_progressive_stems(entry_id, Arc::clone(&prog.stems));
+        }
+    }
+
+    /// Prioritizes the progressive chunk at `pos` when the user seeks inside a
+    /// progressively separating track (including restarting from 0:00 via `Previous`).
+    pub(crate) fn karaoke_on_seek(&mut self, pos: Duration) {
+        self.karaoke.set_live_pos(pos);
+        if !self.karaoke.active {
+            return;
+        }
+        if let Some(active) = self.karaoke.active_progressive.as_ref()
+            && active.stems.total_chunks() > 0
+        {
+            let frame = astems::frame_for_secs(
+                pos.as_secs_f64(),
+                active.stems.sample_rate(),
+                active.stems.total_frames(),
+            );
+            let chunk = active.stems.chunk_for_frame(frame);
+            if !active.stems.is_chunk_ready(chunk) {
+                active.stems.request_priority_chunk(chunk);
+            }
+            return;
+        }
+        if let Some(pending) = self.karaoke.pending_progressive.take() {
+            let live_entry = self.playing.map(|e| e.id);
+            let frame = astems::frame_for_secs(
+                pos.as_secs_f64(),
+                pending.stems.sample_rate(),
+                pending.stems.total_frames(),
+            );
+            let chunk = pending.stems.chunk_for_frame(frame);
+            if let Some(entry_id) = live_entry
+                && (pending.stems.total_chunks() == 0 || pending.stems.is_chunk_ready(chunk))
+            {
+                let stems = Arc::clone(&pending.stems);
+                let model = pending.model;
+                let fallback = pending.fallback;
+                let clamped = pending.streaming_progress;
+                self.karaoke.active_key = Some(pending.key.clone());
+                self.karaoke.active_progressive = Some(ActiveProgressive {
+                    key: pending.key,
+                    stems: Arc::clone(&stems),
+                    model,
+                    fallback,
+                });
+                self.karaoke.attached_entry = Some(entry_id);
+                self.karaoke.phase = v::KaraokePhase::Ready { model, fallback };
+                self.karaoke.streaming_progress = Some(clamped);
+                self.playback.set_vocal_level(self.karaoke.vocal_level);
+                self.playback.set_vocal_solo(self.karaoke.solo_vocal);
+                self.playback.attach_progressive_stems(entry_id, stems);
+                self.publish_karaoke();
+            } else {
+                pending.stems.request_priority_chunk(chunk);
+                self.karaoke.pending_progressive = Some(pending);
+            }
         }
     }
 
@@ -2922,6 +3292,27 @@ impl Worker {
         let stats = self.karaoke.cache.stats();
         self.karaoke.apply_stats(stats);
         self.publish_karaoke();
+    }
+
+    /// When caching is explicitly disabled (`KARAOKE_CACHE_MB_OFF`), immediately
+    /// sweeps released unpinned stems once playback leaves a track or karaoke turns off.
+    fn karaoke_prune_if_cache_off(&mut self) -> bool {
+        if self.state.read().prefs.karaoke_cache_mb != v::KARAOKE_CACHE_MB_OFF {
+            return false;
+        }
+        if self.karaoke.cache_entries <= self.karaoke.saved_entries {
+            return false;
+        }
+        let prev = (self.karaoke.cache_entries, self.karaoke.cache_bytes);
+        if let Err(e) = self.karaoke.cache.enforce_budget(0) {
+            log::warn!("stems: pruning off-cache entries failed: {e}");
+        }
+        self.karaoke
+            .known_stems
+            .retain(|_, c| c.inst_path.is_file() && c.vocals_path.is_file());
+        let stats = self.karaoke.cache.stats();
+        self.karaoke.apply_stats(stats);
+        (self.karaoke.cache_entries, self.karaoke.cache_bytes) != prev
     }
 
     /// Reacts to `prefs.karaoke_model` or `prefs.lyrics_gpu` changes.
@@ -3026,14 +3417,18 @@ impl Worker {
     /// or `try_next_source`). `had_stems` is true when `PlayRequest` already
     /// carried pre-attached stems for `e`.
     pub(crate) fn karaoke_on_track_changed(&mut self, e: Entry, had_stems: bool) {
-        self.karaoke.cancel_active_progressive();
-        self.karaoke.fg_save_flag.store(false, Ordering::Release);
-        self.karaoke.save_when_ready_entry = None;
-
         if !self.karaoke.active {
+            self.karaoke.fg_job = None;
+            self.karaoke.cancel_active_progressive();
+            self.karaoke.fg_save_flag.store(false, Ordering::Release);
+            self.karaoke.save_when_ready_entry = None;
             self.karaoke.attached_entry = None;
             self.karaoke_prune_pins();
+            let pruned = self.karaoke_prune_if_cache_off();
             self.karaoke_refresh_saved_for(e);
+            if pruned {
+                self.publish_karaoke();
+            }
             return;
         }
         if self.karaoke.scope == v::KaraokeScope::SingleTrack
@@ -3045,10 +3440,93 @@ impl Worker {
             return;
         }
 
+        // Same-track restart/repeat while foreground separation or progressive
+        // chunk streaming is still running: preserve the in-flight worker and
+        // already-separated chunks instead of aborting and restarting from 0%.
+        if !had_stems
+            && let Some(fg) = self.karaoke.fg_job.clone()
+            && fg.gen_id == self.karaoke.fg_current()
+            && fg.track == e.track
+            && fg.model_pref == to_align_pref(self.state.read().prefs.karaoke_model)
+            && matches!(
+                self.karaoke_resolve_playing(e),
+                TrackAudio::Ready { ref path, .. } if *path == fg.source_path
+            )
+        {
+            self.karaoke.active_entry = Some(e.id);
+            self.karaoke.waiting_buffer = None;
+            self.karaoke.set_live_pos(Duration::ZERO);
+            if let Some(active) = self.karaoke.active_progressive.take() {
+                active.stems.request_priority_chunk(0);
+                if active.stems.total_chunks() == 0 || active.stems.is_chunk_ready(0) {
+                    let stems = Arc::clone(&active.stems);
+                    let model = active.model;
+                    let fallback = active.fallback;
+                    self.karaoke.active_key = Some(active.key.clone());
+                    self.karaoke.active_progressive = Some(active);
+                    self.karaoke.attached_entry = Some(e.id);
+                    self.karaoke.phase = v::KaraokePhase::Ready { model, fallback };
+                    self.playback.set_vocal_level(self.karaoke.vocal_level);
+                    self.playback.set_vocal_solo(self.karaoke.solo_vocal);
+                    self.playback.attach_progressive_stems(e.id, stems);
+                } else {
+                    let progress = self.karaoke.streaming_progress.unwrap_or(0.01);
+                    let model = active.model;
+                    self.karaoke.attached_entry = None;
+                    self.karaoke.pending_progressive = Some(PendingProgressive {
+                        gen_id: fg.gen_id,
+                        entry_id: fg.origin_entry_id,
+                        key: active.key,
+                        stems: active.stems,
+                        model,
+                        fallback: active.fallback,
+                        streaming_progress: progress,
+                    });
+                    self.karaoke.phase = v::KaraokePhase::Separating { progress, model };
+                    self.karaoke.streaming_progress = None;
+                }
+            } else if let Some(pending) = self.karaoke.pending_progressive.take() {
+                pending.stems.request_priority_chunk(0);
+                if pending.stems.total_chunks() == 0 || pending.stems.is_chunk_ready(0) {
+                    let stems = Arc::clone(&pending.stems);
+                    let model = pending.model;
+                    let fallback = pending.fallback;
+                    let progress = pending.streaming_progress;
+                    self.karaoke.active_key = Some(pending.key.clone());
+                    self.karaoke.active_progressive = Some(ActiveProgressive {
+                        key: pending.key,
+                        stems: Arc::clone(&stems),
+                        model,
+                        fallback,
+                    });
+                    self.karaoke.attached_entry = Some(e.id);
+                    self.karaoke.phase = v::KaraokePhase::Ready { model, fallback };
+                    self.karaoke.streaming_progress = Some(progress);
+                    self.playback.set_vocal_level(self.karaoke.vocal_level);
+                    self.playback.set_vocal_solo(self.karaoke.solo_vocal);
+                    self.playback.attach_progressive_stems(e.id, stems);
+                } else {
+                    self.karaoke.attached_entry = None;
+                    self.karaoke.pending_progressive = Some(pending);
+                }
+            } else {
+                // Worker is still computing the first chunk for this track — keep it running.
+                self.karaoke.attached_entry = None;
+            }
+            self.publish_karaoke();
+            return;
+        }
+
+        self.karaoke.fg_job = None;
+        self.karaoke.cancel_active_progressive();
+        self.karaoke.fg_save_flag.store(false, Ordering::Release);
+        self.karaoke.save_when_ready_entry = None;
+
         self.karaoke.active_entry = Some(e.id);
         self.karaoke.waiting_buffer = None;
         self.karaoke.bump_fg();
         self.karaoke_prune_pins();
+        self.karaoke_prune_if_cache_off();
 
         if had_stems {
             self.karaoke.attached_entry = Some(e.id);
@@ -3085,6 +3563,7 @@ impl Worker {
     pub(crate) fn karaoke_on_stop(&mut self) {
         self.karaoke.bump_fg();
         self.karaoke.bump_bg();
+        self.karaoke.fg_job = None;
         self.karaoke.cancel_active_progressive();
         self.karaoke.fg_save_flag.store(false, Ordering::Release);
         self.karaoke.save_when_ready_entry = None;
@@ -3095,6 +3574,7 @@ impl Worker {
         self.karaoke.active_key = None;
         self.karaoke.saved = false;
         self.karaoke.pins.clear();
+        self.karaoke_prune_if_cache_off();
         if !self.karaoke.active {
             self.publish_karaoke();
             return;
@@ -3113,6 +3593,7 @@ impl Worker {
     /// progressive 2-second separation, or enters `WaitingBuffer` for streams.
     fn karaoke_activate_current(&mut self) {
         self.karaoke.bump_fg();
+        self.karaoke.fg_job = None;
         self.karaoke.cancel_active_progressive();
         self.karaoke.waiting_buffer = None;
         let Some(e) = self.playing else {
@@ -3157,11 +3638,52 @@ impl Worker {
 
     fn karaoke_dispatch_foreground(&mut self, e: Entry, path: PathBuf, track_key: String) {
         let opts = self.karaoke_options(false);
+        let save_after = self.karaoke.save_when_ready_entry.take() == Some(e.id);
+
+        // Fast O(1) RAM cache hit: attach cached Opus stems immediately without
+        // flashing «Separating 0%» or waiting behind queued worker jobs.
+        if let Some(hit) = self
+            .karaoke
+            .known_stems
+            .get(&(track_key.clone(), path.clone()))
+            .filter(|c| {
+                c.model_used.satisfies(opts.pref)
+                    && c.inst_path.is_file()
+                    && c.vocals_path.is_file()
+            })
+            .cloned()
+            && let Ok(pin) = self.karaoke.cache.pin(&hit.key)
+        {
+            let need_disk_save = save_after && !hit.saved;
+            let key_for_save = hit.key.clone();
+            self.karaoke.fg_job = None;
+            self.karaoke.fg_save_flag.store(false, Ordering::Release);
+            self.karaoke_attach_cached(e.id, hit, pin, save_after);
+            if need_disk_save {
+                self.karaoke_dispatch_set_saved(
+                    Some(e.id),
+                    e.track,
+                    track_key,
+                    path,
+                    Some(key_for_save),
+                    true,
+                    false,
+                );
+            }
+            return;
+        }
+
         // Preempt any background prefetch so foreground gets full priority.
         self.karaoke.bump_bg();
         self.karaoke.prefetch_in_flight = None;
         let gen_id = self.karaoke.bump_fg();
-        let save_after = self.karaoke.save_when_ready_entry.take() == Some(e.id);
+        self.karaoke.fg_job = Some(FgIdentity {
+            gen_id,
+            origin_entry_id: e.id,
+            track: e.track,
+            source_path: path.clone(),
+            model_pref: opts.pref,
+        });
         self.karaoke.fg_save_flag.store(save_after, Ordering::Release);
         let model = provisional_model(opts.pref, opts.device);
         self.karaoke.phase = v::KaraokePhase::Separating {
@@ -3398,9 +3920,7 @@ impl Worker {
                 entry_id,
                 progress,
             } => {
-                if !self.karaoke.active
-                    || self.karaoke.fg_current() != gen_id
-                    || self.playing.map(|e| e.id) != Some(entry_id)
+                if self.karaoke.matches_fg(gen_id, entry_id, self.playing).is_none()
                     || self.karaoke.active_progressive.is_some()
                 {
                     return;
@@ -3416,9 +3936,7 @@ impl Worker {
                 progress,
                 model,
             } => {
-                if !self.karaoke.active
-                    || self.karaoke.fg_current() != gen_id
-                    || self.playing.map(|e| e.id) != Some(entry_id)
+                if self.karaoke.matches_fg(gen_id, entry_id, self.playing).is_none()
                     || self.karaoke.active_progressive.is_some()
                 {
                     return;
@@ -3437,16 +3955,16 @@ impl Worker {
             } => {
                 self.karaoke.apply_stats(stats);
                 self.karaoke.remember_cached(&track_key, &source_path, &cached);
-                if !self.karaoke.active
-                    || self.karaoke.fg_current() != gen_id
-                    || self.playing.map(|e| e.id) != Some(entry_id)
-                {
+                let Some(live_entry_id) = self.karaoke.matches_fg(gen_id, entry_id, self.playing)
+                else {
                     drop(pin);
+                    self.karaoke_prune_if_cache_off();
                     self.publish_karaoke();
                     return;
-                }
+                };
+                self.karaoke.fg_job = None;
                 self.karaoke.cancel_active_progressive();
-                self.karaoke_attach_cached(entry_id, cached, pin, false);
+                self.karaoke_attach_cached(live_entry_id, cached, pin, false);
                 self.publish_karaoke();
             }
             Msg::ProgressiveReady {
@@ -3458,13 +3976,11 @@ impl Worker {
                 fallback,
                 streaming_progress,
             } => {
-                if !self.karaoke.active
-                    || self.karaoke.fg_current() != gen_id
-                    || self.playing.map(|e| e.id) != Some(entry_id)
-                {
+                let Some(live_entry_id) = self.karaoke.matches_fg(gen_id, entry_id, self.playing)
+                else {
                     stems.cancel();
                     return;
-                }
+                };
                 let live_frame = astems::frame_for_secs(
                     self.position_now().as_secs_f64(),
                     stems.sample_rate(),
@@ -3481,7 +3997,7 @@ impl Worker {
                         prev.stems.cancel();
                     }
                     if let Some(prev) = self.karaoke.active_progressive.take() {
-                        prev.cancel();
+                        prev.stems.cancel();
                     }
                     let clamped = streaming_progress.clamp(0.0, 0.99);
                     self.karaoke.pending_progressive = Some(PendingProgressive {
@@ -3504,20 +4020,21 @@ impl Worker {
                 if let Some(prev) = self.karaoke.pending_progressive.take() {
                     prev.stems.cancel();
                 }
-                if let Some(prev) = self
-                    .karaoke
-                    .active_progressive
-                    .replace(Arc::clone(&stems))
-                {
-                    prev.cancel();
+                if let Some(prev) = self.karaoke.active_progressive.replace(ActiveProgressive {
+                    key: key.clone(),
+                    stems: Arc::clone(&stems),
+                    model,
+                    fallback,
+                }) {
+                    prev.stems.cancel();
                 }
                 self.karaoke.active_key = Some(key);
-                self.karaoke.attached_entry = Some(entry_id);
+                self.karaoke.attached_entry = Some(live_entry_id);
                 self.karaoke.phase = v::KaraokePhase::Ready { model, fallback };
                 self.karaoke.streaming_progress = Some(streaming_progress.clamp(0.0, 0.99));
                 self.playback.set_vocal_level(self.karaoke.vocal_level);
                 self.playback.set_vocal_solo(self.karaoke.solo_vocal);
-                self.playback.attach_progressive_stems(entry_id, stems);
+                self.playback.attach_progressive_stems(live_entry_id, stems);
                 self.publish_karaoke();
             }
             Msg::ProgressiveReset {
@@ -3525,18 +4042,16 @@ impl Worker {
                 entry_id,
                 model,
             } => {
-                if !self.karaoke.active
-                    || self.karaoke.fg_current() != gen_id
-                    || self.playing.map(|e| e.id) != Some(entry_id)
-                {
+                let Some(live_entry_id) = self.karaoke.matches_fg(gen_id, entry_id, self.playing)
+                else {
                     return;
-                }
+                };
                 let was_attached = self.karaoke.active_progressive.is_some()
-                    && self.karaoke.attached_entry == Some(entry_id);
+                    && self.karaoke.attached_entry == Some(live_entry_id);
                 self.karaoke.cancel_active_progressive();
                 if was_attached {
                     self.karaoke.attached_entry = None;
-                    self.playback.detach_stems(entry_id);
+                    self.playback.detach_stems(live_entry_id);
                 }
                 self.karaoke.phase = v::KaraokePhase::Separating {
                     progress: 0.0,
@@ -3549,12 +4064,10 @@ impl Worker {
                 entry_id,
                 progress,
             } => {
-                if !self.karaoke.active
-                    || self.karaoke.fg_current() != gen_id
-                    || self.playing.map(|e| e.id) != Some(entry_id)
-                {
+                let Some(live_entry_id) = self.karaoke.matches_fg(gen_id, entry_id, self.playing)
+                else {
                     return;
-                }
+                };
                 let clamped = progress.clamp(0.0, 0.99);
                 if let Some(mut pending) = self
                     .karaoke
@@ -3569,18 +4082,22 @@ impl Worker {
                     let live_chunk = pending.stems.chunk_for_frame(live_frame);
                     if pending.stems.total_chunks() == 0 || pending.stems.is_chunk_ready(live_chunk)
                     {
-                        self.karaoke.active_progressive = Some(Arc::clone(&pending.stems));
-                        self.karaoke.active_key = Some(pending.key);
-                        self.karaoke.attached_entry = Some(entry_id);
-                        self.karaoke.phase = v::KaraokePhase::Ready {
-                            model: pending.model,
-                            fallback: pending.fallback,
-                        };
+                        let stems = Arc::clone(&pending.stems);
+                        let model = pending.model;
+                        let fallback = pending.fallback;
+                        self.karaoke.active_key = Some(pending.key.clone());
+                        self.karaoke.active_progressive = Some(ActiveProgressive {
+                            key: pending.key,
+                            stems: Arc::clone(&stems),
+                            model,
+                            fallback,
+                        });
+                        self.karaoke.attached_entry = Some(live_entry_id);
+                        self.karaoke.phase = v::KaraokePhase::Ready { model, fallback };
                         self.karaoke.streaming_progress = Some(clamped);
                         self.playback.set_vocal_level(self.karaoke.vocal_level);
                         self.playback.set_vocal_solo(self.karaoke.solo_vocal);
-                        self.playback
-                            .attach_progressive_stems(entry_id, pending.stems);
+                        self.playback.attach_progressive_stems(live_entry_id, stems);
                         self.publish_karaoke();
                         return;
                     }
@@ -3612,27 +4129,27 @@ impl Worker {
             } => {
                 self.karaoke.apply_stats(stats);
                 self.karaoke.remember_cached(&track_key, &source_path, &cached);
-                if !self.karaoke.active
-                    || self.karaoke.fg_current() != gen_id
-                    || self.playing.map(|e| e.id) != Some(entry_id)
-                {
+                let Some(live_entry_id) = self.karaoke.matches_fg(gen_id, entry_id, self.playing)
+                else {
                     drop(pin);
+                    self.karaoke_prune_if_cache_off();
                     self.publish_karaoke();
                     return;
-                }
+                };
                 let want_save = self.karaoke.fg_save_flag.load(Ordering::Acquire);
                 let need_late_save = want_save && !cached.saved;
                 let key_for_save = cached.key.clone();
                 let track_for_save = self.playing.map(|e| e.track);
+                self.karaoke.fg_job = None;
                 self.karaoke.active_progressive = None;
                 self.karaoke.pending_progressive = None;
                 self.karaoke.streaming_progress = None;
-                self.karaoke_attach_cached(entry_id, cached, pin, want_save);
+                self.karaoke_attach_cached(live_entry_id, cached, pin, want_save);
                 if need_late_save
                     && let Some(track) = track_for_save
                 {
                     self.karaoke_dispatch_set_saved(
-                        Some(entry_id),
+                        Some(live_entry_id),
                         track,
                         track_key,
                         source_path,
@@ -3644,12 +4161,10 @@ impl Worker {
                 self.publish_karaoke();
             }
             Msg::Unavailable { gen_id, entry_id } => {
-                if !self.karaoke.active
-                    || self.karaoke.fg_current() != gen_id
-                    || self.playing.map(|e| e.id) != Some(entry_id)
-                {
+                if self.karaoke.matches_fg(gen_id, entry_id, self.playing).is_none() {
                     return;
                 }
+                self.karaoke.fg_job = None;
                 self.karaoke.cancel_active_progressive();
                 self.karaoke.phase = v::KaraokePhase::Unavailable;
                 self.publish_karaoke();
@@ -3659,17 +4174,16 @@ impl Worker {
                 entry_id,
                 message,
             } => {
-                if !self.karaoke.active
-                    || self.karaoke.fg_current() != gen_id
-                    || self.playing.map(|e| e.id) != Some(entry_id)
-                {
+                let Some(live_entry_id) = self.karaoke.matches_fg(gen_id, entry_id, self.playing)
+                else {
                     return;
-                }
+                };
+                self.karaoke.fg_job = None;
                 let had_progressive = self.karaoke.active_progressive.is_some();
                 self.karaoke.cancel_active_progressive();
-                if had_progressive && self.karaoke.attached_entry == Some(entry_id) {
+                if had_progressive && self.karaoke.attached_entry == Some(live_entry_id) {
                     self.karaoke.attached_entry = None;
-                    self.playback.detach_stems(entry_id);
+                    self.playback.detach_stems(live_entry_id);
                 }
                 self.karaoke.phase = v::KaraokePhase::Error(message);
                 self.publish_karaoke();
@@ -3836,27 +4350,53 @@ impl Worker {
                 self.toast_err(msg, None);
             }
             Msg::ApiPrepareProgress {
+                job_id,
                 track,
                 progress,
                 model,
             } => {
-                if self.karaoke.api_jobs.len() >= 32 && !self.karaoke.api_jobs.contains_key(&track)
+                if !self
+                    .karaoke
+                    .api_controls
+                    .get(&track)
+                    .is_some_and(|c| c.job_id == job_id)
                 {
-                    self.karaoke.api_jobs.clear();
+                    return;
                 }
-                self.karaoke
-                    .api_jobs
-                    .insert(track, ApiJobState::Preparing { progress, model });
+                self.karaoke.evict_finished_api_jobs(track);
+                self.karaoke.api_jobs.insert(
+                    track,
+                    ApiJobState::Preparing {
+                        job_id,
+                        progress,
+                        model,
+                    },
+                );
             }
             Msg::ApiPrepareReady {
+                job_id,
                 track,
                 track_key,
                 source_path,
                 cached,
+                pin,
                 stats,
             } => {
                 self.karaoke.apply_stats(stats);
                 self.karaoke.remember_cached(&track_key, &source_path, &cached);
+                if !self
+                    .karaoke
+                    .api_controls
+                    .get(&track)
+                    .is_some_and(|c| c.job_id == job_id)
+                {
+                    drop(pin);
+                    self.karaoke_prune_if_cache_off();
+                    self.publish_karaoke();
+                    return;
+                }
+                self.karaoke.api_controls.remove(&track);
+                self.karaoke.evict_finished_api_jobs(track);
                 let inst_bytes = std::fs::metadata(&cached.inst_path).map_or(0, |m| m.len());
                 let vocals_bytes = std::fs::metadata(&cached.vocals_path).map_or(0, |m| m.len());
                 self.karaoke.api_jobs.insert(
@@ -3868,14 +4408,46 @@ impl Worker {
                         vocals_path: cached.vocals_path,
                         inst_bytes,
                         vocals_bytes,
+                        _pin: pin,
                     },
                 );
                 self.publish_karaoke();
             }
-            Msg::ApiPrepareFailed { track, message } => {
+            Msg::ApiPrepareFailed {
+                job_id,
+                track,
+                message,
+            } => {
+                if !self
+                    .karaoke
+                    .api_controls
+                    .get(&track)
+                    .is_some_and(|c| c.job_id == job_id)
+                {
+                    return;
+                }
+                self.karaoke.api_controls.remove(&track);
+                self.karaoke.evict_finished_api_jobs(track);
                 self.karaoke
                     .api_jobs
                     .insert(track, ApiJobState::Failed(message));
+            }
+            Msg::ApiPrepareCancelled { job_id, track } => {
+                if !self
+                    .karaoke
+                    .api_controls
+                    .get(&track)
+                    .is_some_and(|c| c.job_id == job_id)
+                {
+                    return;
+                }
+                self.karaoke.api_controls.remove(&track);
+                if matches!(
+                    self.karaoke.api_jobs.get(&track),
+                    Some(ApiJobState::Preparing { job_id: cur, .. }) if *cur == job_id
+                ) {
+                    self.karaoke.api_jobs.remove(&track);
+                }
             }
         }
     }
@@ -3886,7 +4458,7 @@ impl Worker {
 
     fn api_job_json(state: &ApiJobState) -> serde_json::Value {
         match state {
-            ApiJobState::Preparing { progress, model } => serde_json::json!({
+            ApiJobState::Preparing { progress, model, .. } => serde_json::json!({
                 "status": "preparing",
                 "progress": progress,
                 "model": model,
@@ -3898,6 +4470,7 @@ impl Worker {
                 vocals_path,
                 inst_bytes,
                 vocals_bytes,
+                ..
             } => serde_json::json!({
                 "status": "ready",
                 "progress": 1.0,
@@ -3949,6 +4522,9 @@ impl Worker {
             return;
         }
         if let Some(s @ ApiJobState::Preparing { .. }) = self.karaoke.api_jobs.get(&track) {
+            if let Some(ctrl) = self.karaoke.api_controls.get(&track) {
+                ctrl.last_polled_ms.store(now_unix_ms(), Ordering::Release);
+            }
             if let Some(p) = audio_override {
                 let _ = std::fs::remove_file(p);
             }
@@ -3987,6 +4563,7 @@ impl Worker {
             })
             .cloned()
         {
+            let pin = self.karaoke.cache.pin(&hit.key).ok();
             let inst_bytes = std::fs::metadata(&hit.inst_path).map_or(0, |m| m.len());
             let vocals_bytes = std::fs::metadata(&hit.vocals_path).map_or(0, |m| m.len());
             let st = ApiJobState::Ready {
@@ -3996,22 +4573,38 @@ impl Worker {
                 vocals_path: hit.vocals_path,
                 inst_bytes,
                 vocals_bytes,
+                _pin: pin,
             };
             let json = Self::api_job_json(&st);
+            self.karaoke.evict_finished_api_jobs(track);
             self.karaoke.api_jobs.insert(track, st);
             reply.send(Ok(json));
             return;
         }
 
+        let job_id = self.karaoke.bump_api_job();
         let model = provisional_model(opts.pref, opts.device);
         let init_state = ApiJobState::Preparing {
+            job_id,
             progress: 0.0,
             model,
         };
         let json = Self::api_job_json(&init_state);
+        self.karaoke.evict_finished_api_jobs(track);
         self.karaoke.api_jobs.insert(track, init_state);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let last_polled_ms = Arc::new(AtomicU64::new(now_unix_ms()));
+        self.karaoke.api_controls.insert(
+            track,
+            ApiJobControl {
+                job_id,
+                cancel: Arc::clone(&cancel),
+                last_polled_ms: Arc::clone(&last_polled_ms),
+            },
+        );
         let cleanup_path = cleanup_source.then(|| source_path.clone());
         let job = ApiPrepareJob {
+            job_id,
             track,
             track_key,
             source_path,
@@ -4020,12 +4613,15 @@ impl Worker {
             offline: self.effective_offline(),
             available: self.karaoke.available,
             locale: self.locale(),
+            cancel,
+            last_polled_ms,
         };
         if let Some(tx) = self.karaoke.ensure_worker()
             && tx.send(WorkerCmd::ApiPrepare(job)).is_ok()
         {
             reply.send(Ok(json));
         } else {
+            self.karaoke.api_controls.remove(&track);
             if let Some(p) = cleanup_path {
                 let _ = std::fs::remove_file(p);
             }
@@ -4037,6 +4633,23 @@ impl Worker {
         }
     }
 
+    /// Handles `DELETE /v1/stems/{track}` from a paired owner Mesh peer: cancels
+    /// an in-flight or queued separation job so abandoned CPU/GPU work stops quickly.
+    pub(crate) fn api_karaoke_cancel(&mut self, track: TrackId) {
+        if let Some(ctrl) = self.karaoke.api_controls.remove(&track) {
+            ctrl.cancel.store(true, Ordering::Release);
+        }
+        if matches!(
+            self.karaoke.api_jobs.get(&track),
+            Some(ApiJobState::Preparing { .. })
+        ) {
+            self.karaoke.api_jobs.remove(&track);
+        }
+        if let Some(handle) = &self.karaoke.worker {
+            let _ = handle.tx.send(WorkerCmd::ApiCancel(track));
+        }
+    }
+
     /// Handles `GET /v1/stems/{track}/status` and stem file path resolution.
     pub(crate) fn api_karaoke_status(
         &mut self,
@@ -4044,6 +4657,9 @@ impl Worker {
         pref: v::StemModelPref,
         reply: v::ApiReply,
     ) {
+        if let Some(ctrl) = self.karaoke.api_controls.get(&track) {
+            ctrl.last_polled_ms.store(now_unix_ms(), Ordering::Release);
+        }
         if let Some(st) = self.karaoke.api_jobs.get(&track) {
             let still_valid = match st {
                 ApiJobState::Ready {
@@ -4077,6 +4693,7 @@ impl Worker {
                 })
                 .cloned()
         {
+            let pin = self.karaoke.cache.pin(&hit.key).ok();
             let inst_bytes = std::fs::metadata(&hit.inst_path).map_or(0, |m| m.len());
             let vocals_bytes = std::fs::metadata(&hit.vocals_path).map_or(0, |m| m.len());
             let st = ApiJobState::Ready {
@@ -4086,8 +4703,10 @@ impl Worker {
                 vocals_path: hit.vocals_path,
                 inst_bytes,
                 vocals_bytes,
+                _pin: pin,
             };
             let json = Self::api_job_json(&st);
+            self.karaoke.evict_finished_api_jobs(track);
             self.karaoke.api_jobs.insert(track, st);
             reply.send(Ok(json));
             return;
@@ -4411,6 +5030,13 @@ mod tests {
         });
         assert_eq!(mock.state().vocal_levels.last().copied(), Some(1.0));
         assert_eq!(mock.state().vocal_solos.last().copied(), Some(false));
+
+        // KaraokeRetryCurrent reactivates and attaches stems without needing a toggle cycle.
+        rt.send(v::Command::KaraokeRetryCurrent);
+        wait_until("retry activates and reaches Ready", Duration::from_secs(5), || {
+            let k = &rt.state().karaoke;
+            k.active && matches!(k.phase, v::KaraokePhase::Ready { .. })
+        });
     }
 
     #[test]
@@ -4517,6 +5143,14 @@ mod tests {
         }
         assert_eq!(mock2.state().vocal_levels[0], 1.0);
         assert!(!mock2.state().vocal_solos[0]);
+    }
+
+    #[test]
+    fn cache_budget_bytes_handles_off_finite_and_unlimited() {
+        assert_eq!(cache_budget_bytes(v::KARAOKE_CACHE_MB_OFF), 0);
+        assert_eq!(cache_budget_bytes(64), 128 * 1024 * 1024);
+        assert_eq!(cache_budget_bytes(1024), 1024 * 1024 * 1024);
+        assert_eq!(cache_budget_bytes(v::KARAOKE_CACHE_MB_UNLIMITED), u64::MAX);
     }
 
     #[test]
@@ -5069,21 +5703,25 @@ mod tests {
 
     #[test]
     fn pending_work_preserves_unload_gpu_when_foreground_arrives() {
+        let (tx, _rx) = crossbeam_channel::unbounded();
         let mut pending = PendingWork::default();
-        pending.push(WorkerCmd::UnloadGpu);
-        pending.push(WorkerCmd::Foreground(FgJob {
-            gen_id: 1,
-            entry_id: 1,
-            track: TrackId::new(),
-            track_key: "k".into(),
-            source_path: PathBuf::from("song.flac"),
-            start_pos_s: 0.0,
-            opts: SeparationOptions::default(),
-            save_after: false,
-            offline: true,
-            available: false,
-            locale: Locale::En,
-        }));
+        pending.push(WorkerCmd::UnloadGpu, &tx);
+        pending.push(
+            WorkerCmd::Foreground(FgJob {
+                gen_id: 1,
+                entry_id: 1,
+                track: TrackId::new(),
+                track_key: "k".into(),
+                source_path: PathBuf::from("song.flac"),
+                start_pos_s: 0.0,
+                opts: SeparationOptions::default(),
+                save_after: false,
+                offline: true,
+                available: false,
+                locale: Locale::En,
+            }),
+            &tx,
+        );
         assert!(
             pending.unload_gpu_requested,
             "Foreground arrival must not discard pending GpuArbiter eviction"
@@ -5159,5 +5797,368 @@ mod tests {
 
         align_thread.join().unwrap();
         assert!(align_done.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn fg_identity_matches_same_track_restart_and_rejects_other_tracks() {
+        let dir = tempfile::tempdir().unwrap();
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        let mut ks = KaraokeState::new(
+            dir.path().join("stems"),
+            dir.path().join("models"),
+            tx,
+        );
+        ks.active = true;
+        let gen_id = ks.bump_fg();
+        let track_a = TrackId::new();
+        let track_b = TrackId::new();
+        ks.fg_job = Some(FgIdentity {
+            gen_id,
+            origin_entry_id: 10,
+            track: track_a,
+            source_path: PathBuf::from("a.flac"),
+            model_pref: astems::StemModelPref::Auto,
+        });
+
+        // Same entry_id (e.g. Repeat One) matches directly.
+        assert_eq!(
+            ks.matches_fg(gen_id, 10, Some(Entry { id: 10, track: track_a })),
+            Some(10)
+        );
+        // New entry_id for the exact same track (e.g. Repeat All / re-click)
+        // still matches the in-flight job and returns the new live entry_id!
+        assert_eq!(
+            ks.matches_fg(gen_id, 10, Some(Entry { id: 42, track: track_a })),
+            Some(42)
+        );
+        // A different track never matches.
+        assert_eq!(
+            ks.matches_fg(gen_id, 10, Some(Entry { id: 43, track: track_b })),
+            None
+        );
+        // Stale gen_id never matches.
+        assert_eq!(
+            ks.matches_fg(gen_id + 1, 10, Some(Entry { id: 42, track: track_a })),
+            None
+        );
+    }
+
+    #[test]
+    fn api_poll_stale_respects_threshold() {
+        let now = now_unix_ms();
+        let fresh = AtomicU64::new(now);
+        assert!(!api_poll_stale(&fresh));
+
+        let unset = AtomicU64::new(0);
+        assert!(!api_poll_stale(&unset));
+
+        let expired = AtomicU64::new(now.saturating_sub(API_POLL_STALE_MS + 1_000));
+        assert!(api_poll_stale(&expired));
+    }
+
+    #[test]
+    fn cached_track_restart_reattaches_immediately_and_api_cancel_is_safe() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        let lib_dir = dir.path().join("lib");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(&lib_dir).unwrap();
+
+        let lib = Library::open_in_memory().unwrap();
+        let tracks = make_local_tracks(&lib, &lib_dir, 1);
+        let c0 = seed_cached_stems(&data_dir, tracks[0].0, &tracks[0].1, StemModelUsed::KimVocal2, None);
+
+        let mock = KaraokeMockPlayback::default();
+        let rt = start_test_runtime(
+            &data_dir,
+            RuntimeConfig {
+                library: lib,
+                streams: Vec::new(),
+                library_dir: lib_dir,
+                prefs: v::Prefs::default(),
+                prefs_path: Some(data_dir.join("prefs.json")),
+                settings_path: None,
+                import: None,
+            },
+            mock.clone(),
+        );
+
+        rt.send(v::Command::PlayTracks {
+            tracks: vec![tracks[0].0],
+            start: 0,
+            context: v::QueueOrigin::Library,
+        });
+        wait_until("track 0 plays", Duration::from_secs(5), || {
+            mock.state().played.len() == 1
+        });
+        rt.send(v::Command::KaraokeToggle);
+        wait_until("track 0 ready", Duration::from_secs(5), || {
+            matches!(rt.state().karaoke.phase, v::KaraokePhase::Ready { .. })
+        });
+        assert_eq!(mock.state().attached.len(), 1);
+
+        // Restart the same track (allocating a brand-new queue entry_id).
+        // Because stems are already in `known_stems`, `start()` passes them
+        // directly into `play(..., Some(stems))` with zero `Separating` flash.
+        rt.send(v::Command::PlayTracks {
+            tracks: vec![tracks[0].0],
+            start: 0,
+            context: v::QueueOrigin::Library,
+        });
+        wait_until("restarted track starts directly with cached stems", Duration::from_secs(5), || {
+            mock.state().played.len() == 2
+                && matches!(rt.state().karaoke.phase, v::KaraokePhase::Ready { .. })
+        });
+        assert_eq!(
+            mock.state().played[1].stems.as_ref(),
+            Some(&PlayStems::new(c0.inst_path, c0.vocals_path))
+        );
+
+        // Cancelling a non-existent / already-cached API stem job is a safe no-op.
+        rt.send(v::Command::ApiKaraokeCancel(tracks[0].0));
+        rt.send(v::Command::Seek(Duration::from_secs(12)));
+        wait_until("karaoke stays ready after seek and api cancel", Duration::from_secs(3), || {
+            matches!(rt.state().karaoke.phase, v::KaraokePhase::Ready { .. })
+        });
+    }
+
+    #[test]
+    fn same_track_restart_preserves_in_flight_progressive_stems_and_commits_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        let lib_dir = dir.path().join("lib");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(&lib_dir).unwrap();
+
+        let lib = Library::open_in_memory().unwrap();
+        let tracks = make_local_tracks(&lib, &lib_dir, 1);
+        let cached = seed_cached_stems(&data_dir, tracks[0].0, &tracks[0].1, StemModelUsed::KimVocal2, None);
+        let cache = StemCache::from_data_dir(&data_dir);
+
+        let mock = KaraokeMockPlayback::default();
+        let state = Arc::new(parking_lot::RwLock::new(v::ViewState::default()));
+        let (in_tx, _in_rx) = crossbeam_channel::unbounded();
+        let mut w = Worker::new_with(
+            RuntimeConfig {
+                library: lib,
+                streams: Vec::new(),
+                library_dir: lib_dir,
+                prefs: v::Prefs::default(),
+                prefs_path: Some(data_dir.join("prefs.json")),
+                settings_path: None,
+                import: None,
+            },
+            Box::new(mock.clone()),
+            Arc::clone(&state),
+            Arc::new(|| {}),
+            in_tx,
+            test_options(&data_dir),
+        );
+
+        w.offline = true;
+        w.karaoke.available = false;
+        w.play_tracks(&[tracks[0].0], Some(0), v::QueueOrigin::Library);
+        let entry1 = w.playing.expect("first entry").id;
+        w.karaoke.active = true;
+        w.karaoke.active_entry = Some(entry1);
+        let gen_id = w.karaoke.bump_fg();
+        w.karaoke.fg_job = Some(FgIdentity {
+            gen_id,
+            origin_entry_id: entry1,
+            track: tracks[0].0,
+            source_path: tracks[0].1.clone(),
+            model_pref: to_align_pref(w.state.read().prefs.karaoke_model),
+        });
+
+        // Chunk 0 is ready, chunk 1 is still separating on CPU (50% done).
+        let stems = ProgressiveStems::new(44_100, 44_100 * 16, 44_100 * 8);
+        stems.push_chunk(
+            0,
+            0,
+            vec![0.1; 44_100 * 8],
+            vec![0.1; 44_100 * 8],
+            vec![0.2; 44_100 * 8],
+            vec![0.2; 44_100 * 8],
+        );
+        w.karaoke_msg(Msg::ProgressiveReady {
+            gen_id,
+            entry_id: entry1,
+            key: cached.key.clone(),
+            stems: Arc::clone(&stems),
+            model: v::StemModelUsed::KimVocal2,
+            fallback: None,
+            streaming_progress: 0.5,
+        });
+        {
+            let st = mock.state();
+            assert_eq!(st.progressive_attached.len(), 1);
+            assert_eq!(st.progressive_attached[0].0, entry1);
+            assert!(Arc::ptr_eq(&st.progressive_attached[0].1, &stems));
+        }
+
+        // Seeking into unseparated chunk 1 requests priority for chunk 1.
+        w.karaoke_on_seek(Duration::from_secs(10));
+        assert_eq!(stems.take_priority_chunk(), Some(1));
+
+        // Restarting the exact same track creates a new entry_id (`entry2`),
+        // but MUST keep the in-flight job alive and immediately reattach chunk 0.
+        w.play_tracks(&[tracks[0].0], Some(0), v::QueueOrigin::Library);
+        let entry2 = w.playing.expect("restarted entry").id;
+        assert_ne!(entry1, entry2);
+        assert!(
+            !stems.is_cancelled(),
+            "same-track restart must not cancel in-flight ProgressiveStems"
+        );
+        assert_eq!(
+            w.karaoke.fg_current(),
+            gen_id,
+            "same-track restart must not bump fg_gen and kill separation"
+        );
+        {
+            let st = mock.state();
+            assert_eq!(st.progressive_attached.len(), 2);
+            assert_eq!(st.progressive_attached[1].0, entry2);
+            assert!(Arc::ptr_eq(&st.progressive_attached[1].1, &stems));
+        }
+        assert!(matches!(
+            state.read().karaoke.phase,
+            v::KaraokePhase::Ready {
+                model: v::StemModelUsed::KimVocal2,
+                ..
+            }
+        ));
+
+        // When the original job finishes and emits StemsCached with `entry1`,
+        // `matches_fg` routes it to `entry2` and upgrades to cached Opus stems!
+        let pin = cache.pin(&cached.key).unwrap();
+        let stats = cache.stats();
+        w.karaoke_msg(Msg::StemsCached {
+            gen_id,
+            entry_id: entry1,
+            track_key: tracks[0].0.to_string(),
+            source_path: tracks[0].1.clone(),
+            cached: cached.clone(),
+            pin,
+            stats,
+        });
+        assert_eq!(state.read().karaoke.streaming_progress, None);
+        assert_eq!(mock.state().attached.len(), 1);
+        assert_eq!(mock.state().attached[0].0, entry2);
+        assert_eq!(mock.state().attached[0].1, cached.inst_path);
+    }
+
+    #[test]
+    fn api_cancel_and_retry_job_id_prevents_stale_cancel_clobbering_new_job() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        let lib_dir = dir.path().join("lib");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(&lib_dir).unwrap();
+
+        let lib = Library::open_in_memory().unwrap();
+        let tracks = make_local_tracks(&lib, &lib_dir, 1);
+        let track = tracks[0].0;
+        let cached = seed_cached_stems(&data_dir, track, &tracks[0].1, StemModelUsed::KimVocal2, None);
+        let cache = StemCache::from_data_dir(&data_dir);
+
+        let mock = KaraokeMockPlayback::default();
+        let state = Arc::new(parking_lot::RwLock::new(v::ViewState::default()));
+        let (in_tx, _in_rx) = crossbeam_channel::unbounded();
+        let mut w = Worker::new_with(
+            RuntimeConfig {
+                library: lib,
+                streams: Vec::new(),
+                library_dir: lib_dir,
+                prefs: v::Prefs {
+                    karaoke_cache_mb: v::KARAOKE_CACHE_MB_OFF,
+                    ..v::Prefs::default()
+                },
+                prefs_path: Some(data_dir.join("prefs.json")),
+                settings_path: None,
+                import: None,
+            },
+            Box::new(mock),
+            Arc::clone(&state),
+            Arc::new(|| {}),
+            in_tx,
+            test_options(&data_dir),
+        );
+
+        // Simulate job #1 Preparing -> cancelled -> job #2 Preparing.
+        let job1 = w.karaoke.bump_api_job();
+        w.karaoke.api_controls.insert(
+            track,
+            ApiJobControl {
+                job_id: job1,
+                cancel: Arc::new(AtomicBool::new(false)),
+                last_polled_ms: Arc::new(AtomicU64::new(now_unix_ms())),
+            },
+        );
+        w.karaoke.api_jobs.insert(
+            track,
+            ApiJobState::Preparing {
+                job_id: job1,
+                progress: 0.25,
+                model: v::StemModelUsed::KimVocal2,
+            },
+        );
+
+        w.api_karaoke_cancel(track);
+        assert!(!w.karaoke.api_jobs.contains_key(&track));
+        assert!(!w.karaoke.api_controls.contains_key(&track));
+
+        // Phone immediately retries (`job2`).
+        let job2 = w.karaoke.bump_api_job();
+        w.karaoke.api_controls.insert(
+            track,
+            ApiJobControl {
+                job_id: job2,
+                cancel: Arc::new(AtomicBool::new(false)),
+                last_polled_ms: Arc::new(AtomicU64::new(now_unix_ms())),
+            },
+        );
+        w.karaoke.api_jobs.insert(
+            track,
+            ApiJobState::Preparing {
+                job_id: job2,
+                progress: 0.0,
+                model: v::StemModelUsed::KimVocal2,
+            },
+        );
+
+        // Late Cancelled and Failed from `job1` MUST NOT touch `job2`!
+        w.karaoke_msg(Msg::ApiPrepareCancelled { job_id: job1, track });
+        w.karaoke_msg(Msg::ApiPrepareFailed {
+            job_id: job1,
+            track,
+            message: "stale".into(),
+        });
+        assert!(
+            matches!(
+                w.karaoke.api_jobs.get(&track),
+                Some(ApiJobState::Preparing { job_id, .. }) if *job_id == job2
+            ),
+            "stale cancel/fail from job1 must not clobber job2"
+        );
+        assert_eq!(w.karaoke.api_controls.get(&track).map(|c| c.job_id), Some(job2));
+
+        // When `job2` finishes with a pin, `karaoke_cache_mb = Off` pruning
+        // MUST NOT delete the `.opus` files before the phone downloads them!
+        let pin = cache.pin(&cached.key).ok();
+        let stats = cache.stats();
+        w.karaoke_msg(Msg::ApiPrepareReady {
+            job_id: job2,
+            track,
+            track_key: track.to_string(),
+            source_path: tracks[0].1.clone(),
+            cached: cached.clone(),
+            pin,
+            stats,
+        });
+        w.karaoke_prune_if_cache_off();
+        assert!(
+            cached.inst_path.is_file() && cached.vocals_path.is_file(),
+            "ApiJobState::Ready pin must protect stems from Off-cache pruning"
+        );
     }
 }

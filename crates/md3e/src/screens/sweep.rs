@@ -347,7 +347,7 @@ fn spec(id: SettingId) -> Spec {
         S::LyricsModels => Spec::Fixed(List, "a «Модели» row that opens the list; the sweep never opens it and never presses «Скачать» / delete"),
         S::KaraokeCache => Spec::Count(
             |p| &mut p.karaoke_cache_mb,
-            v::KARAOKE_CACHE_MB_MIN as f32,
+            0.0,
             v::KARAOKE_CACHE_MB_MAX as f32,
             128.0,
         ),
@@ -445,6 +445,7 @@ fn spec(id: SettingId) -> Spec {
         S::NetBgUpgrades => Spec::Switch(|p| &mut p.net_bg_upgrades),
         S::NetBgPreviews => Spec::Switch(|p| &mut p.net_bg_previews),
         S::AppUpdates => Spec::Fixed(Kind::Action, "checks GitHub Releases; never triggered by the sweep"),
+        S::Storage => Spec::Fixed(Kind::Action, "shows disk usage and clears caches; never triggered by the sweep"),
         S::DiagnosticLogs => Spec::Fixed(Kind::Action, "collects, saves or uploads diagnostic logs; never triggered by the sweep"),
         S::CloudBackupEnabled => Spec::Fixed(Kind::Switch, "kept in settings.toml; the sweep never starts cloud uploads"),
         S::CloudBackupProvider => Spec::Fixed(Segments, "kept in settings.toml; the sweep never switches cloud backend"),
@@ -964,7 +965,7 @@ mod tests {
             | S::GraphOpenData | S::GraphPersonal | S::LibraryAsTaste | S::DislikeInRecs | S::DemoProfile | S::FirstRun | S::CoverSpinSpeed
             | S::CoverPulseStrength | S::HomeSections | S::Preset(_) | S::ApiEnabled | S::ApiAccess | S::ApiPort
             | S::ApiTokens | S::MeshEnabled | S::MeshDevices | S::MeshNearby | S::MeshKeepMasters
-            | S::LowBandwidth | S::NetBgRecs | S::NetBgEnrichment | S::NetBgUpgrades | S::NetBgPreviews | S::AppUpdates | S::DiagnosticLogs
+            | S::LowBandwidth | S::NetBgRecs | S::NetBgEnrichment | S::NetBgUpgrades | S::NetBgPreviews | S::AppUpdates | S::Storage | S::DiagnosticLogs
             | S::CloudBackupEnabled | S::CloudBackupProvider | S::CloudBackupAccount | S::CloudBackupLimit
             | S::LyricsKeepMisfits
             | S::KaraokeModel

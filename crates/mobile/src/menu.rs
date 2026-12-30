@@ -241,9 +241,15 @@ impl TrackMenu {
                     }
                 }
                 if from_player && state.karaoke.available {
+                    let base = karaoke_in(state.prefs.resolved_locale()).title;
+                    let label = if state.karaoke.active {
+                        format!("{base} · {}", crate::karaoke::mini_badge_text(state))
+                    } else {
+                        base.to_owned()
+                    };
                     let entry = MenuEntry {
-                        label: karaoke_in(state.prefs.resolved_locale()).title.to_owned(),
-                        icon: Some(Icon::GraphicEq),
+                        label,
+                        icon: None,
                         act: MenuItemAct::Karaoke,
                     };
                     if let Some(first) = g.first_mut() {
@@ -404,7 +410,16 @@ impl TrackMenu {
             let mut cui = ui.new_child(egui::UiBuilder::new().max_rect(content).id_salt("phone-track-menu-content"));
             cui.set_clip_rect(content.intersect(screen));
             let allow_list_drag = !dragging_sheet && !(can_expand && self.drag.is_some());
-            let (chosen, sy) = body(&mut cui, &track, &groups, &playlists, self.picker, from_player, allow_list_drag);
+            let (chosen, sy) = body(
+                &mut cui,
+                &track,
+                &groups,
+                &playlists,
+                self.picker,
+                from_player,
+                allow_list_drag,
+                state.karaoke.active,
+            );
             // While a press on the body waits for the axis it commits to,
             // the list is pinned where it was pressed: a few undecided
             // pixels must not read as scroll, or the body stops being
@@ -557,6 +572,7 @@ fn body(
     picker: bool,
     from_player: bool,
     scroll_drag: bool,
+    karaoke_active: bool,
 ) -> (Option<Act>, f32) {
     let theme = Theme::get(ui.ctx());
     let s = theme.scheme;
@@ -650,7 +666,12 @@ fn body(
             first_group = false;
             let gn = group.len();
             for (local_i, e) in group.iter().enumerate() {
-                if item(ui, ("item", gi, local_i), local_i, gn, e.icon.unwrap_or(Icon::MoreHoriz), &e.label) {
+                let clicked = if e.act == MenuItemAct::Karaoke {
+                    karaoke_item(ui, ("item", gi, local_i), local_i, gn, &e.label, karaoke_active)
+                } else {
+                    item(ui, ("item", gi, local_i), local_i, gn, e.icon.unwrap_or(Icon::MoreHoriz), &e.label)
+                };
+                if clicked {
                     act = Some(match e.act {
                         MenuItemAct::SaveYoutube => Act::SaveYoutube,
                         MenuItemAct::Karaoke => Act::Karaoke,
@@ -737,6 +758,34 @@ fn item(ui: &mut Ui, salt: impl std::hash::Hash + std::fmt::Debug, i: usize, n: 
     icon.widget(false, s.on_surface, 24.0).paint_at(ui, Rect::from_center_size(pos2(r.left() + 20.0 + 12.0, r.center().y), vec2(24.0, 24.0)));
     let style = TypeRole::TitleMedium.style();
     text::paint_line(ui, pos2(r.left() + 60.0, r.center().y - style.line_height * 0.5), label, style, s.on_surface, r.width() - 80.0);
+    resp.clicked()
+}
+
+fn karaoke_item(
+    ui: &mut Ui,
+    salt: impl std::hash::Hash + std::fmt::Debug,
+    i: usize,
+    n: usize,
+    label: &str,
+    active: bool,
+) -> bool {
+    let theme = Theme::get(ui.ctx());
+    let s = theme.scheme;
+    let (slot, _) = ui.allocate_exact_size(vec2(ui.available_width(), ITEM_H + JOIN), Sense::hover());
+    let r = Rect::from_min_size(slot.min, vec2(slot.width(), ITEM_H));
+    let id = ui.id().with(salt);
+    let resp = ui.interact(r, id, Sense::click());
+    let radii = item_radii(i, n);
+    let fill = if active { s.secondary_container } else { s.surface_container_high };
+    let ink = if active { s.on_secondary_container } else { s.on_surface };
+    paint::container(ui.painter(), r, radii, fill, Stroke::NONE);
+    let pressed = press_highlight(ui, &resp);
+    let layer = anim::fraction(ui.ctx(), id.with("l"), if pressed { 0.10 } else { 0.0 }, theme.motion.fast_effects);
+    paint::state_layer(ui.painter(), r, radii, ink, layer);
+    let icon_r = Rect::from_center_size(pos2(r.left() + 20.0 + 12.0, r.center().y), vec2(22.0, 22.0));
+    nikgob_md3e::screens::karaoke_ui::paint_mic_glyph(ui.painter(), icon_r, ink, active);
+    let style = if active { TypeRole::TitleMedium.emphasized() } else { TypeRole::TitleMedium.style() };
+    text::paint_line(ui, pos2(r.left() + 60.0, r.center().y - style.line_height * 0.5), label, style, ink, r.width() - 80.0);
     resp.clicked()
 }
 

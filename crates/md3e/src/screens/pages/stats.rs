@@ -54,9 +54,25 @@ pub fn show(ui: &mut Ui, state: &ViewState, pages: &mut PageState, out: &mut Vec
     let t = i18n::stats();
     let s = Theme::get(ui.ctx()).scheme;
 
-    // Trigger initial load if the page opened without a load in flight.
-    if !st.loaded && !st.loading {
-        out.push(Command::LoadStats(st.period));
+    // Trigger initial load once if the page opened without a load in flight.
+    // Debounce in egui temp state so 60 FPS frames don't spam `LoadStats`
+    // before the runtime has processed the first command and set `loading`.
+    let req_id = egui::Id::new("stats_initial_load_req_t");
+    if st.loaded || st.loading {
+        ui.ctx().data_mut(|d| d.remove::<f64>(req_id));
+    } else {
+        let now = ui.input(|i| i.time);
+        let remaining = ui.ctx().data(|d| d.get_temp::<f64>(req_id)).and_then(|t| {
+            let elapsed = now - t;
+            (0.0..5.0).contains(&elapsed).then_some(5.0 - elapsed)
+        });
+        if let Some(wait_s) = remaining {
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_secs_f64(wait_s.max(0.1)));
+        } else {
+            ui.ctx().data_mut(|d| d.insert_temp(req_id, now));
+            out.push(Command::LoadStats(st.period));
+        }
     }
 
     // Header row: title + subtitle on left, refresh button on far right.

@@ -178,6 +178,8 @@ pub(crate) struct Item {
     pub(super) slot: Option<Arc<Slot>>,
     /// Source identity for reusing a preloaded next item on manual `Play`.
     pub(super) reuse_key: Option<ReuseKey>,
+    /// Non-fatal stem open failure when `Item::open` fell back to original audio.
+    pub(super) stem_open_error: Option<String>,
 }
 
 impl Item {
@@ -188,23 +190,55 @@ impl Item {
         let mut hint = item.duration_hint;
         let mut gain_db = item.gain_db;
 
-        let (src, src_rate, src_channels, total_src, backup, stems) =
+        let (src, src_rate, src_channels, total_src, backup, stems, stem_open_error) =
             if let Some(stems) = item.stems {
-                let pair = StemPair::open(&stems.inst, &stems.vocals).map_err(|e| (id, e))?;
-                let src_rate = pair.sample_rate();
-                let src_channels = pair.channels();
-                let total_src = pair
-                    .total_frames()
-                    .or_else(|| hint.map(|d| (d.as_secs_f64() * f64::from(src_rate)).round() as u64))
-                    .filter(|&n| n > 0);
-                (
-                    ActiveSource::Stems(pair),
-                    src_rate,
-                    src_channels,
-                    total_src,
-                    Some(OriginalSource::Deferred(item.source)),
-                    Some(stems),
-                )
+                match StemPair::open(&stems.inst, &stems.vocals) {
+                    Ok(pair) => {
+                        let src_rate = pair.sample_rate();
+                        let src_channels = pair.channels();
+                        let total_src = pair
+                            .total_frames()
+                            .or_else(|| {
+                                hint.map(|d| (d.as_secs_f64() * f64::from(src_rate)).round() as u64)
+                            })
+                            .filter(|&n| n > 0);
+                        (
+                            ActiveSource::Stems(pair),
+                            src_rate,
+                            src_channels,
+                            total_src,
+                            Some(OriginalSource::Deferred(item.source)),
+                            Some(stems),
+                            None,
+                        )
+                    }
+                    Err(e) => {
+                        log::warn!(
+                            "karaoke stems failed to open for item {id}, falling back to original audio: {e}"
+                        );
+                        let (src, gain_override, dur_override) =
+                            open_single_source(item.source, slot.clone()).map_err(|e| (id, e))?;
+                        gain_db = gain_override.unwrap_or(gain_db);
+                        hint = dur_override.or(hint);
+                        let src_rate = src.sample_rate();
+                        let src_channels = src.channels();
+                        let total_src = src
+                            .total_frames()
+                            .or_else(|| {
+                                hint.map(|d| (d.as_secs_f64() * f64::from(src_rate)).round() as u64)
+                            })
+                            .filter(|&n| n > 0);
+                        (
+                            ActiveSource::Single(src),
+                            src_rate,
+                            src_channels,
+                            total_src,
+                            None,
+                            None,
+                            Some(e.to_string()),
+                        )
+                    }
+                }
             } else {
                 let (src, gain_override, dur_override) =
                     open_single_source(item.source, slot.clone()).map_err(|e| (id, e))?;
@@ -223,6 +257,7 @@ impl Item {
                     src_rate,
                     src_channels,
                     total_src,
+                    None,
                     None,
                     None,
                 )
@@ -245,6 +280,7 @@ impl Item {
             speed: Speed::new(fx.speed),
             slot,
             reuse_key,
+            stem_open_error,
         })
         .inspect(|item| {
             if let Some(s) = &item.slot {
@@ -758,6 +794,20 @@ pub(super) enum StreamRead {
     Eof,
 }
 
+/// A decoder failure can belong to the item being output or to the item that
+/// was read ahead through its resampler at a gapless join.
+#[derive(Debug)]
+pub(super) struct ActiveReadError {
+    pub(super) next_id: Option<u64>,
+    pub(super) error: DecodeError,
+}
+
+impl From<DecodeError> for ActiveReadError {
+    fn from(error: DecodeError) -> Self {
+        Self { next_id: None, error }
+    }
+}
+
 impl Stream {
     pub(super) fn new(item: &Item, cfg: Cfg) -> Result<Self, DecodeError> {
         let ratio = item.ratio(cfg.rate);
@@ -843,6 +893,22 @@ impl Stream {
         Ok(())
     }
 
+    /// The follower failed before the join. Flush the current item's tail,
+    /// discarding any output past the join from earlier successful read-ahead.
+    pub(super) fn finish_without_next(&mut self) -> Result<(), DecodeError> {
+        self.chained = false;
+        self.chain_id = None;
+        let boundary = self.boundary.take();
+        self.inst.raw.clear();
+        self.flush(self.src_channels)?;
+        if let Some(end) = boundary {
+            let remaining = end.saturating_sub(self.handed) as usize;
+            let keep = self.ready_frames().min(remaining) * self.cfg.channels;
+            self.inst.ready.truncate(self.inst.ready_pos + keep);
+        }
+        Ok(())
+    }
+
     /// Appends up to `want` frames to `out` (and identically to `voc_out`
     /// when dual-stem playback is active). With `chain`, the end of a single-
     /// source `item` flows straight into the start of the next item (same
@@ -856,7 +922,7 @@ impl Stream {
         want: usize,
         out: &mut Vec<f32>,
         voc_out: Option<&mut Vec<f32>>,
-    ) -> Result<StreamRead, DecodeError> {
+    ) -> Result<StreamRead, ActiveReadError> {
         loop {
             let limit = self.boundary.map(|b| b.saturating_sub(self.handed));
             let target = limit.map_or(want, |l| want.min(l as usize));
@@ -867,7 +933,12 @@ impl Stream {
             let status = if self.chained {
                 match chain.as_deref_mut() {
                     Some(next) => match &mut next.src {
-                        ActiveSource::Single(src) => src.read(&mut self.inst.raw)?,
+                        ActiveSource::Single(src) => src
+                            .read(&mut self.inst.raw)
+                            .map_err(|error| ActiveReadError {
+                                next_id: Some(next.id),
+                                error,
+                            })?,
                         ActiveSource::Stems(_) | ActiveSource::Progressive(_) => ReadStatus::Eof,
                     },
                     None => ReadStatus::Eof,
@@ -923,7 +994,7 @@ impl Stream {
                             Err(e) => {
                                 self.inst.raw.truncate(start_inst);
                                 voc.raw.truncate(start_voc);
-                                return Err(e);
+                                return Err(e.into());
                             }
                         }
                     }
@@ -1115,7 +1186,7 @@ impl Active {
         out: &mut Vec<f32>,
         mut voc_out: Option<&mut Vec<f32>>,
         chain: Option<&mut Item>,
-    ) -> Result<StreamRead, DecodeError> {
+    ) -> Result<StreamRead, ActiveReadError> {
         if self.ring.is_some() {
             return Ok(self.read_ring(cfg, want, out, voc_out));
         }

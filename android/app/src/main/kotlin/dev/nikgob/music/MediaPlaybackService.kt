@@ -330,6 +330,8 @@ class MediaPlaybackService : Service() {
     override fun onCreate() {
         super.onCreate()
         NativeBridge.initContext(this)
+        NativeBridge.ensureConnectivityTracker(applicationContext)
+        NativeBridge.syncConnectivityState(applicationContext, force = false)
         if (!NativeBridge.hasActivity()) {
             NativeBridge.ensureHostStarted(this)
         }
@@ -465,6 +467,8 @@ class MediaPlaybackService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        NativeBridge.ensureConnectivityTracker(applicationContext)
+        NativeBridge.syncConnectivityState(applicationContext, force = false)
         if (intent != null) {
             val actionCode = intent.getIntExtra(EXTRA_ACTION, 0)
             if (!NativeBridge.hasActivity() && actionCode != NativeBridge.ACTION_STOP) {

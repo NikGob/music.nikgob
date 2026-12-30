@@ -925,12 +925,7 @@ impl Worker {
                             find,
                         ),
                     }
-                    match self.queue.skip_forward() {
-                        // Paused while it waited: the next one starts paused too.
-                        Some(n) if n.id != e.id && paused => self.start_kept_paused(n),
-                        Some(n) if n.id != e.id => self.start(n),
-                        _ => self.stop(),
-                    }
+                    self.skip_after_async_failure(e.id, paused);
                 }
             }
         } else if self.queue.peek_auto_next().is_some_and(|n| n.track == track) {

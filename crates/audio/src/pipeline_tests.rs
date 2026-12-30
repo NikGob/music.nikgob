@@ -47,6 +47,7 @@ fn item(id: u64, frames: u64) -> Item {
         speed: Speed::ONE,
         slot: None,
         reuse_key: None,
+        stem_open_error: None,
     }
 }
 
@@ -300,6 +301,7 @@ fn vowel_item(id: u64, rate: u32, frames: u64, speed: f32, keep_formants: bool) 
         speed: Speed::ONE,
         slot: None,
         reuse_key: None,
+        stem_open_error: None,
     };
     item.set_fx(ItemFx {
         speed,
@@ -464,6 +466,7 @@ fn dual_stem_active_preserves_linearity_across_speed_and_reverb() {
         speed: Speed::ONE,
         slot: None,
         reuse_key: None,
+        stem_open_error: None,
     };
     stem_item.set_fx(fx);
     let mut active = Active::new(stem_item);
@@ -507,6 +510,7 @@ fn dual_stem_active_preserves_linearity_across_speed_and_reverb() {
         speed: Speed::ONE,
         slot: None,
         reuse_key: None,
+        stem_open_error: None,
     };
     mixed_item.set_fx(fx);
     let mut ref_active = Active::new(mixed_item);
@@ -734,6 +738,7 @@ fn const_pcm_item(id: u64, frames: usize, value: f32) -> Item {
         speed: Speed::ONE,
         slot: None,
         reuse_key: None,
+        stem_open_error: None,
     }
 }
 

@@ -48,6 +48,10 @@ pub const CRASH: &str = "crash.log";
 const SCRUB_MARKER: &str = ".scrubbed-v2";
 /// Size at which the log starts over (the old one becomes `nikgob.log.1`).
 const MAX_BYTES: u64 = 5 * 1024 * 1024;
+/// Hard ceiling for total size of `logs/` on startup (active log excluded from deletion).
+const MAX_LOG_DIR_BYTES: u64 = 30 * 1024 * 1024;
+/// Maximum age (14 days) for archived/extra log files inside `logs/`.
+const MAX_ARCHIVED_LOG_AGE_SECS: u64 = 14 * 24 * 60 * 60;
 // Other crates' INFO was most of the log (symphonia alone 13 %): only their
 // warnings and errors are kept. `nikgob` covers every crate of the player
 // (a directive is a target prefix). RustyPipe's own records are its tracing
@@ -152,6 +156,7 @@ pub fn init() {
         migrate_legacy_logs(&old, &log_dir);
     }
     scrub_files_once(&log_dir, homes());
+    prune_logs_budget(&log_dir);
     if let Some(w) = Rotating::open(&log_dir) {
         builder.target(env_logger::Target::Pipe(Box::new(w)));
     }
@@ -250,6 +255,54 @@ fn reworded_line(line: &str) -> Option<Cow<'_, str>> {
         }
     }
     Some(Cow::Borrowed(line))
+}
+
+/// Enforces a hard age/size ceiling on archived log files in `dir` on startup
+/// (never deletes the active `nikgob.log` or the scrub marker).
+fn prune_logs_budget(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let now = std::time::SystemTime::now();
+    let max_age = std::time::Duration::from_secs(MAX_ARCHIVED_LOG_AGE_SECS);
+    let mut active_bytes = 0u64;
+    let mut archived: Vec<(PathBuf, u64, std::time::SystemTime)> = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = entry.metadata() else { continue };
+        if !meta.is_file() {
+            continue;
+        }
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name == SCRUB_MARKER {
+            continue;
+        }
+        if name == FILE {
+            active_bytes = active_bytes.saturating_add(meta.len());
+            continue;
+        }
+        let modified = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+        if now.duration_since(modified).is_ok_and(|age| age > max_age) {
+            let _ = std::fs::remove_file(&path);
+        } else {
+            archived.push((path, meta.len(), modified));
+        }
+    }
+    let mut total = active_bytes.saturating_add(archived.iter().map(|(_, len, _)| *len).sum());
+    if total <= MAX_LOG_DIR_BYTES {
+        return;
+    }
+    // Remove oldest archived log files first until within the total directory budget.
+    archived.sort_by_key(|(_, _, modified)| *modified);
+    for (path, len, _) in archived {
+        if total <= MAX_LOG_DIR_BYTES {
+            break;
+        }
+        if std::fs::remove_file(&path).is_ok() {
+            total = total.saturating_sub(len);
+        }
+    }
 }
 
 /// Scrubs legacy log files in `dir` at most once per scrubber version so normal

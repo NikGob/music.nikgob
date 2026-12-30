@@ -918,12 +918,22 @@ impl Worker {
             Command::WindowState { visible, focused } => self.window_state(visible, focused),
             Command::PlayFromYoutube => self.play_from_youtube(),
             Command::ClearStreamCache => {
+                if self.storage.cleaning_cache {
+                    return None;
+                }
+                let before: u64 = self.streams.iter().map(|s| s.cache_size()).sum();
                 for s in &self.streams {
                     s.clear_cache();
                 }
+                let after: u64 = self.streams.iter().map(|s| s.cache_size()).sum();
                 self.publish_stream_cache();
+                self.storage_changed();
                 let loc = self.locale();
-                self.toast_ok(nikgob_core::i18n::misc_toasts_in(loc).stream_cache_cleared, None);
+                if before > 0 && after == before {
+                    self.toast_err(nikgob_core::i18n::storage_in(loc).toast_failed, None);
+                } else {
+                    self.toast_ok(nikgob_core::i18n::misc_toasts_in(loc).stream_cache_cleared, None);
+                }
             }
             Command::SetPlaylistSync { playlist, mode } => self.set_playlist_sync(playlist, mode),
             Command::LoadDiscography(artist) => {

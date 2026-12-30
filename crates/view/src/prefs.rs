@@ -1107,6 +1107,15 @@ mod tests {
         assert_eq!(edited.karaoke_cache_mb, KARAOKE_CACHE_MB_MIN);
         assert!(edited.karaoke_show_button);
 
+        PrefPatch::KaraokeCacheMb(KARAOKE_CACHE_MB_OFF).apply(&mut edited);
+        assert_eq!(edited.karaoke_cache_mb, KARAOKE_CACHE_MB_OFF);
+
+        PrefPatch::KaraokeCacheMb(KARAOKE_CACHE_MB_UNLIMITED).apply(&mut edited);
+        assert_eq!(edited.karaoke_cache_mb, KARAOKE_CACHE_MB_UNLIMITED);
+        let unlimited_json = serde_json::to_string(&edited).unwrap();
+        let unlimited_back: Prefs = serde_json::from_str(&unlimited_json).unwrap();
+        assert_eq!(unlimited_back.karaoke_cache_mb, KARAOKE_CACHE_MB_UNLIMITED);
+
         PrefPatch::KaraokeCacheMb(50_000).apply(&mut edited);
         assert_eq!(edited.karaoke_cache_mb, KARAOKE_CACHE_MB_MAX);
 

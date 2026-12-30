@@ -109,6 +109,9 @@ impl Md3eUi {
             "devices" => S::MeshDevices,
             "keep-masters" => S::MeshKeepMasters,
             "api" => S::ApiEnabled,
+            "storage" => S::Storage,
+            "stream-cache" => S::StreamCache,
+            "karaoke-cache" => S::KaraokeCache,
             "system" | "name" => S::UserName,
             _ => S::CoverClickPause,
         });

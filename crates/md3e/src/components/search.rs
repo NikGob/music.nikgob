@@ -108,12 +108,15 @@ fn header(
                     .id(edit_id)
                     .frame(Frame::NONE)
                     .margin(Margin::ZERO)
-                    .font(font_id)
+                    .font(font_id.clone())
                     .text_color(ink)
+                    .layouter(&mut |ui, text, _| {
+                        crate::typography::layout_text_edit_bidi(ui, text, font_id.clone(), ink, f32::INFINITY)
+                    })
                     .desired_width(text_rect.width())
                     .min_size(vec2(text_rect.width(), row_h))
                     .vertical_align(Align::Center)
-                    .hint_text(RichText::new(placeholder).color(ink_variant))
+                    .hint_text(RichText::new(crate::typography::bidi_visual_runs(placeholder)).color(ink_variant))
                     .show(ui)
             },
         )

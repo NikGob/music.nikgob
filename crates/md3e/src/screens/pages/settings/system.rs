@@ -22,6 +22,8 @@ pub(super) fn show(ui: &mut Ui, state: &ViewState, p: &mut Prefs, pages: &mut Pa
 
     updates_group(ui, state, out);
 
+    super::storage::show(ui, state, p, pages, out);
+
     diagnostics_group(ui, state, pages, out);
 
     group(ui, st.g_startup);
@@ -544,7 +546,7 @@ mod tests {
         };
 
         let simple = run(false, 0.1);
-        for id in [Id::UserName, Id::AppUpdates, Id::DiagnosticLogs, Id::LowBandwidth] {
+        for id in [Id::UserName, Id::AppUpdates, Id::Storage, Id::DiagnosticLogs, Id::LowBandwidth] {
             assert!(simple.contains(&id), "Simple missing {id:?}: {simple:?}");
         }
         for id in [Id::NetBgPreviews, Id::FirstRun, Id::ApiEnabled] {
@@ -555,6 +557,7 @@ mod tests {
         for id in [
             Id::UserName,
             Id::AppUpdates,
+            Id::Storage,
             Id::DiagnosticLogs,
             Id::FirstRun,
             Id::LowBandwidth,

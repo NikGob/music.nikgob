@@ -11,16 +11,24 @@ use std::path::PathBuf;
 use nikgob_core::model::TrackId;
 use serde::{Deserialize, Serialize};
 
-/// Minimum allowed karaoke stem cache budget in MiB (`128 MiB`).
+/// Disables persistent stem caching (temporary stems are cleared after playback).
+pub const KARAOKE_CACHE_MB_OFF: u32 = 0;
+/// Minimum allowed finite karaoke stem cache budget in MiB (`128 MiB`).
 pub const KARAOKE_CACHE_MB_MIN: u32 = 128;
-/// Maximum allowed karaoke stem cache budget in MiB (`8 GiB`).
+/// Maximum allowed finite karaoke stem cache budget in MiB (`8 GiB`).
 pub const KARAOKE_CACHE_MB_MAX: u32 = 8192;
+/// Unbounded karaoke stem cache (never evicts stems automatically).
+pub const KARAOKE_CACHE_MB_UNLIMITED: u32 = u32::MAX;
 /// Default karaoke stem cache budget in MiB (`1 GiB`).
 pub const KARAOKE_CACHE_MB_DEFAULT: u32 = 1024;
 
-/// Clamps a karaoke stem cache budget (in MiB) to the supported range.
+/// Clamps a karaoke stem cache budget (in MiB) to the supported range,
+/// preserving the explicit [`KARAOKE_CACHE_MB_OFF`] (`0`) and
+/// [`KARAOKE_CACHE_MB_UNLIMITED`] (`u32::MAX`) sentinels.
 pub const fn clamp_karaoke_cache_mb(mb: u32) -> u32 {
-    if mb < KARAOKE_CACHE_MB_MIN {
+    if mb == KARAOKE_CACHE_MB_OFF || mb == KARAOKE_CACHE_MB_UNLIMITED {
+        mb
+    } else if mb < KARAOKE_CACHE_MB_MIN {
         KARAOKE_CACHE_MB_MIN
     } else if mb > KARAOKE_CACHE_MB_MAX {
         KARAOKE_CACHE_MB_MAX
@@ -300,10 +308,11 @@ mod tests {
 
     #[test]
     fn karaoke_cache_mb_clamp_and_model_pref_serde_round_trip() {
-        assert_eq!(clamp_karaoke_cache_mb(0), KARAOKE_CACHE_MB_MIN);
+        assert_eq!(clamp_karaoke_cache_mb(0), KARAOKE_CACHE_MB_OFF);
         assert_eq!(clamp_karaoke_cache_mb(64), 128);
         assert_eq!(clamp_karaoke_cache_mb(1024), 1024);
         assert_eq!(clamp_karaoke_cache_mb(99_999), KARAOKE_CACHE_MB_MAX);
+        assert_eq!(clamp_karaoke_cache_mb(KARAOKE_CACHE_MB_UNLIMITED), KARAOKE_CACHE_MB_UNLIMITED);
 
         for pref in [StemModelPref::Auto, StemModelPref::RoFormerOnly, StemModelPref::KimOnly] {
             let json = serde_json::to_string(&pref).unwrap();

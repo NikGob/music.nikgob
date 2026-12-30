@@ -5,6 +5,7 @@
 //! downloads `inst.opus` + `vocals.opus` with BLAKE3 integrity verification,
 //! and reports [`StemOffloadReport`] back to the runtime.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -13,7 +14,7 @@ use std::time::{Duration, Instant};
 use axum::body::Body;
 use futures_util::StreamExt as _;
 use nikgob_api::HASH_HEADER;
-use nikgob_runtime::RuntimeHandle;
+use nikgob_runtime::{RuntimeHandle, StemOffloadAction};
 use nikgob_view::{
     Command, StemFallbackReason, StemModelPref, StemModelUsed, StemOffloadJob, StemOffloadReport,
 };
@@ -24,15 +25,49 @@ use tokio::sync::mpsc;
 use crate::MeshClient;
 
 const JOBS: usize = 32;
-const REQ_WAIT: Duration = Duration::from_secs(15);
+const REQ_WAIT: Duration = Duration::from_secs(25);
 const UPLOAD_WAIT: Duration = Duration::from_secs(60);
-const DL_HEAD_WAIT: Duration = Duration::from_secs(15);
+const CANCEL_WAIT: Duration = Duration::from_secs(3);
+const DL_HEAD_WAIT: Duration = Duration::from_secs(20);
 const DL_STALL: Duration = Duration::from_secs(20);
-const POLL_EVERY: Duration = Duration::from_millis(400);
-const PREPARE_DEADLINE: Duration = Duration::from_secs(180);
+const POLL_EVERY: Duration = Duration::from_millis(500);
+/// Abort only when peer progress stalls for this long (CPU peers can legitimately
+/// take 4–7 minutes on a track and may briefly queue behind local karaoke or
+/// download an ONNX model on first use).
+const STALL_TIMEOUT: Duration = Duration::from_secs(180);
+/// Absolute safety cap even if progress creeps very slowly.
+const MAX_PREPARE_DEADLINE: Duration = Duration::from_secs(12 * 60);
+const MAX_PREPARE_RETRIES: u32 = 2;
+const MAX_STATUS_TRANSIENT: u32 = 4;
 const MAX_UPLOAD_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_STEM_BYTES: u64 = 64 * 1024 * 1024;
 const JSON_MAX: usize = 256 * 1024;
+
+#[derive(Debug)]
+enum CallErr {
+    /// Transient timeout / gateway error (502/503/504) worth retrying with backoff.
+    Transient(String),
+    /// Non-retryable client or protocol error.
+    Fatal(String),
+}
+
+impl CallErr {
+    fn into_user_code(self) -> String {
+        match self {
+            Self::Transient(_) => "peer_timeout".to_owned(),
+            Self::Fatal(msg) => msg,
+        }
+    }
+}
+
+fn transient_backoff(attempt: u32) -> Duration {
+    match attempt {
+        0 | 1 => Duration::from_millis(1200),
+        2 => Duration::from_secs(2),
+        3 => Duration::from_secs(4),
+        _ => Duration::from_secs(6),
+    }
+}
 
 #[derive(Clone)]
 struct Ctx {
@@ -60,18 +95,29 @@ pub(crate) fn start(
     client: MeshClient,
     runtime: RuntimeHandle,
 ) {
-    let (tx, rx) = mpsc::channel::<StemOffloadJob>(JOBS);
+    let (tx, rx) = mpsc::channel::<StemOffloadAction>(JOBS);
     let fg_gen = Arc::new(AtomicU64::new(0));
     let bg_gen = Arc::new(AtomicU64::new(0));
     let fg_for_link = Arc::clone(&fg_gen);
     let bg_for_link = Arc::clone(&bg_gen);
-    runtime.link_stems(move |job| {
-        if job.background {
-            bg_for_link.store(job.gen_id, Ordering::Release);
-        } else {
-            fg_for_link.store(job.gen_id, Ordering::Release);
+    runtime.link_stems(move |action| {
+        match &action {
+            StemOffloadAction::Run(job) => {
+                if job.background {
+                    bg_for_link.store(job.gen_id, Ordering::Release);
+                } else {
+                    fg_for_link.store(job.gen_id, Ordering::Release);
+                }
+            }
+            StemOffloadAction::Cancel { background } => {
+                if *background {
+                    bg_for_link.fetch_add(1, Ordering::AcqRel);
+                } else {
+                    fg_for_link.fetch_add(1, Ordering::AcqRel);
+                }
+            }
         }
-        tx.try_send(job).is_ok()
+        tx.try_send(action).is_ok()
     });
     let ctx = Ctx {
         client,
@@ -103,6 +149,18 @@ impl Ctx {
         self.runtime.send(Command::StemOffloadReport(Box::new(r)));
     }
 
+    async fn cancel_peer(&self, peer: &str, track: nikgob_core::model::TrackId) {
+        let uri = format!("/v1/stems/{track}");
+        let Ok(req) = http::Request::builder()
+            .method(http::Method::DELETE)
+            .uri(uri)
+            .body(Body::empty())
+        else {
+            return;
+        };
+        let _ = tokio::time::timeout(CANCEL_WAIT, self.client.request(peer, req)).await;
+    }
+
     async fn call_json(
         &self,
         peer: &str,
@@ -111,28 +169,33 @@ impl Ctx {
         body: Body,
         content_type: Option<&str>,
         wait: Duration,
-    ) -> Result<StemStatusResp, String> {
+    ) -> Result<StemStatusResp, CallErr> {
         let mut b = http::Request::builder().method(method).uri(path);
         if let Some(ct) = content_type {
             b = b.header(http::header::CONTENT_TYPE, ct);
         }
-        let req = b.body(body).map_err(|e| e.to_string())?;
+        let req = b.body(body).map_err(|e| CallErr::Fatal(e.to_string()))?;
         let resp = tokio::time::timeout(wait, self.client.request(peer, req))
             .await
-            .map_err(|_| "Request timed out".to_owned())?
-            .map_err(|e| e.to_string())?;
+            .map_err(|_| CallErr::Transient("Request timed out".to_owned()))?
+            .map_err(|e| CallErr::Transient(e.to_string()))?;
         let status = resp.status();
         let bytes = tokio::time::timeout(
             wait,
             axum::body::to_bytes(resp.into_body(), JSON_MAX),
         )
         .await
-        .map_err(|_| "Response timed out".to_owned())?
-        .map_err(|e| e.to_string())?;
+        .map_err(|_| CallErr::Transient("Response timed out".to_owned()))?
+        .map_err(|e| CallErr::Transient(e.to_string()))?;
         if !status.is_success() {
-            return Err(format!("Peer returned HTTP {}", status.as_u16()));
+            let code = status.as_u16();
+            if matches!(code, 408 | 429 | 502 | 503 | 504) {
+                return Err(CallErr::Transient(format!("Peer returned HTTP {code}")));
+            }
+            return Err(CallErr::Fatal(format!("Peer returned HTTP {code}")));
         }
-        serde_json::from_slice(&bytes).map_err(|e| format!("Invalid stem status JSON: {e}"))
+        serde_json::from_slice(&bytes)
+            .map_err(|e| CallErr::Fatal(format!("Invalid stem status JSON: {e}")))
     }
 
     async fn download_stem(
@@ -227,39 +290,114 @@ impl Ctx {
     }
 }
 
-async fn dispatch(ctx: Ctx, mut jobs: mpsc::Receiver<StemOffloadJob>) {
-    let mut active_fg: Option<tokio::task::JoinHandle<()>> = None;
-    let mut active_bg: Option<tokio::task::JoinHandle<()>> = None;
-    while let Some(job) = jobs.recv().await {
-        if ctx.cancelled(&job) {
-            continue;
-        }
-        let c = ctx.clone();
-        if job.background {
-            if let Some(h) = active_bg.take() {
-                h.abort();
+async fn dispatch(ctx: Ctx, mut actions: mpsc::Receiver<StemOffloadAction>) {
+    let mut active_fg: Option<(tokio::task::JoinHandle<()>, String, nikgob_core::model::TrackId)> =
+        None;
+    let mut active_bg: Option<(tokio::task::JoinHandle<()>, String, nikgob_core::model::TrackId)> =
+        None;
+    let mut pending_cancels: HashMap<(String, nikgob_core::model::TrackId), tokio::task::JoinHandle<()>> =
+        HashMap::new();
+    let spawn_cancel = |pending: &mut HashMap<(String, nikgob_core::model::TrackId), tokio::task::JoinHandle<()>>,
+                        ctx: &Ctx,
+                        peer: String,
+                        track: nikgob_core::model::TrackId| {
+        let cancel_ctx = ctx.clone();
+        let peer_for_req = peer.clone();
+        let h = tokio::spawn(async move {
+            cancel_ctx.cancel_peer(&peer_for_req, track).await;
+        });
+        pending.insert((peer, track), h);
+    };
+
+    let slot_holds = |slot: &Option<(tokio::task::JoinHandle<()>, String, nikgob_core::model::TrackId)>,
+                      peer: &str,
+                      track: nikgob_core::model::TrackId| {
+        slot.as_ref()
+            .is_some_and(|(h, p, t)| !h.is_finished() && *t == track && p == peer)
+    };
+
+    while let Some(action) = actions.recv().await {
+        pending_cancels.retain(|_, h| !h.is_finished());
+        match action {
+            StemOffloadAction::Cancel { background } => {
+                let (slot, other) = if background {
+                    (active_bg.take(), &active_fg)
+                } else {
+                    (active_fg.take(), &active_bg)
+                };
+                if let Some((h, old_peer, old_track)) = slot {
+                    let was_running = !h.is_finished();
+                    h.abort();
+                    if was_running && !slot_holds(other, &old_peer, old_track) {
+                        spawn_cancel(&mut pending_cancels, &ctx, old_peer, old_track);
+                    }
+                }
             }
-            active_bg = Some(tokio::spawn(async move {
-                run_job(c, job).await;
-            }));
-        } else {
-            if let Some(h) = active_fg.take() {
-                h.abort();
+            StemOffloadAction::Run(job) => {
+                let job = *job;
+                if ctx.cancelled(&job) {
+                    continue;
+                }
+                let c = ctx.clone();
+                let peer = job.peer_id.clone();
+                let track = job.track;
+                if job.background {
+                    if let Some((h, old_peer, old_track)) = active_bg.take() {
+                        let was_running = !h.is_finished();
+                        h.abort();
+                        if was_running
+                            && (old_track != track || old_peer != peer)
+                            && !slot_holds(&active_fg, &old_peer, old_track)
+                        {
+                            spawn_cancel(&mut pending_cancels, &ctx, old_peer, old_track);
+                        }
+                    }
+                    let wait_cancel = pending_cancels.remove(&(peer.clone(), track));
+                    let h = tokio::spawn(async move {
+                        run_job(c, job, wait_cancel).await;
+                    });
+                    active_bg = Some((h, peer, track));
+                } else {
+                    if let Some((h, old_peer, old_track)) = active_fg.take() {
+                        let was_running = !h.is_finished();
+                        h.abort();
+                        if was_running
+                            && (old_track != track || old_peer != peer)
+                            && !slot_holds(&active_bg, &old_peer, old_track)
+                        {
+                            spawn_cancel(&mut pending_cancels, &ctx, old_peer, old_track);
+                        }
+                    }
+                    let wait_cancel = pending_cancels.remove(&(peer.clone(), track));
+                    let h = tokio::spawn(async move {
+                        run_job(c, job, wait_cancel).await;
+                    });
+                    active_fg = Some((h, peer, track));
+                }
             }
-            active_fg = Some(tokio::spawn(async move {
-                run_job(c, job).await;
-            }));
         }
     }
-    if let Some(h) = active_fg {
+    if let Some((h, _, _)) = active_fg {
         h.abort();
     }
-    if let Some(h) = active_bg {
+    if let Some((h, _, _)) = active_bg {
         h.abort();
     }
 }
 
-async fn run_job(ctx: Ctx, job: StemOffloadJob) {
+async fn run_job(
+    ctx: Ctx,
+    job: StemOffloadJob,
+    wait_cancel: Option<tokio::task::JoinHandle<()>>,
+) {
+    // Wait for any in-flight `DELETE /v1/stems/{track}` on the exact same
+    // `(peer, track)` so it cannot overtake our new `POST /prepare` over QUIC.
+    if let Some(prev_cancel) = wait_cancel {
+        let _ = prev_cancel.await;
+        if ctx.cancelled(&job) {
+            return;
+        }
+    }
     let pref = pref_query(job.pref);
     let prepare_uri = format!("/v1/stems/{}/prepare?pref={pref}", job.track);
     let status_uri = format!("/v1/stems/{}/status?pref={pref}", job.track);
@@ -267,29 +405,42 @@ async fn run_job(ctx: Ctx, job: StemOffloadJob) {
     let vocals_uri = format!("/v1/stems/{}/vocals.opus?pref={pref}", job.track);
 
     let init_body = serde_json::json!({ "pref": job.pref }).to_string();
-    let mut state = match ctx
-        .call_json(
-            &job.peer_id,
-            http::Method::POST,
-            &prepare_uri,
-            Body::from(init_body),
-            Some("application/json"),
-            REQ_WAIT,
-        )
-        .await
-    {
-        Ok(s) => s,
-        Err(message) => {
-            if !ctx.cancelled(&job) {
-                ctx.report(StemOffloadReport::Failed {
-                    gen_id: job.gen_id,
-                    entry_id: job.entry_id,
-                    track: job.track,
-                    message,
-                    background: job.background,
-                });
+    let mut state = {
+        let mut attempt = 0u32;
+        loop {
+            match ctx
+                .call_json(
+                    &job.peer_id,
+                    http::Method::POST,
+                    &prepare_uri,
+                    Body::from(init_body.clone()),
+                    Some("application/json"),
+                    REQ_WAIT,
+                )
+                .await
+            {
+                Ok(s) => break s,
+                Err(CallErr::Transient(_)) if attempt < MAX_PREPARE_RETRIES => {
+                    if ctx.cancelled(&job) {
+                        ctx.cancel_peer(&job.peer_id, job.track).await;
+                        return;
+                    }
+                    attempt += 1;
+                    tokio::time::sleep(transient_backoff(attempt)).await;
+                }
+                Err(err) => {
+                    if !ctx.cancelled(&job) {
+                        ctx.report(StemOffloadReport::Failed {
+                            gen_id: job.gen_id,
+                            entry_id: job.entry_id,
+                            track: job.track,
+                            message: err.into_user_code(),
+                            background: job.background,
+                        });
+                    }
+                    return;
+                }
             }
-            return;
         }
     };
 
@@ -315,13 +466,13 @@ async fn run_job(ctx: Ctx, job: StemOffloadJob) {
                 .await
             {
                 Ok(s) => state = s,
-                Err(message) => {
+                Err(err) => {
                     if !ctx.cancelled(&job) {
                         ctx.report(StemOffloadReport::Failed {
                             gen_id: job.gen_id,
                             entry_id: job.entry_id,
                             track: job.track,
-                            message,
+                            message: err.into_user_code(),
                             background: job.background,
                         });
                     }
@@ -341,9 +492,13 @@ async fn run_job(ctx: Ctx, job: StemOffloadJob) {
         }
     }
 
-    let deadline = Instant::now() + PREPARE_DEADLINE;
+    let started = Instant::now();
+    let mut last_progress = state.progress;
+    let mut last_progress_at = Instant::now();
+    let mut transient_streak = 0u32;
     while state.status == "preparing" {
         if ctx.cancelled(&job) {
+            ctx.cancel_peer(&job.peer_id, job.track).await;
             return;
         }
         if !job.background {
@@ -356,18 +511,20 @@ async fn run_job(ctx: Ctx, job: StemOffloadJob) {
                 model: state.model.unwrap_or(StemModelUsed::RoFormer),
             });
         }
-        if Instant::now() >= deadline {
+        if last_progress_at.elapsed() >= STALL_TIMEOUT || started.elapsed() >= MAX_PREPARE_DEADLINE {
+            ctx.cancel_peer(&job.peer_id, job.track).await;
             ctx.report(StemOffloadReport::Failed {
                 gen_id: job.gen_id,
                 entry_id: job.entry_id,
                 track: job.track,
-                message: "Separation timed out on peer".to_owned(),
+                message: "peer_stalled".to_owned(),
                 background: job.background,
             });
             return;
         }
         tokio::time::sleep(POLL_EVERY).await;
         if ctx.cancelled(&job) {
+            ctx.cancel_peer(&job.peer_id, job.track).await;
             return;
         }
         match ctx
@@ -381,14 +538,32 @@ async fn run_job(ctx: Ctx, job: StemOffloadJob) {
             )
             .await
         {
-            Ok(s) => state = s,
-            Err(message) => {
+            Ok(s) => {
+                transient_streak = 0;
+                if s.progress > last_progress + 0.001 || s.status != "preparing" {
+                    last_progress = s.progress;
+                    last_progress_at = Instant::now();
+                }
+                state = s;
+            }
+            Err(CallErr::Transient(why)) if transient_streak < MAX_STATUS_TRANSIENT => {
+                transient_streak += 1;
+                log::debug!(
+                    "mesh stems: transient status error #{transient_streak} for {}: {why}",
+                    job.track
+                );
+                tokio::time::sleep(transient_backoff(transient_streak)).await;
+            }
+            Err(err) => {
+                // Finish cancelling the stale job on the peer BEFORE reporting
+                // Failed so an immediate user Retry cannot race ahead of DELETE.
+                ctx.cancel_peer(&job.peer_id, job.track).await;
                 if !ctx.cancelled(&job) {
                     ctx.report(StemOffloadReport::Failed {
                         gen_id: job.gen_id,
                         entry_id: job.entry_id,
                         track: job.track,
-                        message,
+                        message: err.into_user_code(),
                         background: job.background,
                     });
                 }
@@ -459,5 +634,26 @@ async fn run_job(ctx: Ctx, job: StemOffloadJob) {
                 });
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn transient_errors_map_to_localized_timeout_code_and_backoff_grows() {
+        assert_eq!(
+            CallErr::Transient("Peer returned HTTP 504".into()).into_user_code(),
+            "peer_timeout"
+        );
+        assert_eq!(
+            CallErr::Fatal("Peer returned HTTP 400".into()).into_user_code(),
+            "Peer returned HTTP 400"
+        );
+        assert!(transient_backoff(1) < transient_backoff(2));
+        assert!(transient_backoff(2) < transient_backoff(3));
+        assert!(transient_backoff(3) < transient_backoff(4));
+        assert_eq!(transient_backoff(4), transient_backoff(9));
     }
 }

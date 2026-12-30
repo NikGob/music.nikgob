@@ -82,20 +82,25 @@ impl AudioCache {
         self.dir().filter(|_| self.limit.load(Ordering::Relaxed) > 0)
     }
 
-    /// Whether `id` has a complete cached file: its note is written last,
-    /// so its presence says so. One look at the folder, nothing opened (and
-    /// the file's place in the eviction order stays).
+    fn entry(&self, id: &str) -> Option<(Note, PathBuf)> {
+        let dir = self.enabled()?;
+        let id = safe(id)?;
+        let bytes = std::fs::read(dir.join(format!("{id}.json"))).ok()?;
+        let note: Note = serde_json::from_slice(&bytes).ok()?;
+        let path = dir.join(format!("{id}.{}.{}", note.itag, ext(&note.format)));
+        Some((note, path))
+    }
+
+    /// Checks the media file against its note without refreshing its eviction time.
     pub(crate) fn has(&self, id: &str) -> bool {
-        let (Some(dir), Some(id)) = (self.enabled(), safe(id)) else { return false };
-        dir.join(format!("{id}.json")).is_file()
+        self.entry(id).is_some_and(|(note, path)| {
+            path.metadata().is_ok_and(|m| m.is_file() && m.len() == note.len)
+        })
     }
 
     /// The complete cached file of `id`, if there is one.
     pub(crate) fn open(&self, id: &str) -> Option<CachedStream> {
-        let dir = self.enabled()?;
-        let id = safe(id)?;
-        let note: Note = serde_json::from_slice(&std::fs::read(dir.join(format!("{id}.json"))).ok()?).ok()?;
-        let path = dir.join(format!("{id}.{}.{}", note.itag, ext(&note.format)));
+        let (note, path) = self.entry(id)?;
         let file = File::options().read(true).write(true).open(&path).ok()?;
         if file.metadata().ok()?.len() != note.len {
             return None;
@@ -200,11 +205,26 @@ impl AudioCache {
         }
     }
 
-    /// Empties the folder.
+    /// Empties the folder, skipping symlinks and recently-written `.part`
+    /// staging files so active stream downloads are not unlinked mid-flight.
     pub fn clear(&self) {
         let Some(dir) = self.dir() else { return };
         for e in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
-            let _ = std::fs::remove_file(e.path());
+            let Ok(kind) = e.file_type() else { continue };
+            if !kind.is_file() {
+                continue;
+            }
+            let path = e.path();
+            if path.extension().is_some_and(|ext| ext == "part")
+                && e.metadata()
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|m| m.elapsed().ok())
+                    .is_none_or(|age| age <= Duration::from_secs(3600))
+            {
+                continue;
+            }
+            let _ = std::fs::remove_file(path);
         }
         log::info!("youtube: audio cache cleared");
     }
@@ -315,5 +335,41 @@ mod tests {
         assert!(c.open("../x").is_none());
         c.clear();
         assert_eq!(c.size(), 0);
+    }
+
+    #[test]
+    fn has_finds_complete_audio_without_refreshing_its_eviction_time() {
+        let tmp = tempfile::tempdir().unwrap();
+        let c = AudioCache::new();
+        c.set_dir(tmp.path().to_path_buf());
+        c.store("full", &resolved(10), &mut &[1; 10][..]);
+        let path = tmp.path().join("full.251.webm");
+        let file = File::options().write(true).open(&path).unwrap();
+        file.set_modified(SystemTime::now() - Duration::from_secs(3600)).unwrap();
+        drop(file);
+        let before = path.metadata().unwrap().modified().unwrap();
+        assert!(c.has("full"));
+        assert_eq!(path.metadata().unwrap().modified().unwrap(), before);
+    }
+
+    #[test]
+    fn has_rejects_an_orphan_note() {
+        let tmp = tempfile::tempdir().unwrap();
+        let c = AudioCache::new();
+        c.set_dir(tmp.path().to_path_buf());
+        c.store("orphan", &resolved(10), &mut &[1; 10][..]);
+        std::fs::remove_file(tmp.path().join("orphan.251.webm")).unwrap();
+        assert!(tmp.path().join("orphan.json").is_file());
+        assert!(!c.has("orphan"));
+    }
+
+    #[test]
+    fn has_rejects_a_truncated_media_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let c = AudioCache::new();
+        c.set_dir(tmp.path().to_path_buf());
+        c.store("short", &resolved(10), &mut &[1; 10][..]);
+        std::fs::write(tmp.path().join("short.251.webm"), [1; 9]).unwrap();
+        assert!(!c.has("short"));
     }
 }

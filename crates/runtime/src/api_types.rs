@@ -108,6 +108,8 @@ pub enum PlaybackEvent {
     PausedElsewhere { id: u64 },
     Ended { id: u64 },
     Error { id: u64, message: String },
+    /// Non-fatal karaoke stem open/attach failure: original audio keeps playing.
+    StemError { id: u64, message: String },
     /// What a stream item actually plays ("Opus ~160 кбит/с"), once opened.
     Quality { id: u64, label: QualityLabel },
     /// How long the item is, as the engine found it (the container's
@@ -570,9 +572,12 @@ impl RuntimeHandle {
         let _ = self.tx.send(Msg::ConnectLink(Arc::new(f)));
     }
 
-    /// The mesh service takes karaoke stem offload requests from devices
-    /// without local ONNX separation (e.g. Android) from now on.
-    pub fn link_stems(&self, f: impl Fn(nikgob_view::StemOffloadJob) -> bool + Send + Sync + 'static) {
+    /// The mesh service takes karaoke stem offload requests and cancellations
+    /// from devices without local ONNX separation (e.g. Android) from now on.
+    pub fn link_stems(
+        &self,
+        f: impl Fn(StemOffloadAction) -> bool + Send + Sync + 'static,
+    ) {
         let _ = self.tx.send(Msg::StemLink(Arc::new(f)));
     }
 
@@ -585,6 +590,14 @@ impl RuntimeHandle {
         }
         rx.recv_timeout(wait).is_ok()
     }
+}
+
+/// Command sent from `nikgob-runtime` (without local ONNX separation) to
+/// `nikgob-mesh` to start or cancel a Mesh karaoke stem offload job.
+#[derive(Clone, Debug)]
+pub enum StemOffloadAction {
+    Run(Box<nikgob_view::StemOffloadJob>),
+    Cancel { background: bool },
 }
 
 impl Runtime {

@@ -9,9 +9,7 @@ use nikgob_md3e::TypeStyle;
 
 /// `text` on one line at most `max_w` wide, cut with «…».
 pub fn line(ui: &Ui, text: impl Into<String>, style: TypeStyle, color: Color32, max_w: f32) -> Arc<Galley> {
-    let mut job = style.job(text, color);
-    job.wrap = TextWrapping { max_width: max_w.max(1.0), max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
-    nikgob_md3e::typography::layout(ui.painter(), job)
+    nikgob_md3e::typography::layout_one_line(ui.painter(), &text.into(), style, color, Some(max_w.max(1.0)))
 }
 
 /// Paints `text` on one line with its top left at `at`; returns its width.
@@ -176,6 +174,36 @@ mod tests {
             assert_eq!(shaped("זדיין"), "ןיידז");
             assert_eq!(shaped("שלום עולם"), "םלוע םולש");
             assert_eq!(shaped("Группа крови — שלום עולם"), "Группа крови — םלוע םולש");
+        });
+        out.textures_delta.clear();
+    }
+
+    #[test]
+    fn line_truncates_from_the_logical_end_in_both_paragraph_directions() {
+        let ctx = egui::Context::default();
+        let mut defs = egui::FontDefinitions::default();
+        nikgob_md3e::typography::install_fonts(&mut defs);
+        ctx.set_fonts(defs);
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let style = TypeStyle::new(16.5, 24.0, 400, 0.5);
+            for (text, prefix, rtl) in [
+                ("גידי גוב ויהודית רביץ - רמיקס", "גידי גוב", true),
+                ("Track: גידי גוב ויהודית רביץ", "Track: גידי", false),
+            ] {
+                let full = line(ui, text, style, Color32::WHITE, 1000.0);
+                assert_eq!(full.rows[0].text(), text);
+                assert!(!full.elided);
+                let width = full.size().x * 0.6;
+                let g = line(ui, text, style, Color32::WHITE, width);
+                assert!(g.elided && g.rows.len() == 1 && g.size().x <= width);
+                let row = &g.rows[0];
+                assert!(row.text().starts_with(prefix));
+                assert!(!row.text().contains("רמיקס"));
+                let (mark, body) = row.glyphs.split_last().unwrap();
+                assert_eq!(mark.chr, '…');
+                assert!(body.iter().all(|gl| if rtl { mark.pos.x < gl.pos.x } else { mark.pos.x > gl.pos.x }));
+                assert!(row.glyphs.windows(2).all(|p| p[0].first_vertex <= p[1].first_vertex));
+            }
         });
         out.textures_delta.clear();
     }

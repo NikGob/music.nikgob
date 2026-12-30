@@ -2157,7 +2157,7 @@ impl Worker {
         if why.is_none() && j.counts.plays > 0 {
             if self.stats_seq > 0 {
                 let period = self.state.read().stats.period;
-                self.load_stats(period);
+                self.refresh_stats(period);
             }
             if self.history_seq > 0 {
                 self.load_history();

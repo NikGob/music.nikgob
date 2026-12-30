@@ -1518,8 +1518,17 @@ pub(crate) fn show_lyrics_control(
             pos2(visual.right() - 6.0 - close_btn * 0.5, visual.center().y),
             vec2(close_btn, close_btn),
         );
+        let can_retry = matches!(kv.phase, KaraokePhase::Error(_) | KaraokePhase::NeedsPeer)
+            && visual.width() >= 112.0;
+        let retry_rect = can_retry.then(|| {
+            Rect::from_center_size(
+                pos2(close_rect.left() - 2.0 - close_btn * 0.5, visual.center().y),
+                vec2(close_btn, close_btn),
+            )
+        });
         let msg = match &kv.phase {
             KaraokePhase::Error(m) if !m.trim().is_empty() => m.as_str(),
+            KaraokePhase::NeedsPeer => k.status_needs_peer,
             KaraokePhase::Unavailable => k.status_unavailable,
             _ => k.err_failed,
         };
@@ -1528,7 +1537,8 @@ pub(crate) fn show_lyrics_control(
         } else {
             visual.left() + 8.0
         };
-        let text_avail = (close_rect.left() - text_left - 8.0).max(1.0);
+        let actions_left = retry_rect.map_or(close_rect.left(), |r| r.left());
+        let text_avail = (actions_left - text_left - 8.0).max(1.0);
         if text_avail > 12.0 {
             let galley = text_line(
                 ui.painter(),
@@ -1548,6 +1558,37 @@ pub(crate) fn show_lyrics_control(
 
         if visual.width() < 64.0 {
             return;
+        }
+        if let Some(retry_rect) = retry_rect {
+            let retry_id = ui.id().with("karaoke-err-retry");
+            let retry_resp = ui
+                .interact(retry_rect.expand(3.0), retry_id, Sense::click())
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
+            let retry_layer = if retry_resp.is_pointer_button_down_on() {
+                state::PRESSED
+            } else if !crate::suppress_hover(&ctx) && retry_resp.hovered() {
+                state::HOVER
+            } else {
+                0.0
+            };
+            paint::state_layer(
+                ui.painter(),
+                retry_rect,
+                Radii::all(close_btn * 0.5),
+                fg,
+                retry_layer,
+            );
+            Icon::Refresh.widget(false, fg, 16.0).paint_at(
+                ui,
+                Rect::from_center_size(retry_rect.center(), vec2(16.0, 16.0)),
+            );
+            retry_resp.widget_info(|| {
+                egui::WidgetInfo::labeled(egui::WidgetType::Button, true, k.retry)
+            });
+            let retry_resp = tooltip(retry_resp, k.retry, None);
+            if retry_resp.clicked() {
+                out.push(Command::KaraokeRetryCurrent);
+            }
         }
         let close_id = ui.id().with("karaoke-err-dismiss");
         let close_resp = ui
@@ -1738,26 +1779,10 @@ pub(crate) fn show_lyrics_control(
     let menu_resp = tooltip(menu_resp, more_tip, None);
 
     if !Menu::attach_idle(&menu_resp, "karaoke-pill-menu") {
-        let mut save_item = MenuItem::new(if kv.saved {
-            k.saved_karaoke
-        } else {
-            k.save_karaoke
-        })
-        .glyph(if kv.saved {
-            bookmark_glyph_filled
-        } else {
-            bookmark_glyph_outlined
-        })
-        .selected(kv.saved);
-        if kv.saved {
-            save_item = save_item.tooltip(k.unsave_karaoke);
-        }
         let mut menu = Menu::new("karaoke-pill-menu")
             .align_right(true)
             .item(MenuItem::new(k.scope_session).selected(kv.scope == KaraokeScope::Session))
             .item(MenuItem::new(k.scope_single).selected(kv.scope == KaraokeScope::SingleTrack))
-            .divider()
-            .item(save_item)
             .divider()
             .group_label(phase_info_line(loc, &kv.phase, kv.streaming_progress, k));
         if let Some(next_line) = next_prefetch_line(kv.scope, kv.next, k) {
@@ -1771,9 +1796,8 @@ pub(crate) fn show_lyrics_control(
         match menu.attach(&menu_resp) {
             Some(0) => out.push(Command::KaraokeSetScope(KaraokeScope::Session)),
             Some(1) => out.push(Command::KaraokeSetScope(KaraokeScope::SingleTrack)),
-            Some(2) => out.push(Command::KaraokeSetSaved(!kv.saved)),
-            Some(3) => out.push(Command::KaraokeOff),
-            Some(4) => request_settings(&ctx),
+            Some(2) => out.push(Command::KaraokeOff),
+            Some(3) => request_settings(&ctx),
             _ => {}
         }
     }
@@ -1911,8 +1935,21 @@ fn chip_presence(ctx: &Context, state: &ViewState, salt: &str) -> f32 {
     if !shown && k < 0.01 { 0.0 } else { k.max(0.0) }
 }
 
+/// Width reserved on the desktop player bar for the active karaoke indicator
+/// chip (`0.0` when karaoke is inactive or unavailable).
+pub(crate) fn bar_chip_width(ui: &Ui, state: &ViewState, salt: &str, collapsed: bool) -> f32 {
+    let k_scale = chip_presence(ui.ctx(), state, salt);
+    let active_now =
+        state.karaoke.available && state.karaoke.active && state.player.current.is_some();
+    if k_scale <= 0.001 && !active_now {
+        return 0.0;
+    }
+    chip_full_width(ui, state, collapsed) * k_scale + 6.0 * k_scale.min(1.0)
+}
+
 /// Compact active karaoke indicator pill (`36 dp` high) for the
-/// `now_playing.rs` header. Clicking toggles the anchored MD3E Karaoke Popover.
+/// `now_playing.rs` header and desktop `player_bar.rs`. Clicking toggles the
+/// anchored MD3E Karaoke Popover.
 pub(crate) fn bar_chip(
     ui: &mut Ui,
     state: &ViewState,
@@ -2072,7 +2109,7 @@ pub(crate) fn overlays(ctx: &Context, state: &ViewState, out: &mut Vec<Command>)
     let screen = ctx.content_rect().shrink(8.0);
     let width = screen.width().clamp(240.0, 348.0);
     let preferred_height: f32 = if is_error {
-        176.0
+        196.0
     } else if has_next {
         268.0
     } else {
@@ -2191,31 +2228,6 @@ pub(crate) fn overlays(ctx: &Context, state: &ViewState, out: &mut Vec<Command>)
                         {
                             close = true;
                         }
-                        if !is_error {
-                            let save_tip = if kv.saved {
-                                k.unsave_karaoke
-                            } else {
-                                k.save_karaoke
-                            };
-                            if ui
-                                .add(
-                                    IconButton::new(Icon::DownloadDone)
-                                        .glyph(if kv.saved {
-                                            bookmark_glyph_filled
-                                        } else {
-                                            bookmark_glyph_outlined
-                                        })
-                                        .style(Style::Tonal)
-                                        .selected(kv.saved)
-                                        .size(Size::Xs)
-                                        .tooltip(save_tip)
-                                        .id_salt("karaoke-popover-save"),
-                                )
-                                .clicked()
-                            {
-                                out.push(Command::KaraokeSetSaved(!kv.saved));
-                            }
-                        }
                     });
                 },
             );
@@ -2228,16 +2240,42 @@ pub(crate) fn overlays(ctx: &Context, state: &ViewState, out: &mut Vec<Command>)
                     .max_height(body_max_h)
                     .auto_shrink([false, true])
                     .show(&mut cui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 4.0;
                         let msg = phase_info_line(loc, &kv.phase, kv.streaming_progress, k);
                         ui.label(TypeRole::BodyMedium.style().rich_para(msg, s.error));
+                        ui.label(
+                            TypeRole::BodySmall
+                                .style()
+                                .rich_para(k.plays_with_vocals, s.on_surface_variant),
+                        );
                     });
+                let can_retry = matches!(kv.phase, KaraokePhase::Error(_) | KaraokePhase::NeedsPeer);
                 cui.allocate_ui_with_layout(
                     vec2(inner.width(), footer_h),
                     Layout::left_to_right(Align::Center),
                     |ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        if can_retry
+                            && ui
+                                .add(
+                                    Button::new(k.retry)
+                                        .icon(Icon::Refresh)
+                                        .style(Style::Filled)
+                                        .size(Size::S)
+                                        .id_salt("karaoke-popover-retry"),
+                                )
+                                .clicked()
+                        {
+                            out.push(Command::KaraokeRetryCurrent);
+                        }
+                        let off_label = if can_retry {
+                            turn_off_short(loc)
+                        } else {
+                            turn_off_label(loc)
+                        };
                         if ui
                             .add(
-                                Button::new(turn_off_label(loc))
+                                Button::new(off_label)
                                     .icon(Icon::Close)
                                     .style(Style::Tonal)
                                     .size(Size::S)
@@ -2836,7 +2874,7 @@ mod tests {
             "explicit close click: {cmds:?}"
         );
 
-        // 5) Open `⋮` pill menu: 2 scopes + save karaoke + off + settings = 5 items.
+        // 5) Open `⋮` pill menu: 2 scopes + off + settings = 4 items.
         run(&st, click_events(layout.more.center(), true));
         run(&st, click_events(layout.more.center(), false));
         let mut items = None;
@@ -2844,48 +2882,11 @@ mod tests {
             items = run(&st, Vec::new()).1;
         }
         let items = items.expect("pill menu open");
-        assert_eq!(items.len(), 5, "2 scopes + save karaoke + off + settings");
+        assert_eq!(items.len(), 4, "2 scopes + off + settings");
 
-        // Click «Сохранить караоке» (item 2) -> emits KaraokeSetSaved(true).
-        run(&st, click_events(items[2].center(), true));
-        let (cmds, _) = run(&st, click_events(items[2].center(), false));
-        assert!(
-            cmds.contains(&Command::KaraokeSetSaved(true)),
-            "save click: {cmds:?}"
-        );
-
-        // Mark saved and re-open `⋮` menu -> clicking item 2 emits KaraokeSetSaved(false).
-        st.karaoke.saved = true;
-        for _ in 0..12 {
-            run(&st, Vec::new());
-        }
-        run(&st, click_events(layout.more.center(), true));
-        run(&st, click_events(layout.more.center(), false));
-        let mut items = None;
-        for _ in 0..10 {
-            items = run(&st, Vec::new()).1;
-        }
-        let items = items.expect("pill menu reopened");
-        run(&st, click_events(items[2].center(), true));
-        let (cmds, _) = run(&st, click_events(items[2].center(), false));
-        assert!(
-            cmds.contains(&Command::KaraokeSetSaved(false)),
-            "unsave click: {cmds:?}"
-        );
-
-        // Re-open `⋮` menu and click «Настройки караоке…» (item 4).
-        for _ in 0..12 {
-            run(&st, Vec::new());
-        }
-        run(&st, click_events(layout.more.center(), true));
-        run(&st, click_events(layout.more.center(), false));
-        let mut items = None;
-        for _ in 0..10 {
-            items = run(&st, Vec::new()).1;
-        }
-        let items = items.expect("pill menu reopened for settings");
-        run(&st, click_events(items[4].center(), true));
-        run(&st, click_events(items[4].center(), false));
+        // Click «Настройки караоке…» (item 3).
+        run(&st, click_events(items[3].center(), true));
+        run(&st, click_events(items[3].center(), false));
         assert!(
             take_settings_request(&ctx),
             "settings item should request Karaoke settings"
@@ -3033,10 +3034,83 @@ mod tests {
         let short_err = render(vec2(600.0, 200.0), &st);
         let err_off = short_err.iter().find_map(|s| {
             let egui::Shape::Text(txt) = &s.shape else { return None };
-            (txt.galley.text() == turn_off_label(Locale::Ru))
+            (txt.galley.text() == turn_off_short(Locale::Ru))
                 .then(|| txt.galley.rect.translate(txt.pos.to_vec2()))
         });
         let err_off = err_off.expect("Error Turn off button rendered on short viewport");
-        assert!(err_off.bottom() <= 200.0, "{err_off:?}");
+        assert!(
+            err_off.right() <= 600.0 && err_off.bottom() <= 200.0,
+            "{err_off:?}"
+        );
+    }
+
+    #[test]
+    fn bar_chip_width_is_zero_when_off_and_error_popover_retries() {
+        let ctx = test_ctx();
+        let mut st = ViewState::default();
+        st.player.current = Some(sample_track());
+        st.karaoke.available = true;
+        st.karaoke.active = false;
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(600.0, 400.0));
+        let mut off_w = -1.0;
+        let mut out = ctx.run_ui(RawInput { screen_rect: Some(screen), time: Some(0.1), ..Default::default() }, |ui| {
+            off_w = bar_chip_width(ui, &st, "bar-test", false);
+        });
+        out.textures_delta.clear();
+        assert_eq!(off_w, 0.0);
+
+        st.karaoke.active = true;
+        st.karaoke.phase = KaraokePhase::Error("boom".into());
+        let mut on_w = 0.0;
+        let anchor = Rect::from_min_size(pos2(260.0, 340.0), vec2(72.0, 36.0));
+        toggle_popover(&ctx, anchor);
+        let mut t = 0.2;
+        let mut retry_center = None;
+        for _ in 0..2 {
+            t += 0.1;
+            let mut cmds = Vec::new();
+            let mut out = ctx.run_ui(
+                RawInput { screen_rect: Some(screen), time: Some(t), ..Default::default() },
+                |ui| {
+                    on_w = bar_chip_width(ui, &st, "bar-test", false);
+                    overlays(&ctx, &st, &mut cmds);
+                },
+            );
+            out.textures_delta.clear();
+            retry_center = out.shapes.iter().find_map(|s| {
+                let egui::Shape::Text(txt) = &s.shape else { return None };
+                (txt.galley.text() == karaoke_in(Locale::Ru).retry)
+                    .then(|| txt.galley.rect.translate(txt.pos.to_vec2()).center())
+            });
+        }
+        assert!(on_w > 40.0, "expected active chip width > 40, got {on_w}");
+        let pos = retry_center.expect("Retry button rendered in error popover");
+
+        let mut cmds = Vec::new();
+        for pressed in [true, false] {
+            t += 0.05;
+            let mut out = ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(t),
+                    events: vec![
+                        Event::PointerMoved(pos),
+                        Event::PointerButton {
+                            pos,
+                            button: PointerButton::Primary,
+                            pressed,
+                            modifiers: Modifiers::NONE,
+                        },
+                    ],
+                    ..Default::default()
+                },
+                |_ui| overlays(&ctx, &st, &mut cmds),
+            );
+            out.textures_delta.clear();
+        }
+        assert!(
+            cmds.contains(&Command::KaraokeRetryCurrent),
+            "expected KaraokeRetryCurrent in {cmds:?}"
+        );
     }
 }

@@ -525,6 +525,13 @@ pub enum Command {
     CloseExportPreview,
     /// Empties the stream audio cache of every service.
     ClearStreamCache,
+    /// Safely clears a disposable storage category or all disposable caches
+    /// on this device (`Storage & cache` center). Never touches music files,
+    /// playlists, likes, listening history, saved karaoke, or AI models.
+    CleanStorage(StorageCleanup),
+    /// Triggers an immediate off-thread storage & cache usage recount without
+    /// reloading the library or flashing existing values to zero.
+    RefreshStorage,
     /// The app window was shown, hidden (tray, minimized) or (un)focused.
     /// While it is hidden and nothing plays, the runtime's periodic network
     /// work (like pulls, playlist checks, completing imports) waits; on
@@ -885,6 +892,9 @@ pub enum Command {
     KaraokeSetScope(KaraokeScope),
     /// Explicitly turns karaoke off, restoring full vocals (`1.0`) and detaching stems.
     KaraokeOff,
+    /// Retries vocal separation or Mesh offload for the currently playing track
+    /// without turning karaoke off first.
+    KaraokeRetryCurrent,
     /// Clears unpinned entries from the stem cache (`<data_dir>/cache/stems/`).
     KaraokeClearCache,
     /// Pins (`true`) or unpins (`false`) the current track's karaoke stems against
@@ -914,4 +924,22 @@ pub enum Command {
         pref: StemModelPref,
         reply: ApiReply,
     },
+    /// From the local API (paired owner peer): cancel an in-flight or queued
+    /// vocal-separation job for `track` when the phone aborted or skipped tracks.
+    ApiKaraokeCancel(TrackId),
+}
+
+/// Which disposable storage category to clear via [`Command::CleanStorage`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum StorageCleanup {
+    /// Web cover cache (`cache/covers`) + Mesh-synced covers (`.musiclib/covers/sync`).
+    Covers,
+    /// Unsaved, unpinned karaoke stems (preserves `saved == true` and active playback).
+    KaraokeUnsaved,
+    /// Orphaned temporary files (`.part` >24h, `tmp/cue/` >24h, stale stem uploads).
+    Temp,
+    /// Prune ephemeral DB caches, checkpoint WAL, incremental vacuum, and remove archived logs.
+    DatabaseAndLogs,
+    /// Safe one-tap sweep: stream cache + unsaved karaoke + covers + temp + DB/archived logs.
+    AllCaches,
 }

@@ -633,6 +633,8 @@ impl Worker {
     }
 
     pub(crate) fn start(&mut self, e: Entry) {
+        self.stream_retried = None;
+        self.official_player_tried = None;
         self.bump_play_intent();
         self.resume_at = None;
         // A place the user moved to while `e` waited for a lookup (or its
@@ -648,6 +650,11 @@ impl Worker {
         // length (otherwise a queue without a single playable file recurses
         // until the stack overflows).
         for attempt in 0..=self.queue.len() {
+            if self.async_failures.0 == self.queue.generation()
+                && self.async_failures.1.contains(&e.id)
+            {
+                break;
+            }
             self.tried.clear();
             // Disliked, where the app picked it: the next one.
             if self.skips_disliked(e) {
@@ -819,6 +826,9 @@ impl Worker {
             self.karaoke_sync_next();
             return;
         }
+        // Disliked, where the app picked it: do not hand over ahead (so
+        // `start` skips it consistently when the current track ends).
+        let next = next.filter(|n| !self.skips_disliked(*n));
         // A clip the app queued starts once its song is known (see
         // `streams::clips::QueueClips`): not handed over ahead.
         let next = next.filter(|n| !self.clip_not_ready(*n));
@@ -889,7 +899,55 @@ impl Worker {
         true
     }
 
+    pub(crate) fn clear_async_failures(&mut self) {
+        self.async_failures.1.clear();
+    }
+
+    /// Advances past an entry that failed asynchronously (decoder error,
+    /// missing stream resolve, failed Connect pull), stopping playback once
+    /// failures cycle back to an already-failed entry in the same queue.
+    pub(crate) fn skip_after_async_failure(&mut self, failed_id: u64, paused: bool) {
+        let gen_id = self.queue.generation();
+        if self.async_failures.0 != gen_id {
+            self.async_failures.0 = gen_id;
+            self.async_failures.1.clear();
+        }
+        self.async_failures.1.insert(failed_id);
+        // Prune IDs removed via RemoveFromQueue so queue edits cannot trigger
+        // a premature stop before trying remaining entries.
+        let live: std::collections::HashSet<u64> = self
+            .queue
+            .history()
+            .iter()
+            .chain(self.queue.current().iter())
+            .chain(self.queue.upcoming().iter())
+            .map(|e| e.id)
+            .collect();
+        self.async_failures.1.retain(|id| live.contains(id));
+        if self.async_failures.1.len() >= self.queue.len().max(1) {
+            log::warn!(
+                "stopping after {} consecutive playback failures across queue",
+                self.async_failures.1.len()
+            );
+            self.stop();
+            return;
+        }
+        match self.queue.skip_forward() {
+            Some(n) if n.id != failed_id && !self.async_failures.1.contains(&n.id) && paused => {
+                self.start_kept_paused(n);
+            }
+            Some(n) if n.id != failed_id && !self.async_failures.1.contains(&n.id) => {
+                self.start(n);
+            }
+            _ => {
+                log::warn!("stopping after playback failures wrapped back to an already-failed entry");
+                self.stop();
+            }
+        }
+    }
+
     pub(crate) fn toggle_play(&mut self) {
+        self.clear_async_failures();
         if self.status == Status::Stopped && self.transport.pending().is_none() {
             if let Some(e) = self.queue.current() {
                 self.start(e);
@@ -990,6 +1048,7 @@ impl Worker {
     }
 
     pub(crate) fn resume(&mut self) {
+        self.clear_async_failures();
         match self.status {
             Status::Paused if self.playing.is_none() => {
                 self.transport.clear();
@@ -1045,6 +1104,10 @@ impl Worker {
     }
 
     pub(crate) fn stop(&mut self) {
+        self.clear_async_failures();
+        self.restarted = None;
+        self.stream_retried = None;
+        self.official_player_tried = None;
         self.transport.clear();
         self.playback.stop();
         self.deferred_next = false;
@@ -1095,7 +1158,7 @@ impl Worker {
             _ => self.playback.seek(p),
         }
         self.position = p;
-        self.karaoke.set_live_pos(p);
+        self.karaoke_on_seek(p);
         self.position_at = Instant::now();
         self.rate = if self.status == Status::Playing { self.speed } else { 0.0 };
         self.jumped_at = Instant::now();

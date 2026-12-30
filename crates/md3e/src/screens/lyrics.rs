@@ -4,7 +4,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use egui::{Align2, Color32, Galley, Rect, Sense, Ui, pos2, text::LayoutJob, vec2};
+use egui::{Align, Align2, Color32, Galley, Rect, Sense, Ui, pos2, text::LayoutJob, vec2};
 use nikgob_motion::Spring;
 use nikgob_view::{Command, LyricLine, LyricsSync, Prefs, Status, ViewState};
 
@@ -233,25 +233,22 @@ struct LyricsFling {
     last_move_t: f64,
 }
 
-/// Centers each individual row of a multi-row galley horizontally within its
-/// overall width so wrapped lines stay balanced when center-aligned. When
-/// `snap_ppp` is `Some(ppp)` (line at rest), per-row offsets snap to whole
-/// physical pixels so resting glyphs stay razor-sharp.
+#[cfg(test)]
 fn center_galley_rows(g: &Arc<Galley>, snap_ppp: Option<f32>) -> Arc<Galley> {
-    center_galley_rows_blended(g, snap_ppp.unwrap_or(1.0), if snap_ppp.is_some() { 1.0 } else { 0.0 })
+    align_galley_rows_blended(g, Align::Center, snap_ppp.unwrap_or(1.0), f32::from(snap_ppp.is_some()))
 }
 
-/// Like [`center_galley_rows`], blending per-row offsets toward whole physical
-/// pixels by `snap_k` (0..1) so settling into rest never snaps on one frame.
-fn center_galley_rows_blended(g: &Arc<Galley>, ppp: f32, snap_k: f32) -> Arc<Galley> {
-    if g.rows.len() <= 1 {
+/// Anchor wrapped rows to the same edge as the whole line, easing their
+/// offsets onto the pixel grid as the focus animation settles.
+fn align_galley_rows_blended(g: &Arc<Galley>, align: Align, ppp: f32, snap_k: f32) -> Arc<Galley> {
+    if align == Align::LEFT || g.rows.len() <= 1 {
         return g.clone();
     }
     let w = g.size().x;
     let mut out = (**g).clone();
     let mut bounds = Rect::NOTHING;
     for placed in &mut out.rows {
-        let raw_dx = ((w - placed.row.size.x) * 0.5).max(0.0);
+        let raw_dx = (w - placed.row.size.x).max(0.0) * align.to_factor();
         let dx = if snap_k > 0.0 {
             let snapped = (raw_dx * ppp).round() / ppp;
             raw_dx + (snapped - raw_dx) * snap_k
@@ -268,7 +265,6 @@ fn center_galley_rows_blended(g: &Arc<Galley>, ppp: f32, snap_k: f32) -> Arc<Gal
     }
     Arc::new(out)
 }
-
 
 /// Paints `lines` over `rect` (the view, clipped there; the soft bands
 /// reach its edges), which `resp` takes the pointer over.
@@ -717,21 +713,21 @@ fn paint(
             Spring::new(1.0, 170.0),
         )
         .clamp(0.0, 1.0);
-        let duet = match *item {
-            DisplayLine::Line(j) => lines[j].duet,
-            DisplayLine::Interlude { duet, .. } => duet,
+        // The second voice sings from the opposite side. A wait belongs
+        // to the next main voice, including its reading direction.
+        let align = if state.prefs.lyrics_align_center {
+            Align::Center
+        } else {
+            let right = match *item {
+                DisplayLine::Line(j) => crate::typography::is_rtl_paragraph(&lines[j].text) ^ lines[j].duet,
+                DisplayLine::Interlude { end, duet, .. } => {
+                    let next = lines.iter().find(|l| l.start == end && !l.background && !l.text.trim().is_empty());
+                    next.is_some_and(|l| crate::typography::is_rtl_paragraph(&l.text)) ^ duet
+                }
+            };
+            if right { Align::RIGHT } else { Align::LEFT }
         };
-        let center_align = state.prefs.lyrics_align_center;
-        // The second voice of a duet sings from the other side (unless center-aligned).
-        let side = |w: f32| {
-            if center_align {
-                left + (wrap - w).max(0.0) * 0.5
-            } else if duet {
-                left + (wrap - w).max(0.0)
-            } else {
-                left
-            }
-        };
+        let side = |w: f32| left + (wrap - w).max(0.0) * align.to_factor();
         // Towards the edges the text fades out. With the soft edges its
         // colour thins by height where it is drawn ([`fade_galley`]), so
         // `edge` leaves the line whole; without them the line fades as one.
@@ -814,7 +810,7 @@ fn paint(
         } else {
             0.0
         };
-        let g = if center_align { center_galley_rows_blended(&g, ppp, snap_k) } else { g };
+        let g = align_galley_rows_blended(&g, align, ppp, snap_k);
         // In the middle of its slot: on whole pixels at either resting
         // size and evenly from one to the other, so the line is sharp where
         // it rests and never steps on its way there.
@@ -844,7 +840,7 @@ fn paint(
 
         if let Some(t) = sub(l) {
             let sg = sub_layout(j, t);
-            let sg = if center_align { center_galley_rows(&sg, block_resting.then_some(ppp)) } else { sg };
+            let sg = align_galley_rows_blended(&sg, align, ppp, f32::from(block_resting));
             let c = crate::lerp_color(dim, lit, focus * 0.6).gamma_multiply(0.8);
             let sx = if block_resting { to_px(side(sg.size().x)) } else { side(sg.size().x) };
             fade_galley(&painter, pos2(sx, y + to_px(slot_h + 4.0)), &sg, c, fade);
@@ -1142,13 +1138,13 @@ fn plain(ui: &mut Ui, rect: Rect, state: &ViewState, phone: bool, extra_scale: f
         };
         scroll.show(&mut child, |ui| {
             let style = style_at(base * state.prefs.lyrics_scale.clamp(0.8, 1.4) * extra_scale);
-            if state.prefs.lyrics_align_center {
-                ui.with_layout(egui::Layout::top_down(egui::Align::Center), |ui| {
-                    ui.label(style.rich_para(text, s.on_surface));
-                });
-            } else {
-                ui.label(style.rich_para(text, s.on_surface));
-            }
+            crate::typography::paint_bidi_paragraph(
+                ui,
+                text,
+                style,
+                s.on_surface,
+                state.prefs.lyrics_align_center,
+            );
             ui.add_space(16.0);
         });
     } else if state.lyrics.loading && phone {

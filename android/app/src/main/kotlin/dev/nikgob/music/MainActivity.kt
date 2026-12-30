@@ -77,16 +77,10 @@ class MainActivity : GameActivity() {
 
     private var wifiCallback: ConnectivityManager.NetworkCallback? = null
     private var vpnCallback: ConnectivityManager.NetworkCallback? = null
-    private var connectivityCallback: ConnectivityManager.NetworkCallback? = null
     @Volatile
     private var activeWifi: Network? = null
     @Volatile
     private var tailscaleActive: Boolean = false
-    private val connectivityLock = Any()
-    @Volatile
-    private var lastOnlineState: Boolean? = null
-    @Volatile
-    private var lastMeteredState: Boolean? = null
 
     protected override fun createSurfaceView(): InputEnabledSurfaceView {
         return ImeSurfaceView().also { view ->
@@ -284,15 +278,14 @@ class MainActivity : GameActivity() {
         NativeBridge.ensureSslCertDir()
         // Push initial connectivity before super.onCreate() spawns android_main
         // so PhoneConfig.network_offline sees the OS state on cold offline launch.
-        syncConnectivityState(force = true)
+        NativeBridge.ensureConnectivityTracker(applicationContext)
+        NativeBridge.syncConnectivityState(applicationContext, force = false)
         super.onCreate(savedInstanceState)
         installLaunchOverlay()
 
         NativeBridge.initContext(this)
         NativeBridge.attachActivity(this)
         registerPhysicalWifiTracker()
-        registerConnectivityTracker()
-        syncConnectivityState(force = false)
         ensurePlaybackServiceStarted()
         requestNotificationPermissionIfNeeded()
 
@@ -357,7 +350,8 @@ class MainActivity : GameActivity() {
         NativeBridge.attachActivity(this)
         NativeBridge.onActivityForeground(this)
         syncReducedMotion()
-        syncConnectivityState(force = false)
+        NativeBridge.ensureConnectivityTracker(applicationContext)
+        NativeBridge.syncConnectivityState(applicationContext, force = false)
         applyHighRefreshRateHint()
         UpdateInstaller.onActivityResumed(this)
     }
@@ -377,7 +371,6 @@ class MainActivity : GameActivity() {
         mainHandler.removeCallbacksAndMessages(null)
         launchOverlay = null
         ViewCompat.setOnApplyWindowInsetsListener(window.decorView, null)
-        unregisterConnectivityTracker()
         unregisterPhysicalWifiTracker()
         NativeBridge.detachActivity(this)
         super.onDestroy()
@@ -430,77 +423,6 @@ class MainActivity : GameActivity() {
                 (overlay.parent as? ViewGroup)?.removeView(overlay)
             }
             .start()
-    }
-
-    private fun registerConnectivityTracker() {
-        val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
-        val cb = object : ConnectivityManager.NetworkCallback() {
-            override fun onAvailable(network: Network) {
-                syncConnectivityState(force = false)
-            }
-
-            override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
-                val online = isCapsOnline(cm, networkCapabilities)
-                val metered = online && isCapsMetered(cm, networkCapabilities)
-                pushConnectivityState(online, metered, force = false)
-            }
-
-            override fun onLost(network: Network) {
-                val online = if (cm.activeNetwork == network) false else isNetworkOnline(cm)
-                val metered = if (online) isNetworkMetered(cm) else false
-                pushConnectivityState(online, metered, force = false)
-            }
-
-            override fun onUnavailable() {
-                pushConnectivityState(online = false, metered = false, force = false)
-            }
-        }
-        try {
-            cm.registerDefaultNetworkCallback(cb)
-            connectivityCallback = cb
-        } catch (_: Throwable) {
-        }
-    }
-
-    private fun unregisterConnectivityTracker() {
-        val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
-        connectivityCallback?.let { cb ->
-            connectivityCallback = null
-            try {
-                cm.unregisterNetworkCallback(cb)
-            } catch (_: Throwable) {
-            }
-        }
-    }
-
-    private fun syncConnectivityState(force: Boolean) {
-        val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
-        val online = isNetworkOnline(cm)
-        val metered = online && isNetworkMetered(cm)
-        pushConnectivityState(online, metered, force = force)
-    }
-
-    private fun isNetworkOnline(cm: ConnectivityManager): Boolean =
-        NativeBridge.isNetworkOnline(cm)
-
-    private fun isNetworkMetered(cm: ConnectivityManager): Boolean =
-        NativeBridge.isNetworkMetered(cm)
-
-    private fun isCapsOnline(cm: ConnectivityManager, caps: NetworkCapabilities): Boolean =
-        NativeBridge.isCapsOnline(cm, caps)
-
-    private fun isCapsMetered(cm: ConnectivityManager, caps: NetworkCapabilities): Boolean =
-        NativeBridge.isCapsMetered(cm, caps)
-
-    private fun pushConnectivityState(online: Boolean, metered: Boolean, force: Boolean) {
-        val effectiveMetered = online && metered
-        synchronized(connectivityLock) {
-            if (!force && lastOnlineState == online && lastMeteredState == effectiveMetered) return
-            lastOnlineState = online
-            lastMeteredState = effectiveMetered
-            NativeBridge.markConnectivityReported()
-            NativeBridge.onConnectivityChanged(online, effectiveMetered)
-        }
     }
 
     override fun onTrimMemory(level: Int) {
@@ -580,7 +502,7 @@ class MainActivity : GameActivity() {
     private fun pushNetworkState() {
         val handle = activeWifi?.networkHandle ?: 0L
         NativeBridge.onWifiNetwork(handle, tailscaleActive)
-        syncConnectivityState(force = false)
+        NativeBridge.syncConnectivityState(applicationContext, force = false)
     }
 
     private fun isTailscaleLink(lp: LinkProperties?): Boolean {

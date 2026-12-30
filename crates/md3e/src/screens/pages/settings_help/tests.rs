@@ -63,7 +63,7 @@
             S::SpotifyEnabled, S::Spotify, S::SpotifyPlayback, S::ImportSpotify, S::ImportFiles, S::StreamCache,
             S::LikeDownload, S::Preset(v::presets::Area::Seeding), S::DownloadLimit,
             S::DownloadSource(v::SourceKey::Bandcamp),
-            S::MeshEnabled, S::MeshDevices, S::LowBandwidth, S::AppUpdates, S::DiagnosticLogs,
+            S::MeshEnabled, S::MeshDevices, S::LowBandwidth, S::AppUpdates, S::Storage, S::DiagnosticLogs,
             S::DownloadToasts, S::Trash,
         ] {
             assert_eq!(id.level(), Level::Simple, "{id:?}");
@@ -142,6 +142,7 @@
             (S::ApiEnabled, TAB_SYSTEM),
             (S::ApiTokens, TAB_SYSTEM),
             (S::AppUpdates, TAB_SYSTEM),
+            (S::Storage, TAB_SYSTEM),
             (S::DiagnosticLogs, TAB_SYSTEM),
             (S::LowBandwidth, TAB_SYSTEM),
             (S::NetBgPreviews, TAB_SYSTEM),

@@ -630,6 +630,10 @@ struct Worker {
     /// The entry whose DRM-only SoundCloud source went to SoundCloud's own
     /// player (once per entry, see [`OFFICIAL_PLAYER_ROUTE`]).
     official_player_tried: Option<u64>,
+    /// Queue generation and entry ids that failed asynchronously since the
+    /// last confirmed playback or manual action, bounding error-driven
+    /// `skip_forward()` loops under Repeat All / Repeat One.
+    async_failures: (u64, std::collections::HashSet<u64>),
     /// `session.json` (volume and queue between runs) and what was last
     /// written to it.
     session_path: Option<PathBuf>,
@@ -687,6 +691,7 @@ struct Worker {
     prefs_path: Option<PathBuf>,
     settings_path: Option<PathBuf>,
     log_dir: Option<PathBuf>,
+    data_dir: PathBuf,
     cache_dir: PathBuf,
     exported_rev: u64,
     last_export: Instant,
@@ -700,8 +705,16 @@ struct Worker {
     recordings_seq: u64,
     /// Monotonic counter for off-thread listening statistics loads (`stats`).
     stats_seq: u64,
+    /// Period currently being loaded by the single active `stats-load` thread.
+    stats_in_flight: Option<nikgob_view::StatsPeriod>,
+    /// Next stats period coalesced while a `stats-load` thread is already running.
+    stats_pending: Option<nikgob_view::StatsPeriod>,
     /// Monotonic counter for off-thread listening history loads (`stats`).
     history_seq: u64,
+    /// Whether a `history-load` thread is currently running.
+    history_in_flight: bool,
+    /// Whether another history load was requested while one was in flight.
+    history_pending: bool,
     /// Hard offline switch (tests / forced offline); runtime offline state also
     /// considers `ViewState::network_offline` and `Prefs::offline_mode`.
     offline: bool,
@@ -924,7 +937,7 @@ fn adds_to_queue(c: &Command) -> bool {
     )
 }
 
-pub(crate) type StemLink = Arc<dyn Fn(nikgob_view::StemOffloadJob) -> bool + Send + Sync>;
+pub(crate) type StemLink = Arc<dyn Fn(StemOffloadAction) -> bool + Send + Sync>;
 
 enum Msg {
     Cmd(Command),
@@ -1105,6 +1118,7 @@ impl Worker {
             failover: None,
             stream_retried: None,
             official_player_tried: None,
+            async_failures: (0, std::collections::HashSet::new()),
             session_path,
             session_saved: session::Saver::default(),
             editions: Vec::new(),
@@ -1131,6 +1145,7 @@ impl Worker {
             prefs_path: config.prefs_path,
             settings_path: config.settings_path.clone(),
             log_dir: options.log_dir,
+            data_dir,
             cache_dir,
             exported_rev: 0,
             last_export: Instant::now(),
@@ -1139,7 +1154,11 @@ impl Worker {
             release_facts_seq: 0,
             recordings_seq: 0,
             stats_seq: 0,
+            stats_in_flight: None,
+            stats_pending: None,
             history_seq: 0,
+            history_in_flight: false,
+            history_pending: false,
             offline: false,
             export_preview_seq: 0,
             indexer,

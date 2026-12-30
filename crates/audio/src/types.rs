@@ -477,6 +477,14 @@ pub enum Event {
         /// Human-readable description.
         message: String,
     },
+    /// Non-fatal karaoke stem attachment/swap error: ongoing playback of `id`
+    /// continues uninterrupted without failing or skipping the track.
+    StemError {
+        /// The item concerned.
+        id: u64,
+        /// Human-readable description.
+        message: String,
+    },
     /// The output device opened (at the start, or again after it was let
     /// go or failed): from now on it can be heard.
     DeviceOpened,

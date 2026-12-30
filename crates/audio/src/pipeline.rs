@@ -163,6 +163,11 @@ pub(crate) enum DecEvent {
         id: Option<u64>,
         message: String,
     },
+    /// Non-fatal karaoke stem attachment/swap error.
+    StemError {
+        id: u64,
+        message: String,
+    },
     /// A seek was ignored without a flush: the position it was waiting for
     /// will never be applied.
     SeekDropped {
@@ -838,6 +843,18 @@ impl Decoder {
         });
     }
 
+    fn report_stem(&self, id: u64, error: &DecodeError) {
+        let _ = self.events.send(DecEvent::StemError {
+            id,
+            message: error.to_string(),
+        });
+    }
+
+    fn is_active_id(&self, id: u64) -> bool {
+        self.cur.as_ref().is_some_and(|c| c.id() == id)
+            || self.xfade.as_ref().is_some_and(|x| x.to.id() == id)
+    }
+
     fn play(&mut self, item: PlayItem, gen_id: u64, slot: Option<Arc<Slot>>) {
         let want_key = item.reuse_key();
         let matched_next = want_key.as_ref().is_some_and(|k| {
@@ -966,7 +983,13 @@ impl Decoder {
         }
     }
 
-    fn start_item(&mut self, item: Item, gen_id: u64) {
+    fn start_item(&mut self, mut item: Item, gen_id: u64) {
+        if let Some(message) = item.stem_open_error.take() {
+            let _ = self.events.send(DecEvent::StemError {
+                id: item.id,
+                message,
+            });
+        }
         self.start_active(Active::new(item), gen_id);
     }
 
@@ -1040,6 +1063,12 @@ impl Decoder {
                 {
                     self.apply_pending_stems(&mut item, want_stems);
                 }
+                if let Some(message) = item.stem_open_error.take() {
+                    let _ = self.events.send(DecEvent::StemError {
+                        id: item.id,
+                        message,
+                    });
+                }
                 let _ = self.events.send(DecEvent::Opened {
                     id: item.id,
                     duration: item.duration(),
@@ -1048,7 +1077,13 @@ impl Decoder {
             }
             Err((id, e)) => {
                 self.next = None;
-                self.report(Some(id), &e);
+                if self.is_active_id(id) {
+                    // Repeat One preloading the same entry id: never report a
+                    // fatal error against the still-playing copy.
+                    log::warn!("preloading repeat copy of item {id} failed: {e}");
+                } else {
+                    self.report(Some(id), &e);
+                }
             }
         }
     }
@@ -1306,7 +1341,7 @@ impl Decoder {
 
     fn apply_pending_stems(&self, item: &mut Item, want_stems: StemAttach) {
         if let Err(e) = apply_stem_swap(item, want_stems, 0) {
-            self.report(Some(item.id), &e);
+            self.report_stem(item.id, &e);
         }
     }
 
@@ -1359,7 +1394,7 @@ impl Decoder {
                         next_changed = true;
                     }
                     Ok(None) => {}
-                    Err(e) => self.report(Some(id), &e),
+                    Err(e) => self.report_stem(id, &e),
                 }
             }
         }
@@ -1477,7 +1512,7 @@ impl Decoder {
             }
             Err(e) => {
                 // Keep ongoing playback uninterrupted if stem open/seek fails.
-                self.report(Some(id), &e);
+                self.report_stem(id, &e);
                 let _ = self.events.send(DecEvent::SeekDropped { gen_id });
             }
         }
@@ -1525,7 +1560,7 @@ impl Decoder {
                 };
             }
             Ok(None) => {}
-            Err(e) => self.report(Some(id), &e),
+            Err(e) => self.report_stem(id, &e),
         }
     }
 
@@ -1955,8 +1990,31 @@ impl Decoder {
                 self.short_wait = true;
                 Step::Idle
             }
-            Err(e) => {
-                self.report(Some(id), &e);
+            Err(ActiveReadError { next_id: Some(next_id), error }) => {
+                // Only the read-ahead failed. Drain the outgoing item normally
+                // so its end mark still lands at the last resampled frame.
+                let flushed = cur.stream.as_mut().map(Stream::finish_without_next);
+                self.next = None;
+                self.release_next_detaches();
+                // On Repeat One / 1-track Repeat All, `next_id == id`; emitting
+                // `Error { id }` would collide with the still-playing current
+                // copy and abort its tail. Let `cur` drain to `Ended { id }`,
+                // which cleanly retries the next loop.
+                if next_id == id {
+                    log::warn!(
+                        "audio: gapless repeat read-ahead failed for {next_id}: {error}"
+                    );
+                } else {
+                    self.report(Some(next_id), &error);
+                }
+                if let Some(Err(e)) = flushed {
+                    self.report(Some(id), &e);
+                    self.finish_current();
+                }
+                Step::Worked
+            }
+            Err(ActiveReadError { next_id: None, error }) => {
+                self.report(Some(id), &error);
                 if self
                     .cur
                     .as_ref()
@@ -2078,7 +2136,12 @@ impl Decoder {
         }
         let cfg = self.cfg;
         if let Err(e) = to.prepare(cfg) {
-            self.report(Some(to.id()), &e);
+            let to_id = to.id();
+            if self.cur.as_ref().is_some_and(|c| c.id() == to_id) {
+                log::warn!("crossfade prepare for repeat copy of item {to_id} failed: {e}");
+            } else {
+                self.report(Some(to_id), &e);
+            }
             return;
         }
         let from = self.cur.as_ref().map(Active::id);
@@ -2266,16 +2329,27 @@ impl Decoder {
         );
         x.done += step as u64;
         let finished = x.done >= x.len || to_eof || from_gone;
+        let has_from_err = from_err.is_some();
+        let has_to_err = to_err.is_some();
         if let Some(e) = from_err {
-            self.report(Some(cur_id), &e);
+            self.report(Some(cur_id), &e.error);
         }
         if let Some(e) = to_err {
-            self.report(Some(to_id), &e);
+            if !(has_from_err && to_id == cur_id) {
+                self.report(Some(to_id), &e.error);
+            }
         }
         self.mix_tail(normalization, to_stems);
         self.push_samples_buf(to_stems);
         if finished && let Some(x) = self.xfade.take() {
-            self.cur = Some(x.to);
+            if has_to_err {
+                // `x.to` already reported its error above; do not promote a
+                // broken item into `self.cur` where it could loop or emit a
+                // second conflicting error/EOF.
+                self.cur = None;
+            } else {
+                self.cur = Some(x.to);
+            }
         }
         Step::Worked
     }
@@ -2296,7 +2370,11 @@ impl Decoder {
             Some(mut n) if n.stalled => match n.reposition(0) {
                 Ok(()) => Some(n),
                 Err(e) => {
-                    self.report(Some(n.id()), &e);
+                    if n.id() == ended_id {
+                        log::warn!("repositioning repeat copy of item {ended_id} failed: {e}");
+                    } else {
+                        self.report(Some(n.id()), &e);
+                    }
                     None
                 }
             },
@@ -2364,7 +2442,13 @@ impl Decoder {
                     self.cur = Some(next);
                     return;
                 }
-                Err(e) => self.report(Some(next.id()), &e),
+                Err(e) => {
+                    if next.id() == ended_id {
+                        log::warn!("preparing repeat copy of item {ended_id} failed: {e}");
+                    } else {
+                        self.report(Some(next.id()), &e);
+                    }
+                }
             }
         }
         self.push_mark(Mark {
@@ -2619,3 +2703,74 @@ pub(crate) fn bench_mix_tail(
 #[cfg(test)]
 #[path = "pipeline_tests.rs"]
 mod tests;
+
+#[test]
+fn failed_gapless_read_ahead_ends_the_resampled_current_item_at_its_boundary() {
+    use crate::{Event, OfflineOptions, PcmError, PcmRead, PcmSource, Player};
+
+    struct Samples {
+        left: usize,
+        fail: bool,
+    }
+
+    impl PcmSource for Samples {
+        fn sample_rate(&self) -> u32 {
+            48_000
+        }
+
+        fn channels(&self) -> u16 {
+            1
+        }
+
+        fn read(&mut self, out: &mut [f32]) -> Result<PcmRead, PcmError> {
+            if self.left == 0 {
+                return if self.fail {
+                    Err("broken follower".into())
+                } else {
+                    Ok(PcmRead::End)
+                };
+            }
+            let n = self.left.min(out.len());
+            out[..n].fill(0.25);
+            self.left -= n;
+            Ok(PcmRead::Frames(n))
+        }
+    }
+
+    // Longer than the ring's fill target so set_next arrives before EOF.
+    const FRAMES: usize = 96_001;
+    for prefix in [0, 8] {
+        let (player, events, mut device) = Player::offline(OfflineOptions {
+            sample_rate: 44_100,
+            channels: 1,
+            ..OfflineOptions::default()
+        })
+        .unwrap();
+        let current = Samples { left: FRAMES, fail: false };
+        let next = Samples { left: prefix, fail: true };
+        player.play(PlayItem::pcm(3, Box::new(current), None));
+        player.set_next(PlayItem::pcm(1, Box::new(next), None));
+        let audio = device.drain(100_000);
+        assert_eq!(audio.len(), (FRAMES * 44_100).div_ceil(48_000));
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut errors = Vec::new();
+        let mut ended = Vec::new();
+        let mut empty = false;
+        while !empty || errors.is_empty() {
+            assert!(Instant::now() < deadline, "errors={errors:?}, ended={ended:?}");
+            match events.recv_deadline(deadline).expect("playback events") {
+                Event::Error { id, message } => {
+                    assert!(message.contains("broken follower"), "{message}");
+                    errors.push(id);
+                }
+                Event::TrackChanged { .. } => panic!("promoted the broken follower"),
+                Event::Ended { id } => ended.push(id),
+                Event::QueueEmpty => empty = true,
+                _ => {}
+            }
+        }
+        assert_eq!(errors, [Some(1)]);
+        assert_eq!(ended, [3]);
+    }
+}

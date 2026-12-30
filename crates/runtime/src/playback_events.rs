@@ -352,6 +352,7 @@ impl Worker {
     /// The user picks something else to play (`origin` of what comes): the
     /// playing track ends here.
     pub(crate) fn user_switch(&mut self, origin: EventOrigin) {
+        self.clear_async_failures();
         self.bump_play_intent();
         if !self.ended {
             self.record_end(true, EndReason::UserPick);
@@ -367,6 +368,7 @@ impl Worker {
     /// as whoever picked it, and the queue stays whose it was (after a
     /// guest's pick in the owner's queue the next song is the owner's).
     pub(crate) fn user_pick(&mut self, origin: EventOrigin, entry: u64) {
+        self.clear_async_failures();
         if !self.ended {
             // Navigating inside the same queue (Previous / jumping to a row)
             // must not punish the radio or wipe the upcoming queue tail.

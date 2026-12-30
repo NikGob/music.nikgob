@@ -318,13 +318,13 @@ pub fn paint_clipped_moving(
     let (clip_l, clip_r) = clip_x.unwrap_or((at.x, at.x + max_w));
     let reduced = Theme::get(ctx).reduced_motion;
 
-    let mut job = style.job(text.clone(), color);
-    job.wrap = if reduced {
-        TextWrapping { max_width: max_w, max_rows: 1, break_anywhere: true, overflow_character: Some('…') }
+    let full = if reduced {
+        crate::typography::layout_one_line(ui.painter(), &text, style, color, Some(max_w))
     } else {
-        TextWrapping { max_width: f32::INFINITY, max_rows: 1, break_anywhere: false, overflow_character: None }
+        let mut job = style.job(text.clone(), color);
+        job.wrap = TextWrapping { max_width: f32::INFINITY, max_rows: 1, break_anywhere: false, overflow_character: None };
+        crate::typography::layout(ui.painter(), job)
     };
-    let full = crate::typography::layout(ui.painter(), job);
     let full_w = full.size().x;
     let h = full.size().y.max(style.line_height) + 4.0;
     let clip_rect = Rect::from_min_max(pos2(clip_l, at.y - 2.0), pos2(clip_r, at.y + h)).intersect(ui.clip_rect());

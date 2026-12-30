@@ -265,6 +265,7 @@ pub fn show(
             let mut output_on = super::output::available(state) && state.target.is_some();
             let slider_min = if compact { 112.0 } else { 160.0 };
             let sleep_full = super::sleep_ui::chip_width(ui, state, "bar-sleep", false);
+            let karaoke_full = super::karaoke_ui::bar_chip_width(ui, state, "bar-karaoke", false);
             let karaoke_avail = state.karaoke.available && current.is_some();
             // Another device plays while nothing plays here: the pill that
             // brings its music here, smaller as room runs short (the seek
@@ -289,6 +290,7 @@ pub fn show(
                     - w
                     - 4.0
                     - sleep_full
+                    - karaoke_full
                     - 8.0
             };
             let mut handoff_on = handoff.is_some();
@@ -319,6 +321,7 @@ pub fn show(
                     - if w > 0.0 { w + 4.0 } else { 0.0 }
                     - handoff_room_w
                     - sleep_full
+                    - karaoke_full
                     - 8.0
             };
             if output_on && !output_look.collapsed && room_for(ui, output_look, true) < SLIDER_ROOMY {
@@ -337,13 +340,20 @@ pub fn show(
             // less).
             let buttons_w = trailing as f32 * 44.0 + output_room;
             let sleep_small = !wide
-                || ui.available_width() - buttons_w - sleep_full - 8.0 < slider_min;
-            let trailing_w = buttons_w
-                + if sleep_small {
-                    super::sleep_ui::chip_width(ui, state, "bar-sleep", true)
-                } else {
-                    sleep_full
-                };
+                || ui.available_width() - buttons_w - sleep_full - karaoke_full - 8.0 < slider_min;
+            let sleep_w = if sleep_small {
+                super::sleep_ui::chip_width(ui, state, "bar-sleep", true)
+            } else {
+                sleep_full
+            };
+            let karaoke_small = !wide
+                || ui.available_width() - buttons_w - sleep_w - karaoke_full - 8.0 < slider_min;
+            let karaoke_w = if karaoke_small {
+                super::karaoke_ui::bar_chip_width(ui, state, "bar-karaoke", true)
+            } else {
+                karaoke_full
+            };
+            let trailing_w = buttons_w + sleep_w + karaoke_w;
             let avail = ui.available_width() - trailing_w - 8.0;
             // Too narrow for the times beside it (a sleep timer's moon took
             // the room): the bare slider too.
@@ -455,6 +465,15 @@ pub fn show(
             } else {
                 (on.gamma_multiply(0.24), on)
             };
+            // Strictly MD3E tonal chip for active karaoke on the player bar.
+            super::karaoke_ui::bar_chip(
+                ui,
+                state,
+                "bar-karaoke",
+                on.gamma_multiply(0.24),
+                on,
+                karaoke_small,
+            );
             super::sleep_ui::chip(ui, state, "bar-sleep", sleep_bg, sleep_fg, sleep_small, out);
             let more = ui.add(
                 IconButton::new(Icon::MoreVert)

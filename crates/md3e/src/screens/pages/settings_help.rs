@@ -390,6 +390,8 @@ pub enum SettingId {
     NetBgPreviews,
     /// «Обновления»: manual check and install from GitHub Releases.
     AppUpdates,
+    /// «Хранилище и кэш»: disk usage and safe cache cleanup.
+    Storage,
     /// «Диагностические логи»: collect, save or upload scrubbed logs.
     DiagnosticLogs,
     // Межсеть → Облачный бэкап FLAC.

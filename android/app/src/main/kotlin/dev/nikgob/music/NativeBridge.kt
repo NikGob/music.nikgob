@@ -6,7 +6,9 @@ import android.content.pm.PackageManager
 import android.graphics.Color
 import android.hardware.camera2.CameraManager
 import android.net.ConnectivityManager
+import android.net.Network
 import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.net.Uri
 import android.os.Build
 import android.os.Handler
@@ -73,8 +75,12 @@ object NativeBridge {
     private var hostBootInFlight = false
     @Volatile
     private var sslCertDirPrepared = false
-    @Volatile
+    private val connectivityLock = Any()
+    private var connectivityCallback: ConnectivityManager.NetworkCallback? = null
+    private var underlyingNetworkCallback: ConnectivityManager.NetworkCallback? = null
     private var connectivityReported = false
+    private var lastOnlineState = false
+    private var lastMeteredState = false
     @Volatile
     private var activityForeground = false
     @Volatile
@@ -105,36 +111,114 @@ object NativeBridge {
         sslCertDirPrepared = true
     }
 
-    internal fun markConnectivityReported() {
-        connectivityReported = true
+    /** Keeps internet state current for the whole process, including headless playback. */
+    fun ensureConnectivityTracker(context: Context) {
+        val appCtx = context.applicationContext
+        synchronized(connectivityLock) {
+            if (connectivityCallback != null && underlyingNetworkCallback != null) return
+            val cm = appCtx.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+                ?: return
+            // Coalesce bursty RSSI / handover callbacks onto a single main-thread refresh.
+            val refresh = Runnable { syncConnectivityState(appCtx) }
+            val scheduleRefresh = {
+                mainHandler.removeCallbacks(refresh)
+                mainHandler.post(refresh)
+            }
+            if (connectivityCallback == null) {
+                val callback = object : ConnectivityManager.NetworkCallback() {
+                    override fun onAvailable(network: Network) {
+                        scheduleRefresh()
+                    }
+
+                    override fun onCapabilitiesChanged(
+                        network: Network,
+                        networkCapabilities: NetworkCapabilities,
+                    ) {
+                        scheduleRefresh()
+                    }
+
+                    override fun onLost(network: Network) {
+                        scheduleRefresh()
+                    }
+
+                    override fun onUnavailable() {
+                        scheduleRefresh()
+                    }
+                }
+                try {
+                    cm.registerDefaultNetworkCallback(callback)
+                    connectivityCallback = callback
+                } catch (e: RuntimeException) {
+                    Log.w("nikgob", "Unable to register default network callback", e)
+                }
+            }
+            // Also watch underlying physical internet networks so Wi-Fi <-> LTE
+            // or connectivity loss beneath a persistent VPN still triggers a
+            // refresh even when MainActivity is closed.
+            if (underlyingNetworkCallback == null) {
+                val physicalCallback = object : ConnectivityManager.NetworkCallback() {
+                    override fun onAvailable(network: Network) {
+                        scheduleRefresh()
+                    }
+
+                    override fun onCapabilitiesChanged(
+                        network: Network,
+                        networkCapabilities: NetworkCapabilities,
+                    ) {
+                        scheduleRefresh()
+                    }
+
+                    override fun onLost(network: Network) {
+                        scheduleRefresh()
+                    }
+                }
+                val request = NetworkRequest.Builder()
+                    .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                    .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+                    .build()
+                try {
+                    cm.registerNetworkCallback(request, physicalCallback)
+                    underlyingNetworkCallback = physicalCallback
+                } catch (e: RuntimeException) {
+                    Log.w("nikgob", "Unable to register underlying network callback", e)
+                }
+            }
+        }
     }
 
-    internal fun isNetworkOnline(cm: ConnectivityManager): Boolean {
-        val active = cm.activeNetwork ?: return false
-        val caps = cm.getNetworkCapabilities(active) ?: return false
-        return isCapsOnline(cm, caps)
+    /** Reads and publishes the current default-network state, with duplicate suppression. */
+    fun syncConnectivityState(context: Context, force: Boolean = false) {
+        val appCtx = context.applicationContext
+        val cm = appCtx.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
+        // Serialize the snapshot and JNI delivery with service and headless startup.
+        synchronized(connectivityLock) {
+            val caps = cm.activeNetwork?.let { cm.getNetworkCapabilities(it) }
+            val (online, effectiveMetered) = if (caps != null && isCapsOnline(cm, caps)) {
+                true to isCapsMetered(cm, caps)
+            } else {
+                false to false
+            }
+            if (!force && connectivityReported &&
+                lastOnlineState == online && lastMeteredState == effectiveMetered
+            ) return
+            lastOnlineState = online
+            lastMeteredState = effectiveMetered
+            connectivityReported = true
+            onConnectivityChanged(online, effectiveMetered)
+        }
     }
 
-    internal fun isNetworkMetered(cm: ConnectivityManager): Boolean {
-        val active = cm.activeNetwork ?: return false
-        val caps = cm.getNetworkCapabilities(active) ?: return safeIsActiveNetworkMetered(cm, defaultValue = false)
-        return isCapsMetered(cm, caps)
-    }
-
-    internal fun isCapsOnline(cm: ConnectivityManager, caps: NetworkCapabilities): Boolean {
+    private fun isCapsOnline(cm: ConnectivityManager, caps: NetworkCapabilities): Boolean {
         if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) return false
         if (caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_CAPTIVE_PORTAL)) return false
         if (!caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) return true
-        if (caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) return true
-        // VPN / local TUN profiles (including DPI-bypass tunnels) may omit
-        // NET_CAPABILITY_VALIDATED even when internet works; treat the VPN as
-        // online whenever an underlying non-VPN network has internet capability
-        // and is not behind a captive portal.
+        // Some local TUN / DPI-bypass VPNs retain NET_CAPABILITY_VALIDATED
+        // after Wi-Fi/LTE drops or omit it while online; verify that an
+        // underlying non-VPN internet network is actually present.
         return hasUnderlyingInternetNetwork(cm)
     }
 
-    internal fun isCapsMetered(cm: ConnectivityManager, caps: NetworkCapabilities): Boolean {
-        if (!isCapsOnline(cm, caps)) return false
+    private fun isCapsMetered(cm: ConnectivityManager, caps: NetworkCapabilities): Boolean {
         // Some VPN / local TUN apps clear or set NET_CAPABILITY_NOT_METERED
         // regardless of the actual radio beneath them; inspect underlying
         // non-VPN internet networks so VPN-over-LTE stays metered and
@@ -208,15 +292,8 @@ object NativeBridge {
     private fun prepareProcessEnvironment(appCtx: Context) {
         ensureSslCertDir()
         pushSystemLocaleAndCacheDir(appCtx)
-        if (!connectivityReported) {
-            val cm = appCtx.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
-            if (cm != null) {
-                connectivityReported = true
-                val online = isNetworkOnline(cm)
-                val metered = online && isNetworkMetered(cm)
-                onConnectivityChanged(online, metered)
-            }
-        }
+        ensureConnectivityTracker(appCtx)
+        syncConnectivityState(appCtx, force = false)
     }
 
     /**

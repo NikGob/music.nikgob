@@ -587,6 +587,8 @@ pub(crate) struct Num {
     plus: bool,
     /// What zero reads as, when it means «none» (no limit).
     zero: Option<&'static str>,
+    /// What `hi` reads as, when the top end means «unlimited».
+    max_label: Option<&'static str>,
     /// A share shown in percent (the suffix comes from the locale's table).
     pct: bool,
     /// A countable unit, pluralized by the locale's rule (days).
@@ -607,6 +609,7 @@ impl Num {
             suffix,
             plus: false,
             zero: None,
+            max_label: None,
             pct: false,
             unit: None,
             auto_gb: false,
@@ -624,6 +627,7 @@ impl Num {
             suffix: "",
             plus: false,
             zero: None,
+            max_label: None,
             pct: true,
             unit: None,
             auto_gb: false,
@@ -644,6 +648,12 @@ impl Num {
     /// Zero means «none» and reads as `label`.
     pub(crate) const fn zero(mut self, label: &'static str) -> Self {
         self.zero = Some(label);
+        self
+    }
+
+    /// Top end (`hi`) means «unlimited» and reads as `label`.
+    pub(crate) const fn max_label(mut self, label: &'static str) -> Self {
+        self.max_label = Some(label);
         self
     }
 
@@ -681,6 +691,11 @@ impl Num {
             && v.abs() < self.step * 0.5
         {
             return z.to_owned();
+        }
+        if let Some(m) = self.max_label
+            && (v - self.hi).abs() < self.step * 0.5
+        {
+            return m.to_owned();
         }
         if self.auto_gb {
             return mb_auto_gb_in(loc, (v * self.mul).round().max(0.0) as u32);

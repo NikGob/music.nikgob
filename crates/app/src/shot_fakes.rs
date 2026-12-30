@@ -67,6 +67,9 @@
 //!   `snap:`s).
 //! - `fake:align-models` — Settings → «Текст песен»: models ready, one
 //!   downloading, one missing; the background pass halfway; on the GPU.
+//! - `fake:storage` — System → Storage & cache with two disks and 412 MB to clear.
+//!   `fake:storage:empty` has no caches, `fake:storage:cleaning` shows cleanup
+//!   in progress, and `fake:storage:saved` keeps only saved karaoke tracks.
 //! - `fake:lyrics-gap` — LRC lines with an empty stamp making a wait
 //!   (8.26–16.57 s) before a line that wraps, and a hyphenated
 //!   «do-dodge»; `fake:lyrics-gap:words` — the same with word timing.
@@ -174,6 +177,13 @@ pub struct Fakes {
     /// `fake:playpos[:secs]`: pins playback position to synthetic frame time
     /// so recorded lyrics/progress animations never jump on PNG readbacks.
     playpos: Option<(f64, std::cell::Cell<Option<f64>>)>,
+    /// `fake:karaoke[:solo|separating|offline|error]`: active karaoke state for screenshots.
+    karaoke: Option<String>,
+    storage: Option<String>,
+    /// `fake:lyrics-hebrew-plain`: unsynced Hebrew lyrics for RTL verification.
+    lyrics_hebrew_plain: bool,
+    /// `fake:hebrew-search`: Hebrew search results with long RTL track title.
+    hebrew_search: bool,
 }
 
 impl Fakes {
@@ -249,6 +259,15 @@ impl Fakes {
                 self.remote_attached = true;
             }
             "update" => self.update = true,
+            "storage" | "storage:empty" | "storage:cleaning" | "storage:saved" => {
+                self.storage = Some(arg.to_owned());
+            }
+            "karaoke" => self.karaoke = Some("ready".to_owned()),
+            c if c.starts_with("karaoke:") => {
+                self.karaoke = Some(c["karaoke:".len()..].to_owned());
+            }
+            "lyrics-hebrew-plain" => self.lyrics_hebrew_plain = true,
+            "hebrew-search" => self.hebrew_search = true,
             "playpos" => self.playpos = Some((0.0, std::cell::Cell::new(None))),
             c if c.starts_with("playpos:") => {
                 let start = c["playpos:".len()..].parse::<f64>().unwrap_or(0.0).max(0.0);
@@ -303,6 +322,10 @@ impl Fakes {
             || self.remote.is_some()
             || self.update
             || self.playpos.is_some()
+            || self.karaoke.is_some()
+            || self.storage.is_some()
+            || self.lyrics_hebrew_plain
+            || self.hebrew_search
     }
 
     /// `state` with the fakes laid over it at optional synthetic frame time `clock_t`.
@@ -611,8 +634,167 @@ impl Fakes {
                 }
             });
         }
+        if let Some(mode) = self.karaoke.as_deref() {
+            s.karaoke.active = true;
+            s.karaoke.available = true;
+            s.karaoke.vocal_level = 0.20;
+            s.karaoke.solo_vocal = mode == "solo";
+            s.karaoke.scope = nikgob_view::KaraokeScope::Session;
+            s.karaoke.saved_entries = 4;
+            s.karaoke.saved_bytes = 37_748_736;
+            s.karaoke.cache_entries = 6;
+            s.karaoke.cache_bytes = 56_623_104;
+            match mode {
+                "separating" => {
+                    s.karaoke.phase = nikgob_view::KaraokePhase::Separating {
+                        progress: 0.64,
+                        model: nikgob_view::StemModelUsed::RoFormer,
+                    };
+                    s.karaoke.peer_name = Some("Desktop".to_owned());
+                    s.karaoke.source = None;
+                    s.karaoke.next = nikgob_view::KaraokeNext::None;
+                }
+                "offline" => {
+                    s.karaoke.phase = nikgob_view::KaraokePhase::NeedsPeer;
+                    s.karaoke.peer_name = None;
+                    s.karaoke.source = None;
+                    s.karaoke.next = nikgob_view::KaraokeNext::None;
+                }
+                "error" => {
+                    s.karaoke.phase = nikgob_view::KaraokePhase::Error(
+                        nikgob_core::i18n::karaoke_in(s.prefs.resolved_locale())
+                            .err_failed
+                            .to_owned(),
+                    );
+                    s.karaoke.peer_name = Some("Desktop".to_owned());
+                    s.karaoke.source = None;
+                    s.karaoke.next = nikgob_view::KaraokeNext::None;
+                }
+                _ => {
+                    s.karaoke.phase = nikgob_view::KaraokePhase::Ready {
+                        model: nikgob_view::StemModelUsed::KimVocal2,
+                        fallback: None,
+                    };
+                    s.karaoke.peer_name = Some("Desktop".to_owned());
+                    s.karaoke.source = Some(nikgob_view::KaraokeSource::MeshPeer {
+                        name: "Desktop".to_owned(),
+                    });
+                    s.karaoke.active_bytes = 9_437_184;
+                    s.karaoke.next = nikgob_view::KaraokeNext::Ready;
+                }
+            }
+        }
+        if self.lyrics_hebrew_plain {
+            s.lyrics.lines.clear();
+            s.lyrics.loading = false;
+            s.lyrics.plain = Some(
+                "הלוואי שיכולנו לשמוח מכל הלב\n\
+                 הלוואי שיכולנו לברוח מהכאב\n\
+                 בלי תופעות הלוואי\n\
+                 בלי טילים בשמיים\n\
+                 בלי שנאה בעיניים\n\
+                 הלוואי\n\n\
+                 הלוואי שיכולנו לסלוח גם לאויב\n\
+                 הלוואי שיכולנו לבטוח להתאהב\n\
+                 אמן הלוואי"
+                    .to_owned(),
+            );
+            if let Some(cur) = s.player.current.as_mut() {
+                cur.title = "הלוואי".to_owned();
+                cur.artist = "פאר טסי, חנן בן ארי".to_owned();
+            }
+        }
+        if let Some(mode) = self.storage.as_deref() {
+            storage(&mut s, mode);
+        }
+        if self.hebrew_search {
+            let mk = |title: &str, artist: &str| nikgob_view::SearchTrack::Library(nikgob_view::TrackRow {
+                id: nikgob_core::model::TrackId::new(),
+                title: title.to_owned(),
+                artist: artist.to_owned(),
+                album: None,
+                release_id: None,
+                artists: nikgob_view::ArtistLinks::default(),
+                disc_no: 1,
+                track_no: 1,
+                duration: Some(std::time::Duration::from_secs(210)),
+                quality: None,
+                source: None,
+                has_local: true,
+                recording_local: false,
+                liked: false,
+                cover: s.player.current.as_ref().and_then(|t| t.cover.clone()),
+                clip: false,
+                in_library: true,
+                temporary: false,
+            });
+            let top = mk("באה מאהבה", "Yehudit Ravitz");
+            let tracks = vec![
+                mk("באה מאהבה קיסריה", "Yehudit Ravitz"),
+                mk("גידי גוב ויהודית רביץ - רמיקס ארוך במיוחד", "DJ David (Ania)"),
+                mk("אהבה - יהודית רביץ וגידי גוב", "Yehudit Ravitz"),
+            ];
+            s.search.query = "באה מאהבה".to_owned();
+            s.search.searching = false;
+            s.search.answer = nikgob_view::SearchAnswer {
+                query: "באה מאהבה".to_owned(),
+                top: Some(nikgob_view::TopResult::Track(top)),
+                top_pending: false,
+                tracks,
+                albums: Vec::new(),
+                artists: Vec::new(),
+                playlists: Vec::new(),
+                searching: false,
+                note: None,
+                error: None,
+            };
+        }
         s
     }
+}
+
+fn storage(s: &mut ViewState, mode: &str) {
+    use nikgob_view::{CacheBreakdown, DiskSpace, StorageView};
+
+    const MB: u64 = 1 << 20;
+    const GB: u64 = 1 << 30;
+    let full = matches!(mode, "storage" | "storage:cleaning");
+    let saved = mode == "storage:saved";
+    s.prefs.stream_cache_mb = 500;
+    s.prefs.karaoke_cache_mb = 1024;
+    s.stream_cache_bytes = if full { 240 * MB } else { 0 };
+    s.karaoke.available = full || saved;
+    let (entries, pinned) = if full { (3, 1) } else if saved { (4, 4) } else { (0, 0) };
+    s.karaoke.cache_entries = entries;
+    s.karaoke.saved_entries = pinned;
+    s.karaoke.cache_bytes = u64::from(entries) * 40 * MB;
+    s.karaoke.saved_bytes = u64::from(pinned) * 40 * MB;
+    s.downloads.storage = StorageView {
+        known: true,
+        library: if full { 30 * GB } else if saved { 22 * GB } else { 142 * GB / 10 },
+        masters: if full { 10 * GB } else { 0 },
+        disks: if full {
+            vec![
+                DiskSpace { name: "C:".into(), free: 62 * GB, total: 237 * GB },
+                DiskSpace { name: "D:".into(), free: 410 * GB, total: 931 * GB },
+            ]
+        } else {
+            vec![DiskSpace { name: "C:".into(), free: 48 * GB, total: 128 * GB }]
+        },
+        caches: CacheBreakdown {
+            known: true,
+            cleaning: mode == "storage:cleaning",
+            covers_bytes: if full { 64 * MB } else { 0 },
+            models_bytes: if full { 2 * GB } else { 0 },
+            db_bytes: if full { 96 * MB } else { 42 * MB },
+            db_reclaimable_bytes: if full { 2 * MB } else { 0 },
+            logs_bytes: if full { 12 * MB } else { MB },
+            logs_clearable_bytes: if full { 6 * MB } else { 0 },
+            temp_bytes: if full { 20 * MB } else { 0 },
+            ..Default::default()
+        },
+        ..Default::default()
+    };
 }
 
 /// What plays is a FLAC, genuine or made from an MP3 ~128

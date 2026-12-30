@@ -238,10 +238,12 @@ impl Library {
             {
                 let mut stmt = c.prepare_cached(
                     "SELECT a.id, coalesce(a.name, x.display), x.plays FROM
-                       (SELECT (SELECT ta.artist_id FROM track_artist ta WHERE ta.track_id = e.track_id ORDER BY ta.position LIMIT 1) AS artist,
-                               MAX(t.artist_display) AS display, COUNT(*) AS plays
-                          FROM event e JOIN track t ON t.id = e.track_id
-                         WHERE e.type = 'start' AND e.ts >= ?1 AND e.ts < ?2 AND coalesce(e.actor, 'owner') <> 'guest'
+                       (SELECT (SELECT ta.artist_id FROM track_artist ta WHERE ta.track_id = s.track_id ORDER BY ta.position LIMIT 1) AS artist,
+                               MAX(t.artist_display) AS display, SUM(s.plays) AS plays
+                          FROM (SELECT track_id, COUNT(*) AS plays FROM event
+                                 WHERE type = 'start' AND ts >= ?1 AND ts < ?2 AND coalesce(actor, 'owner') <> 'guest'
+                                 GROUP BY track_id) s
+                          JOIN track t ON t.id = s.track_id
                          GROUP BY artist, CASE WHEN artist IS NULL THEN t.artist_display END) x
                        LEFT JOIN artist a ON a.id = x.artist
                       ORDER BY x.plays DESC LIMIT ?3",
@@ -255,9 +257,12 @@ impl Library {
             }
             {
                 let mut stmt = c.prepare_cached(
-                    "SELECT r.id, r.title, r.artist_display, COUNT(*) AS plays
-                       FROM event e JOIN track t ON t.id = e.track_id JOIN release r ON r.id = t.release_id
-                      WHERE e.type = 'start' AND e.ts >= ?1 AND e.ts < ?2 AND coalesce(e.actor, 'owner') <> 'guest'
+                    "SELECT r.id, r.title, r.artist_display, SUM(s.plays) AS plays
+                       FROM (SELECT track_id, COUNT(*) AS plays FROM event
+                              WHERE type = 'start' AND ts >= ?1 AND ts < ?2 AND coalesce(actor, 'owner') <> 'guest'
+                              GROUP BY track_id) s
+                       JOIN track t ON t.id = s.track_id
+                       JOIN release r ON r.id = t.release_id
                       GROUP BY r.id ORDER BY plays DESC LIMIT ?3",
                 )?;
                 rep.top_albums = stmt

@@ -274,11 +274,16 @@ struct FullLayout {
     lyr_cover: Rect,
     lyr_text_area: Rect,
     lyrics_area: Rect,
-    karaoke_pill: Option<Rect>,
     seek_exclude: Rect,
 }
 
-fn full_layout(area: Rect, inset_top: f32, inset_bottom: f32, lyr: f32, fs: f32, karaoke_pill: bool) -> FullLayout {
+fn full_layout(
+    area: Rect,
+    inset_top: f32,
+    inset_bottom: f32,
+    lyr: f32,
+    fs: f32,
+) -> FullLayout {
     let Column { col, header, stage, meta, progress: base_progress, transport: base_transport, bottom: base_bottom } =
         player_column(area, inset_top, inset_bottom);
     let base_t_gap = base_bottom.top() - base_transport.bottom();
@@ -302,9 +307,11 @@ fn full_layout(area: Rect, inset_top: f32, inset_bottom: f32, lyr: f32, fs: f32,
     let slide = fs * (col.bottom() - base_bottom.top() + transport_gap + transport_full_h + 24.0);
     let transport = transport_rest.translate(vec2(0.0, slide));
     let bottom = base_bottom.translate(vec2(0.0, slide));
+
     let side = stage.width().min(stage.height()).max(48.0);
     let stride = side + 28.0;
     let big = Rect::from_center_size(stage.center(), vec2(side, side));
+
     let lyr_meta_h = META_H;
     let lyr_meta = Rect::from_min_max(
         pos2(col.left(), progress.top() - 18.0 - lyr_meta_h),
@@ -312,17 +319,25 @@ fn full_layout(area: Rect, inset_top: f32, inset_bottom: f32, lyr: f32, fs: f32,
     );
     let lyr_cover = Rect::from_min_size(pos2(lyr_meta.left(), lyr_meta.center().y - 24.0), vec2(48.0, 48.0));
     let lyr_text_area = Rect::from_min_max(pos2(lyr_cover.right() + 12.0, lyr_meta.top()), lyr_meta.max);
-    let pill = karaoke_pill.then(|| Rect::from_min_max(
-        pos2(area.left() + 12.0, area.top() + inset_top + 10.0),
-        pos2(area.right() - 12.0, area.top() + inset_top + 52.0),
-    ));
-    let lyrics_min_y = pill.map_or(area.top() + inset_top + 8.0, |p| p.bottom() + 10.0);
+    let lyrics_min_y = area.top() + inset_top + 8.0;
     let lyrics_area = Rect::from_min_max(
         pos2(area.left() + 14.0, lyrics_min_y),
         pos2(area.right() - 14.0, (lyr_meta.top() - 12.0).max(lyrics_min_y + 48.0)),
     );
     let seek_exclude = Rect::from_min_size(progress.min, vec2(progress.width(), SEEK_HANDLE)).expand2(vec2(10.0, 8.0));
-    FullLayout { header, meta, progress, transport, bottom, big, stride, lyr_cover, lyr_text_area, lyrics_area, karaoke_pill: pill, seek_exclude }
+    FullLayout {
+        header,
+        meta,
+        progress,
+        transport,
+        bottom,
+        big,
+        stride,
+        lyr_cover,
+        lyr_text_area,
+        lyrics_area,
+        seek_exclude,
+    }
 }
 
 
@@ -622,6 +637,65 @@ impl Player {
             sx += pw + 12.0;
             sub_rem = (sub_rem - pw - 12.0).max(8.0);
         }
+        if state.karaoke.active && state.karaoke.available && sub_rem > 44.0 {
+            let is_err = matches!(
+                state.karaoke.phase,
+                nikgob_view::KaraokePhase::Error(_) | nikgob_view::KaraokePhase::Unavailable
+            );
+            let k_col = if is_err { s.error } else { s.primary };
+            let icon_alpha = if swiping {
+                let al = ((sx - strip.left()) / 16.0).clamp(0.0, 1.0);
+                let ar = ((strip.right() - (sx + 12.0)) / 16.0).clamp(0.0, 1.0);
+                al.min(ar)
+            } else {
+                1.0
+            };
+            if icon_alpha > 0.01 {
+                let mic_r = Rect::from_min_size(pos2(sx, ty + title.line_height + 2.0), vec2(12.0, 12.0));
+                let ready = matches!(
+                    state.karaoke.phase,
+                    nikgob_view::KaraokePhase::Ready { .. } | nikgob_view::KaraokePhase::Idle
+                );
+                if ready && !state.karaoke.solo_vocal && state.karaoke.vocal_level < 0.02 {
+                    nikgob_md3e::screens::karaoke_ui::paint_mic_off_glyph(
+                        inner.painter(),
+                        mic_r,
+                        k_col.gamma_multiply(icon_alpha),
+                        s.surface_container_high,
+                    );
+                } else {
+                    nikgob_md3e::screens::karaoke_ui::paint_mic_glyph(
+                        inner.painter(),
+                        mic_r,
+                        k_col.gamma_multiply(icon_alpha),
+                        ready,
+                    );
+                }
+            }
+            sx += 15.0;
+            sub_rem = (sub_rem - 15.0).max(8.0);
+            let badge_label = crate::karaoke::mini_badge_text(state);
+            let kg = text::line(&inner, badge_label, TypeRole::LabelSmall.emphasized(), k_col, sub_rem * 0.55);
+            let kw = kg.size().x;
+            let kpos = pos2(sx, ty + title.line_height + (sub.line_height - kg.size().y) * 0.5);
+            let kclip = Rect::from_min_max(pos2(strip.left(), kpos.y - 2.0), pos2(strip.right(), kpos.y + sub.line_height + 4.0)).intersect(inner.clip_rect());
+            let left_over = (strip.left() - kpos.x).max(0.0);
+            let right_over = (kpos.x + kw - strip.right()).max(0.0);
+            if left_over > 0.5 || right_over > 0.5 {
+                let lf = if left_over > 0.5 { 18.0_f32.min(left_over * 2.5) } else { 0.0 };
+                let rf = if right_over > 0.5 { 18.0_f32.min(right_over * 2.5) } else { 0.0 };
+                let faded = nikgob_md3e::components::marquee::fade_galley_x(&kg, kpos, k_col, strip.left(), strip.right(), lf, rf);
+                inner.painter().with_clip_rect(kclip).galley(kpos, faded, k_col);
+            } else {
+                inner.painter().with_clip_rect(kclip).galley(kpos, kg, k_col);
+            }
+            if !t.artist.is_empty() {
+                let dot = pos2(sx + kw + 6.0, ty + title.line_height + sub.line_height * 0.5);
+                inner.painter().circle_filled(dot, 1.25, muted);
+            }
+            sx += kw + 12.0;
+            sub_rem = (sub_rem - kw - 12.0).max(8.0);
+        }
         let artist_g = text::line(&inner, t.artist.clone(), sub, muted, sub_rem);
         let artist_pos = pos2(sx, ty + title.line_height);
         let artist_clip = Rect::from_min_max(pos2(strip.left(), artist_pos.y - 2.0), pos2(strip.right(), artist_pos.y + sub.line_height + 4.0)).intersect(inner.clip_rect());
@@ -696,11 +770,19 @@ impl Player {
         );
         let controls_vis = (1.0 - fs).clamp(0.0, 1.0);
         let show_karaoke = state.karaoke.active && state.karaoke.available;
-        let show_lyrics_pill = show_karaoke && (self.lyrics || lyr > 0.5);
-        let rest = full_layout(screen, ins.top, ins.bottom, lyr, fs, show_lyrics_pill);
+        let karaoke_k = anim::fraction(
+            &ctx,
+            id.with("karaoke-btn"),
+            if show_karaoke { 1.0 } else { 0.0 },
+            theme.motion.default_spatial,
+        )
+        .clamp(0.0, 1.0);
+        let rest = full_layout(screen, ins.top, ins.bottom, lyr, fs);
         // Travel distance for sliding the full player sheet down to the mini
         // player so dragging tracks the finger 1:1.
         let span = (from.top() - screen.top()).max(screen.height() * 0.65);
+        let slide_span = (from.top() - screen.top()).max(screen.height() * 0.62);
+        let sheet_offset = |k: f32| vec2(0.0, (1.0 - k.clamp(0.0, 1.0)) * slide_span);
         let gesture_floor = screen.bottom() - ins.bottom.max(16.0);
 
         // Unified pointer drag & double-tap handler for the full player.
@@ -723,7 +805,6 @@ impl Player {
             && !crate::over_snackbar(&ctx, origin)
             && origin.y < gesture_floor
             && !rest.seek_exclude.contains(origin)
-            && !rest.karaoke_pill.is_some_and(|p| p.expand(6.0).contains(origin))
             && !(lyr > 0.5 && rest.lyrics_area.contains(origin))
         {
             let on_cover = rest.big.contains(origin) && lyr < 0.5;
@@ -861,8 +942,7 @@ impl Player {
             self.close(now, state);
             return o;
         };
-        let slide_y = (1.0 - kc) * (from.top() - screen.top()).max(screen.height() * 0.62);
-        let sheet = screen.translate(vec2(0.0, slide_y));
+        let sheet = screen.translate(sheet_offset(kc));
         let clip = screen;
         let FullLayout {
             header,
@@ -875,9 +955,8 @@ impl Player {
             lyr_cover,
             lyr_text_area,
             lyrics_area,
-            karaoke_pill,
             seek_exclude: _,
-        } = full_layout(sheet, ins.top, ins.bottom, lyr, fs, show_lyrics_pill);
+        } = full_layout(sheet, ins.top, ins.bottom, lyr, fs);
         let lerp = |a: Rect, b: Rect, t: f32| Rect::from_min_max(a.min + (b.min - a.min) * t, a.max + (b.max - a.max) * t);
         {
             let mut bui = ui.new_child(UiBuilder::new().max_rect(screen).id_salt("phone-np-backdrop"));
@@ -898,17 +977,6 @@ impl Player {
         let mut ui = ui.new_child(UiBuilder::new().max_rect(sheet).id_salt("phone-np-ui"));
         ui.set_clip_rect(screen);
         ui.multiply_opacity(content_alpha);
-
-        if show_karaoke && lyr > 0.35
-            && let Some(pill) = karaoke_pill
-        {
-            let pill_alpha = ((lyr - 0.35) / 0.65).clamp(0.0, 1.0);
-            let mut pui = ui.new_child(UiBuilder::new().max_rect(pill.expand(8.0)).id_salt("phone-np-karaoke-pill"));
-            pui.multiply_opacity(pill_alpha);
-            if crate::karaoke::show_lyrics_pill(&mut pui, pill, state, out) && !dragging_axis {
-                o.karaoke = true;
-            }
-        }
 
         // Top header (⌄, context line, output picker): visible in cover mode,
         // fades completely away in lyrics mode so the lyrics canvas stays clean.
@@ -988,24 +1056,6 @@ impl Player {
         };
         let cover_x = anim::f32(&ctx, id.with("cover-x"), cover_target, theme.motion.default_spatial);
         let cover = lerp(big, lyr_cover, lyr).translate(vec2(cover_x * (1.0 - lyr), 0.0));
-        if show_karaoke && lyr < 0.65 {
-            let chip_alpha = ((0.65 - lyr) / 0.65).clamp(0.0, 1.0);
-            let gap = big.top() - header.bottom();
-            let chip_y = if gap >= 38.0 {
-                header.bottom() + (gap - 32.0) * 0.5
-            } else {
-                (big.top() + 10.0).min(big.bottom() - 42.0)
-            };
-            let chip_bounds = Rect::from_min_max(
-                pos2(sheet.left() + 16.0, chip_y),
-                pos2(sheet.right() - 16.0, chip_y + 32.0),
-            );
-            let mut cui = ui.new_child(UiBuilder::new().max_rect(chip_bounds.expand(8.0)).id_salt("phone-np-karaoke-chip"));
-            cui.multiply_opacity(chip_alpha);
-            if crate::karaoke::show_cover_chip(&mut cui, chip_bounds, state) && !dragging_axis {
-                o.karaoke = true;
-            }
-        }
         // Adjacent carousel cover sliding in seamlessly from left/right during swipe.
         if lyr < 0.25 && cover_x.abs() > 1.0 {
             let adj_alpha = (1.0 - lyr * 4.0).clamp(0.0, 1.0);
@@ -1187,7 +1237,8 @@ impl Player {
             }
 
             // Bottom row: compact connected 5-button group
-            // [Queue, Sleep Timer, Shuffle, Lyrics, Repeat] + circular ⋮ on right.
+            // [Queue, Sleep Timer, Shuffle, Lyrics, Repeat], optional active
+            // circular Karaoke mic button (opening KaraokeSheet), and circular ⋮.
             let repeat_icon = if p.repeat == Repeat::One { Icon::RepeatOne } else { Icon::Repeat };
             let row_items = [
                 Toggle { icon: Icon::QueueMusic, on: false, enabled: true },
@@ -1196,7 +1247,9 @@ impl Player {
                 Toggle { icon: Icon::Lyrics, on: self.lyrics, enabled: true },
                 Toggle { icon: repeat_icon, on: p.repeat != Repeat::Off, enabled: true },
             ];
-            let row_w = (bottom.width() - CONTROL_D - 12.0).max(180.0);
+            let karaoke_slot = (CONTROL_D + 8.0) * karaoke_k;
+            let row_gap = 12.0 - 4.0 * karaoke_k;
+            let row_w = (bottom.width() - CONTROL_D - row_gap - karaoke_slot).max(160.0);
             let row = Rect::from_min_size(bottom.min, vec2(row_w, bottom.height()));
             if allow_clicks {
                 match toggles(&mut cui, row, id.with("row"), &row_items, ToggleRow::Row) {
@@ -1216,6 +1269,26 @@ impl Player {
                 let _ = toggles(&mut cui, row, id.with("row"), &row_items, ToggleRow::Row);
             }
             let more = Rect::from_min_max(pos2(bottom.right() - CONTROL_D, bottom.top()), bottom.max);
+            if karaoke_k > 0.01 {
+                let k_center = pos2(more.left() - 8.0 - CONTROL_D * 0.5, bottom.center().y);
+                let k_size = CONTROL_D * (0.72 + 0.28 * karaoke_k);
+                let k_rect = Rect::from_center_size(k_center, vec2(k_size, k_size));
+                let mut kui = cui.new_child(
+                    UiBuilder::new()
+                        .max_rect(Rect::from_center_size(k_center, vec2(48.0, 48.0)))
+                        .id(id.with("karaoke-btn-wrap")),
+                );
+                kui.set_opacity(cui.opacity() * karaoke_k);
+                if crate::karaoke::show_bottom_button(
+                    &mut kui,
+                    k_rect,
+                    id.with("karaoke-btn"),
+                    state,
+                    allow_clicks && show_karaoke,
+                ) {
+                    o.karaoke = true;
+                }
+            }
             if circle_button(&mut cui, more, id.with("more"), Icon::MoreVert, false) && allow_clicks {
                 o.menu = true;
             }
@@ -2039,6 +2112,94 @@ mod tests {
             assert!(c.stage.top() >= c.header.bottom() && c.meta.top() >= c.stage.bottom());
             assert!(c.progress.top() >= c.meta.bottom() && c.transport.top() >= c.progress.bottom());
             assert!(c.bottom.top() >= c.transport.bottom());
+        }
+    }
+
+    #[test]
+    fn active_karaoke_preserves_full_cover_and_lyrics_and_fits_bottom_mic_button() {
+        let swell = 1.0 + 0.25 * *nikgob_view::COVER_PULSE_RANGE.end();
+        for (w, h) in [(360.0, 800.0), (392.0, 852.0), (412.0, 915.0)] {
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(w, h));
+            let col = player_column(screen, 36.0, 24.0);
+            let side = col.stage.width().min(col.stage.height()).max(48.0);
+            let baseline = Rect::from_center_size(col.stage.center(), vec2(side, side));
+
+            let cover = full_layout(screen, 36.0, 24.0, 0.0, 0.0);
+            assert_eq!(cover.big, baseline, "{w}x{h}: cover stays full-size");
+            let pulsed = Rect::from_center_size(cover.big.center(), cover.big.size() * swell);
+            assert!(pulsed.top() > cover.header.bottom(), "{w}x{h}: cover clears header");
+            assert!(pulsed.bottom() < cover.meta.top(), "{w}x{h}: cover clears meta");
+
+            // Bottom row reserves space for [5 toggles] + 8dp + (40dp mic) + 8dp + (40dp ⋮) without crowding.
+            let row_w = cover.bottom.width() - CONTROL_D - 8.0 - (CONTROL_D + 8.0);
+            assert!(row_w >= 216.0 - 1e-4, "{w}x{h}: 5-button row keeps >= 40dp per segment, got {row_w}");
+
+            let lyr = full_layout(screen, 36.0, 24.0, 1.0, 0.0);
+            assert_eq!(lyr.lyrics_area.top(), 36.0 + 8.0, "{w}x{h}: top of lyrics stays unobstructed");
+        }
+    }
+
+    #[test]
+    fn bottom_karaoke_button_opens_sheet_in_cover_and_lyrics_modes() {
+        let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        nikgob_md3e::typography::install_fonts(&mut fonts);
+        ctx.set_fonts(fonts);
+        nikgob_md3e::icons::install(&ctx);
+        Theme::default().with_reduced_motion(true).install(&ctx);
+
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(392.0, 852.0));
+        let mini_rect = Rect::from_min_size(pos2(12.0, 700.0), vec2(368.0, MINI_H));
+        let env = MobileEnv {
+            insets: crate::SafeInsets { top: 36.0, bottom: 24.0, ..Default::default() },
+            bass: 1.0,
+            ..Default::default()
+        };
+        let mut state = ViewState::default();
+        state.player.current = Some(sample_track("Karaoke bottom btn"));
+        state.player.status = Status::Playing;
+        state.prefs.cover_shape = nikgob_view::CoverShape::Cookie12;
+        state.karaoke.active = true;
+        state.karaoke.available = true;
+        state.karaoke.vocal_level = 0.2;
+        state.karaoke.phase = nikgob_view::KaraokePhase::Ready {
+            model: nikgob_view::StemModelUsed::KimVocal2,
+            fallback: None,
+        };
+        let mut player = Player::default();
+        player.expand.hold(1.0, 0.0);
+        let mut time = 0.0;
+
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+
+        for lyrics_mode in [false, true] {
+            player.lyrics = lyrics_mode;
+            let layout = full_layout(screen, env.insets.top, env.insets.bottom, f32::from(lyrics_mode), 0.0);
+            let more_left = layout.bottom.right() - CONTROL_D;
+            let k_center = pos2(more_left - 8.0 - CONTROL_D * 0.5, layout.bottom.center().y);
+
+            let mut run = |events: Vec<egui::Event>| {
+                time += 0.02;
+                let mut commands = Vec::new();
+                let mut out = PlayerOut::default();
+                let mut done = ctx.run_ui(
+                    egui::RawInput { screen_rect: Some(screen), time: Some(time), events, ..Default::default() },
+                    |ui| {
+                        out = player.full(ui, screen, mini_rect, &env, false, &state, &mut commands);
+                    },
+                );
+                done.textures_delta.clear();
+                out.karaoke
+            };
+
+            let _ = run(Vec::new());
+            let _ = run(vec![egui::Event::PointerMoved(k_center), button(k_center, true)]);
+            assert!(run(vec![button(k_center, false)]), "tapping bottom mic button (lyrics={lyrics_mode}) should open karaoke sheet");
         }
     }
 

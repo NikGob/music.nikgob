@@ -488,8 +488,11 @@ fn row(ui: &mut Ui, d: &mut Draft, i: usize, now: Option<usize>, here: bool, out
         .id(edit_id)
         .frame(Frame::NONE)
         .margin(Margin::ZERO)
-        .font(font)
+        .font(font.clone())
         .text_color(ink)
+        .layouter(&mut |ui, text, _| {
+            crate::typography::layout_text_edit_bidi(ui, text, font.clone(), ink, f32::INFINITY)
+        })
         .desired_width(area.width())
         .min_size(vec2(area.width(), row_h))
         .vertical_align(Align::Center)

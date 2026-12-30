@@ -28,6 +28,7 @@ mod preset;
 mod rows;
 pub(crate) mod search;
 mod services;
+mod storage;
 mod system;
 
 use egui::{Key, Modifiers, Rangef, Rect, Sense, Ui, UiBuilder, Vec2, emath::GuiRounding as _, pos2, vec2};
@@ -72,6 +73,10 @@ pub(crate) struct Memory {
     held: bool,
     /// The mode just picked, until the prefs bring it back.
     deep_sent: Option<bool>,
+    /// Local disclosure in Simple mode.
+    storage_open: bool,
+    /// Suppress repeated cleanup requests until the runtime publishes a new snapshot.
+    storage_pending: Option<(f64, u64)>,
     /// The page's changes the runtime has not shown yet.
     pending: Option<Pending>,
 }
@@ -200,6 +205,9 @@ pub(super) fn page(
     let pass = ctx.cumulative_pass_nr();
     if pass > pages.settings_seen + 2 {
         pages.settings_visit_deep = false;
+        if pages.focus_setting != Some(Id::Storage) {
+            pages.storage_target = None;
+        }
         let deep_sent = pages.settings_memory.deep_sent;
         pages.settings_memory = Memory { deep_sent, ..Memory::default() };
         preset::close_all(&ctx);
@@ -242,6 +250,7 @@ pub(super) fn page(
     let tab = pages.settings_tab.min(TABS.len() - 1);
     if let Some(n) = tabs(ui, tab) {
         pages.settings_tab = n;
+        pages.storage_target = None;
     }
     let tab = pages.settings_tab.min(TABS.len() - 1);
     ui.add_space(4.0);
@@ -297,7 +306,7 @@ pub(super) fn page(
         ui.set_max_width(at.content_w);
         match tab {
             settings_help::TAB_MUSIC => music::show(ui, state, &mut p, pages),
-            settings_help::TAB_LYRICS => lyrics::show(ui, state, &mut p, out),
+            settings_help::TAB_LYRICS => lyrics::show(ui, state, &mut p, pages, out),
             settings_help::TAB_LOOK => look::show(ui, &mut p, out),
             settings_help::TAB_SERVICES => services::show(ui, state, &mut p, pages, out),
             settings_help::TAB_DOWNLOADS => downloads::show(ui, state, &mut p, pages, out),

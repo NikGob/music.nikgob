@@ -403,6 +403,8 @@ pub struct PageState {
     /// A settings row a "настроить" link asked for: Settings opens on its
     /// tab, scrolls to it and makes it glow.
     pub focus_setting: Option<SettingId>,
+    /// Optional category for the current Storage link, reset by the next navigation.
+    storage_target: Option<SettingId>,
     /// The whole group of [`Self::focus_setting`] is shown, not the row.
     pub focus_group: bool,
     /// Settings tab: [`settings_help::TABS`] (0 «Музыка» … 6 «Система»).
@@ -682,6 +684,7 @@ impl PageState {
     /// Opens Settings at row `id` (its tab, scrolled into view, glowing).
     pub fn open_setting(&mut self, id: SettingId) {
         self.focus_setting = Some(id);
+        self.storage_target = None;
         self.focus_group = false;
         self.pending_nav = Some(Route::Settings);
     }

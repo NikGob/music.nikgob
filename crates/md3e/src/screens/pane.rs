@@ -1204,7 +1204,13 @@ pub(super) fn lyrics(ui: &mut Ui, state: &ViewState, bass: f32, out: &mut Vec<Co
     if l.lines.is_empty() {
         let text = l.plain.as_deref().unwrap_or(nikgob_core::i18n::lyrics().no_text);
         egui::ScrollArea::vertical().id_salt("lyrics-plain").show(ui, |ui| {
-            ui.label(TypeRole::BodyLarge.style().rich_para(text, s.on_surface_variant));
+            crate::typography::paint_bidi_paragraph(
+                ui,
+                text,
+                TypeRole::BodyLarge.style(),
+                s.on_surface_variant,
+                state.prefs.lyrics_align_center,
+            );
         });
         return configure;
     }

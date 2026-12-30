@@ -44,6 +44,186 @@ pub struct StorageView {
     /// The disks the library and the originals are on, the library's
     /// first; empty when their free space could not be read.
     pub disks: Vec<DiskSpace>,
+    /// Disposable caches, AI models, SQLite database, logs and temp files.
+    pub caches: CacheBreakdown,
+}
+
+/// Breakdown of disposable caches, AI models, database, logs and temp files
+/// on this device (counted off-thread by `runtime::storage`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CacheBreakdown {
+    /// True once the cache/model/DB/log/temp scan has completed at least once.
+    pub known: bool,
+    /// True while a manual storage recount is running (existing numbers stay shown).
+    pub refreshing: bool,
+    /// True while a storage cleanup/optimization operation is running.
+    pub cleaning: bool,
+    /// Web cover cache (`cache/covers`) + Mesh-synced covers (`.musiclib/covers/sync`).
+    pub covers_bytes: u64,
+    /// Downloaded ONNX models (`models_dir`, desktop only; always 0 on Android).
+    pub models_bytes: u64,
+    /// SQLite database files (`library.sqlite`, `-wal`, `-shm`).
+    pub db_bytes: u64,
+    /// Estimated reclaimable SQLite WAL + freelist bytes.
+    pub db_reclaimable_bytes: u64,
+    /// All diagnostic log files in `logs/`.
+    pub logs_bytes: u64,
+    /// Archived/old log files safe to remove (`nikgob.log.1`, `crash.log`, etc.).
+    pub logs_clearable_bytes: u64,
+    /// Orphaned temp files (`.part` >24h, `tmp/cue/` >24h, stale stem uploads).
+    pub temp_bytes: u64,
+}
+
+/// Consistent, platform-shared summary derived from `ViewState` for both
+/// Desktop and Android Storage Centers so totals, bar segments and CTA math
+/// always agree bit-for-bit.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StorageSummary {
+    pub known: bool,
+    pub refreshing: bool,
+    pub cleaning: bool,
+    pub music_bytes: u64,
+    pub library_bytes: u64,
+    pub masters_bytes: u64,
+    pub stream_bytes: u64,
+    pub karaoke_bytes: u64,
+    pub karaoke_saved_bytes: u64,
+    pub karaoke_reclaimable_bytes: u64,
+    pub covers_bytes: u64,
+    pub models_bytes: u64,
+    pub db_bytes: u64,
+    pub logs_bytes: u64,
+    pub db_logs_bytes: u64,
+    pub db_logs_reclaimable_bytes: u64,
+    pub temp_bytes: u64,
+    /// Combined disposable cache segment (`streams + karaoke + covers + temp`).
+    pub cache_segment_bytes: u64,
+    /// Total accounted app data (`music + models + db_logs + cache_segment`).
+    pub total_bytes: u64,
+    /// Total safely reclaimable bytes (`streams + unsaved karaoke + covers + db_logs_reclaimable + temp`).
+    pub total_reclaimable_bytes: u64,
+    /// How many individual categories currently have reclaimable bytes > 0.
+    pub reclaimable_categories: u8,
+}
+
+impl StorageSummary {
+    pub fn compute(state: &crate::ViewState, include_models: bool) -> Self {
+        let st = &state.downloads.storage;
+        let c = &st.caches;
+        let library_bytes = st.library;
+        let masters_bytes = st.masters;
+        let music_bytes = st.music();
+        let stream_bytes = state.stream_cache_bytes;
+        let karaoke_bytes = state.karaoke.cache_bytes;
+        let karaoke_saved_bytes = state.karaoke.saved_bytes.min(karaoke_bytes);
+        let karaoke_reclaimable_bytes = karaoke_bytes.saturating_sub(karaoke_saved_bytes);
+        let covers_bytes = c.covers_bytes;
+        let models_bytes = if include_models { c.models_bytes } else { 0 };
+        let db_bytes = c.db_bytes;
+        let logs_bytes = c.logs_bytes;
+        let db_logs_bytes = db_bytes.saturating_add(logs_bytes);
+        let db_logs_reclaimable_bytes = c
+            .db_reclaimable_bytes
+            .saturating_add(c.logs_clearable_bytes);
+        let temp_bytes = c.temp_bytes;
+        let cache_segment_bytes = stream_bytes
+            .saturating_add(karaoke_bytes)
+            .saturating_add(covers_bytes)
+            .saturating_add(temp_bytes);
+        let total_bytes = music_bytes
+            .saturating_add(models_bytes)
+            .saturating_add(db_logs_bytes)
+            .saturating_add(cache_segment_bytes);
+        let total_reclaimable_bytes = stream_bytes
+            .saturating_add(karaoke_reclaimable_bytes)
+            .saturating_add(covers_bytes)
+            .saturating_add(db_logs_reclaimable_bytes)
+            .saturating_add(temp_bytes);
+        let reclaimable_categories = u8::from(stream_bytes > 0)
+            + u8::from(karaoke_reclaimable_bytes > 0)
+            + u8::from(covers_bytes > 0)
+            + u8::from(db_logs_reclaimable_bytes > 0)
+            + u8::from(temp_bytes > 0);
+        Self {
+            known: st.known,
+            refreshing: c.refreshing,
+            cleaning: c.cleaning,
+            music_bytes,
+            library_bytes,
+            masters_bytes,
+            stream_bytes,
+            karaoke_bytes,
+            karaoke_saved_bytes,
+            karaoke_reclaimable_bytes,
+            covers_bytes,
+            models_bytes,
+            db_bytes,
+            logs_bytes,
+            db_logs_bytes,
+            db_logs_reclaimable_bytes,
+            temp_bytes,
+            cache_segment_bytes,
+            total_bytes,
+            total_reclaimable_bytes,
+            reclaimable_categories,
+        }
+    }
+}
+
+/// Computes linear segment widths for the MD3E segmented storage bar with a
+/// minimum visible width (`min_seg`, e.g. `6.0 dp`) for every non-zero segment
+/// and `gap` (e.g. `2.0 dp`) between positive segments. Zero-byte slots return
+/// `0.0`. Guarantees the sum of positive widths + gaps equals `total_width`
+/// whenever `total_width` can accommodate the segments.
+pub fn allocate_bar_segments<const N: usize>(
+    total_width: f32,
+    gap: f32,
+    min_seg: f32,
+    bytes: [u64; N],
+) -> [f32; N] {
+    let mut widths = [0.0f32; N];
+    let positive_count = bytes.iter().filter(|&&b| b > 0).count();
+    if positive_count == 0 || total_width <= 0.0 {
+        return widths;
+    }
+    let total_gaps = gap * (positive_count.saturating_sub(1) as f32);
+    let usable = (total_width - total_gaps).max(0.0);
+    if usable <= 0.0 {
+        return widths;
+    }
+    let eff_min = min_seg.min(usable / positive_count as f32);
+
+    let mut locked = [false; N];
+    let mut remaining_w = usable;
+    for _ in 0..=N {
+        let mut unlocked_bytes = 0u128;
+        for i in 0..N {
+            if bytes[i] > 0 && !locked[i] {
+                unlocked_bytes += u128::from(bytes[i]);
+            }
+        }
+        if unlocked_bytes == 0 {
+            break;
+        }
+        let mut any_locked = false;
+        for i in 0..N {
+            if bytes[i] > 0 && !locked[i] {
+                let share = remaining_w * (bytes[i] as f64 / unlocked_bytes as f64) as f32;
+                if share < eff_min {
+                    widths[i] = eff_min;
+                    locked[i] = true;
+                    remaining_w = (remaining_w - eff_min).max(0.0);
+                    any_locked = true;
+                } else {
+                    widths[i] = share;
+                }
+            }
+        }
+        if !any_locked {
+            break;
+        }
+    }
+    widths
 }
 
 /// One disk that holds music.
@@ -145,6 +325,66 @@ mod tests {
     use super::*;
 
     const GB: u64 = 1 << 30;
+
+    #[test]
+    fn storage_summary_and_segmented_bar_match_reference_example() {
+        const MB: u64 = 1 << 20;
+        let mut st = crate::ViewState::default();
+        st.downloads.storage = StorageView {
+            known: true,
+            library: 30 * GB,
+            masters: 10 * GB,
+            caches: CacheBreakdown {
+                known: true,
+                covers_bytes: 64 * MB,
+                models_bytes: 2 * GB,
+                db_bytes: 96 * MB,
+                db_reclaimable_bytes: 2 * MB,
+                logs_bytes: 12 * MB,
+                logs_clearable_bytes: 6 * MB,
+                temp_bytes: 20 * MB,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        st.stream_cache_bytes = 240 * MB;
+        st.karaoke.cache_bytes = 120 * MB;
+        st.karaoke.saved_bytes = 40 * MB;
+
+        // Desktop (includes AI models)
+        let desk = StorageSummary::compute(&st, true);
+        assert_eq!(desk.music_bytes, 40 * GB);
+        assert_eq!(desk.karaoke_reclaimable_bytes, 80 * MB);
+        assert_eq!(desk.db_logs_bytes, 108 * MB);
+        assert_eq!(desk.db_logs_reclaimable_bytes, 8 * MB);
+        assert_eq!(desk.cache_segment_bytes, 444 * MB);
+        assert_eq!(desk.total_reclaimable_bytes, 412 * MB);
+        assert_eq!(desk.total_bytes, 42 * GB + 552 * MB);
+        assert_eq!(desk.reclaimable_categories, 5);
+
+        // Mobile (never includes desktop AI models even if populated)
+        let mob = StorageSummary::compute(&st, false);
+        assert_eq!(mob.models_bytes, 0);
+        assert_eq!(mob.total_bytes, 40 * GB + 552 * MB);
+        assert_eq!(mob.total_reclaimable_bytes, 412 * MB);
+
+        // Bar segment allocation: 40 GB music + 300 MB cache on 256 dp width.
+        let w = allocate_bar_segments(256.0, 2.0, 6.0, [40 * GB, 0, 0, 300 * MB]);
+        assert_eq!(w[1], 0.0);
+        assert_eq!(w[2], 0.0);
+        assert!((w[3] - 6.0).abs() < 0.01, "small cache segment clamped to 6 dp: {w:?}");
+        assert!((w[0] - 248.0).abs() < 0.01, "music takes remaining 248 dp: {w:?}");
+
+        // Extreme ratio: 1 TB music + 2 MB cache + 1 MB DB.
+        let extreme = allocate_bar_segments(256.0, 2.0, 6.0, [1024 * GB, 0, MB, 2 * MB]);
+        assert!((extreme[2] - 6.0).abs() < 0.01);
+        assert!((extreme[3] - 6.0).abs() < 0.01);
+        assert!((extreme[0] + extreme[2] + extreme[3] + 4.0 - 256.0).abs() < 0.05);
+
+        // Empty data returns all zeros cleanly without NaN.
+        let empty = allocate_bar_segments(256.0, 2.0, 6.0, [0, 0, 0, 0]);
+        assert_eq!(empty, [0.0; 4]);
+    }
 
     #[test]
     fn sizes_read_the_russian_way() {

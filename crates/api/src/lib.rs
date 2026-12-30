@@ -782,6 +782,7 @@ fn v1_router(sh: Arc<Shared>, closing: Closing) -> Router {
             post(stems::prepare)
                 .layer(axum::extract::DefaultBodyLimit::max(stems::MAX_UPLOAD_BYTES)),
         )
+        .route("/v1/stems/{id}", delete(stems::cancel))
         .route("/v1/stems/{id}/status", get(stems::status))
         .route("/v1/stems/{id}/inst.opus", get(stems::inst))
         .route("/v1/stems/{id}/vocals.opus", get(stems::vocals))
