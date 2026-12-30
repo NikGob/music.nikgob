@@ -350,6 +350,23 @@ fn prefer_language(cookies: &str, hl: &str, gl: &str) -> String {
         .join(";")
 }
 
+/// Builds the HTTP client used for YouTube player and ranged stream requests.
+/// Uses a bounded connect timeout, 45 s idle-pool expiry (below common 60 s
+/// NAT/VPN TCP expiry), and fast HTTP/2 keepalive dead-socket detection.
+pub(crate) fn build_stream_http(connect_timeout: Duration) -> Result<reqwest::Client, reqwest::Error> {
+    reqwest::Client::builder()
+        .connect_timeout(connect_timeout)
+        .read_timeout(Duration::from_secs(20))
+        .pool_idle_timeout(Some(Duration::from_secs(45)))
+        .tcp_nodelay(true)
+        .tcp_keepalive(Some(Duration::from_secs(30)))
+        .http2_adaptive_window(true)
+        .http2_keep_alive_interval(Some(Duration::from_secs(20)))
+        .http2_keep_alive_timeout(Duration::from_secs(4))
+        .http2_keep_alive_while_idle(false)
+        .build()
+}
+
 /// YouTube Music; see the crate docs.
 pub struct Youtube {
     inner: Arc<Inner>,
@@ -393,16 +410,7 @@ impl Youtube {
         let rp = builder
             .build()
             .map_err(|e| StreamError::Network(format!("cannot build the YouTube client: {e}")))?;
-        let http = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(10))
-            .read_timeout(Duration::from_secs(20))
-            .tcp_nodelay(true)
-            .tcp_keepalive(Some(Duration::from_secs(30)))
-            .http2_adaptive_window(true)
-            .http2_keep_alive_interval(Some(Duration::from_secs(30)))
-            .http2_keep_alive_timeout(Duration::from_secs(10))
-            .http2_keep_alive_while_idle(false)
-            .build()
+        let http = build_stream_http(Duration::from_secs(5))
             .map_err(|e| StreamError::Network(e.to_string()))?;
         let caption_http = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(10))

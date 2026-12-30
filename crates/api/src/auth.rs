@@ -76,8 +76,12 @@ pub fn allowed(caller: &Caller, right: Right) -> bool {
     allows(caller.preset, right) && !(caller.actor == ApiActor::Guest && matches!(right, Right::Library | Right::Output))
 }
 
+fn system_path(path: &str) -> bool {
+    path == "/v1/system" || path.starts_with("/v1/system/")
+}
+
 /// Routes a guest caller may never access (owner listening stats, personal
-/// recommendations/mixes, liked songs, downloads, mesh devices, outputs,
+/// recommendations/mixes, liked songs, downloads, mesh devices, system updates, outputs,
 /// streaming service lookups, track speed/prefs, or queue/wave snapshots).
 pub fn guest_path_blocked(path: &str) -> bool {
     let p = path.trim_end_matches('/');
@@ -87,6 +91,7 @@ pub fn guest_path_blocked(path: &str) -> bool {
         || p.starts_with("/v1/downloads/")
         || p == "/v1/mesh"
         || p.starts_with("/v1/mesh/")
+        || system_path(p)
         || p == "/v1/discover"
         || p.starts_with("/v1/discover/")
         || p == "/v1/outputs"
@@ -101,6 +106,9 @@ pub fn needed(method: &Method, path: &str) -> Right {
     let p = path.trim_end_matches('/');
     if p.starts_with("/v1/media/") {
         return Right::Media;
+    }
+    if system_path(p) {
+        return Right::Library;
     }
     // Any token may talk MCP: each tool's own request to the API needs its
     // right.
@@ -559,6 +567,18 @@ mod tests {
         for (m, p, _) in cases.iter().filter(|c| !c.1.starts_with("/v1/media") && c.1 != "/v1/playlists") {
             assert!(allows(ApiPreset::Control, needed(m, p)), "{m} {p}");
         }
+    }
+
+    #[test]
+    fn system_routes_block_guests_and_require_full_access_even_for_reads() {
+        for path in ["/v1/system", "/v1/system/", "/v1/system/update", "/v1/system/update/"] {
+            assert!(guest_path_blocked(path), "{path}");
+            for method in [Method::GET, Method::HEAD, Method::POST] {
+                assert_eq!(needed(&method, path), Right::Library, "{method} {path}");
+            }
+        }
+        assert!(!guest_path_blocked("/v1/systematic"));
+        assert_eq!(needed(&Method::GET, "/v1/systematic"), Right::Read);
     }
 
     #[test]

@@ -423,6 +423,7 @@ use parking_lot::RwLock;
 pub use api_types::*;
 pub use convert::Resolver;
 pub use storage::free_bytes;
+pub use update::{extract_daemon_binary_from_tar_gz, is_executable_updatable, is_nixos_store_exe};
 
 #[cfg(feature = "perf-bench")]
 #[doc(hidden)]
@@ -1026,7 +1027,9 @@ impl Worker {
             let _ = std::fs::remove_dir_all(&stale_rp_reports);
         }
         let (upd_etag, upd_skipped) = update::load_updater_meta(&config.library);
-        let updater = update::Updater::new(updates_dir, upd_etag, upd_skipped);
+        let updater = update::Updater::new(
+            updates_dir, upd_etag, upd_skipped, options.headless_daemon, config.prefs.auto_update,
+        );
         let internal_tx = internal.clone();
         let import_online = {
             let s = state.read();
@@ -1517,6 +1520,7 @@ impl Worker {
                 },
                 recv(fast) -> _ => {
                     self.turn.begin(|| "the second's poll".to_owned());
+                    self.updater_playback_poll();
                     self.soloist_poll();
                     self.turn.lap("soloist");
                     if !self.stream_only_downloads {
@@ -1568,6 +1572,7 @@ impl Worker {
             self.save_session(false);
             std::mem::take(&mut self.turn).end();
             self.analysis.set_playing(matches!(self.status, Status::Playing | Status::Buffering));
+            self.updater_on_status(self.status);
             self.quality.set_playing(matches!(self.status, Status::Playing | Status::Buffering));
             self.same_audio.set_playing(matches!(self.status, Status::Playing | Status::Buffering));
             self.align_playing(matches!(self.status, Status::Playing | Status::Buffering));

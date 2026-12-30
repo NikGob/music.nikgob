@@ -42,16 +42,31 @@ use std::time::{Duration, Instant};
 
 use nikgob_core::model::{SourceKind, TrackId};
 use nikgob_core::streaming::{SearchKind, Service, StreamTrack, TrackKind};
-use nikgob_metadata::text::{artist_key, search_artist, search_title, similarity};
+use nikgob_metadata::text::{artist_key, search_artist, search_title, similarity, title_key};
 
 use super::Msg;
 use crate::Worker;
 use crate::queue::Entry;
 
-/// Lengths this far apart (ms) are another recording.
+/// Lengths this far apart (ms) are another recording (songs).
 const SLACK_MS: u64 = 3_000;
+/// How much shorter than the wish a video/upload may be (trimmed trailing
+/// silence), while still refusing shorts and teasers.
+const VIDEO_SHORTER_SLACK_MS: u64 = 4_000;
+/// Upper bound on how much longer than the wish a video/upload may be (brief
+/// logo intro, fade-out, or subscribe end-card); also capped at 10 % of the
+/// track length so slowed edits, extended mixes, and loops never match.
+const VIDEO_LONGER_SLACK_MS: u64 = 10_000;
+/// Duration slack for a self-credited `(Cover)` video on the artist's own
+/// channel (tight enough to confirm the same recording, accommodating
+/// YouTube's second rounding and brief fade-out).
+const SELF_COVER_SLACK_MS: u64 = 5_000;
 /// A hit needs at least this title similarity (0..=1).
 const MIN_TITLE: f64 = 0.7;
+/// A self-credited `(Cover)` video needs a strong title match against the
+/// wish's own primary title key (so meaningful brackets like `(Cover Me)` are
+/// never dropped to match `(Cover)`).
+const MIN_SELF_COVER_TITLE: f64 = 0.85;
 /// A hit needs this artist similarity (0..=1).
 const MIN_ARTIST: f64 = 0.8;
 
@@ -72,10 +87,37 @@ pub(crate) struct ResolveQuery {
     pub(crate) album: Option<String>,
 }
 
+/// Cleans the artist string for a catalogue search query: strips `feat.`
+/// tails, collapsed-list notes («и ещё 1 исполнитель»), and compilation
+/// placeholders («Various Artists»).
+fn clean_query_artist(raw: &str) -> String {
+    let mut s = search_artist(raw);
+    for marker in [", и ещё", " и ещё ", ", and ", " and 1 more", " и другие"] {
+        if let Some(at) = s.find(marker) {
+            let tail = s[at..].trim_start_matches([',', ' ']);
+            if marker != ", and " || nikgob_core::streaming::more_artists_note(tail) {
+                s.truncate(at);
+            }
+        }
+    }
+    let s = s.trim();
+    if s.is_empty() || nikgob_core::names::is_various_artists(s) {
+        String::new()
+    } else {
+        s.to_owned()
+    }
+}
+
 impl ResolveQuery {
     /// The search text: "artist title" without release noise.
     pub(crate) fn text(&self) -> String {
-        format!("{} {}", search_artist(&self.artist), search_title(&self.title))
+        let artist = clean_query_artist(&self.artist);
+        let title = search_title(&self.title);
+        if artist.is_empty() {
+            title
+        } else {
+            format!("{artist} {title}")
+        }
     }
 }
 
@@ -87,38 +129,502 @@ fn kind_rank(k: TrackKind) -> u8 {
     }
 }
 
-/// Title similarity of a hit to the wished title, over the forms each goes
-/// by (a title in two scripts, "火星人 - Martian", matches either); a clip
-/// titled "Artist - Title (…)" is also compared without its "Artist - ".
-fn title_score(hit: &StreamTrack, want: &[String]) -> f64 {
-    let mut got = nikgob_sources::text::title_keys(&hit.title);
-    if let Some((_, rest)) = hit.title.split_once(" - ") {
-        got.extend(nikgob_sources::text::title_keys(rest));
+/// Separators commonly used between artist and title in YouTube video titles.
+const TITLE_SEPS: &[&str] = &[" - ", " – ", " — ", " ― ", " | ", "｜"];
+
+/// Trailing YouTube channel suffixes stripped when comparing a video's
+/// uploader channel against the requested artist (e.g. `"Chicka Music"` ->
+/// `"Chicka"`, `"Chicka - Topic"` -> `"Chicka"`, `"SiaVEVO"` -> `"Sia"`).
+const CHANNEL_WORD_SUFFIXES: &[&str] = &[
+    "topic",
+    "official",
+    "music",
+    "channel",
+    "records",
+    "youtube",
+    "vevo",
+    "tv",
+    "audio",
+    "video",
+];
+
+/// Strips YouTube channel packaging suffixes (`" - Topic"`, `" Music"`,
+/// `" Official"`, `" Official Channel"`, `"VEVO"`, `"公式チャンネル"`, etc.)
+/// from `raw`, returning `Some(stem)` only when something meaningful was
+/// removed.
+fn strip_channel_suffix(raw: &str) -> Option<&str> {
+    let mut cur = raw.trim();
+    let mut changed = false;
+    for _ in 0..4 {
+        let before = cur;
+        for jp in ["公式チャンネル", "チャンネル", "公式"] {
+            if let Some(stem) = cur.strip_suffix(jp) {
+                cur = stem.trim_end_matches(|c: char| c.is_whitespace() || matches!(c, '-' | '–' | '—' | '|' | '｜' | '/' | '・'));
+                changed = true;
+            }
+        }
+        // Glued `ArtistVEVO` (e.g. `AdeleVEVO`, `TaylorSwiftVEVO`).
+        if cur.len() > 4
+            && cur.is_char_boundary(cur.len() - 4)
+            && cur[cur.len() - 4..].eq_ignore_ascii_case("vevo")
+        {
+            let head = &cur[..cur.len() - 4];
+            if head.chars().next_back().is_some_and(char::is_alphanumeric)
+                && head.chars().filter(|c| c.is_alphanumeric()).count() >= 2
+            {
+                cur = head.trim_end();
+                changed = true;
+            }
+        }
+        // Separator-delimited trailing word suffixes (`" - Topic"`, `" Music"`, `" Official"`).
+        for &suf in CHANNEL_WORD_SUFFIXES {
+            if cur.len() > suf.len()
+                && cur.is_char_boundary(cur.len() - suf.len())
+                && cur[cur.len() - suf.len()..].eq_ignore_ascii_case(suf)
+            {
+                let head = &cur[..cur.len() - suf.len()];
+                let separated = head
+                    .chars()
+                    .next_back()
+                    .is_some_and(|c| !c.is_alphanumeric());
+                if separated {
+                    let trimmed = head.trim_end_matches(|c: char| {
+                        c.is_whitespace() || matches!(c, '-' | '–' | '—' | '|' | '｜' | '/' | '_' | '.')
+                    });
+                    if !trimmed.is_empty() {
+                        cur = trimmed;
+                        changed = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if cur == before {
+            break;
+        }
+    }
+    if changed && cur.chars().filter(|c| c.is_alphanumeric()).count() >= 2 {
+        Some(cur)
+    } else {
+        None
+    }
+}
+
+/// Splits a multi-artist credit string (`"A, B"`, `"A & B"`, `"A и B"`,
+/// `"A x B"`) into individual non-empty artist names.
+fn split_artist_parts(raw: &str) -> Vec<&str> {
+    let mut parts = vec![raw.trim()];
+    for sep in [",", "&", ";", " и ", " / ", " x ", " × "] {
+        let mut next = Vec::with_capacity(parts.len());
+        for p in parts {
+            for piece in p.split(sep) {
+                let piece = piece.trim();
+                if !piece.is_empty() {
+                    next.push(piece);
+                }
+            }
+        }
+        parts = next;
+    }
+    parts
+}
+
+/// Clips leading promo/video brackets like `"[Official Video] "` or `"【MV】"`
+/// from a title prefix before testing it as an artist credit.
+fn strip_leading_title_brackets(mut s: &str) -> &str {
+    loop {
+        let t = s.trim_start();
+        let close = match t.chars().next() {
+            Some('[') => Some(']'),
+            Some('【') => Some('】'),
+            Some('(') => Some(')'),
+            _ => None,
+        };
+        let Some(c) = close else { return t };
+        let Some(end) = t.find(c) else { return t };
+        s = &t[end + c.len_utf8()..];
+    }
+}
+
+/// Core words identifying a bracket or dash tail as pure YouTube video
+/// packaging noise (never changing the recording identity: `version_match`
+/// always checks the raw unmodified title first).
+const PACKAGING_CORE_WORDS: &[&str] = &[
+    "video", "audio", "lyric", "lyrics", "visualizer", "visualiser", "mv", "pv", "clip", "hd", "4k", "8k", "hq",
+    "uhd", "official", "клип", "видео", "аудио", "текст", "текстом", "слова", "словами", "премьера",
+];
+
+/// Additional filler words permitted alongside a [`PACKAGING_CORE_WORDS`]
+/// token inside a pure packaging bracket (e.g. `(Official Music Video)`,
+/// `(Full Audio)`, `(Lyrics Video 2024)`, `(Текст и песня)`).
+const PACKAGING_EXTRA_WORDS: &[&str] = &[
+    "music", "full", "only", "song", "m", "v", "with", "w", "sub", "subs", "subtitled", "cc", "animated",
+    "animation", "remastered", "remaster", "version", "ver", "60fps", "1080p", "720p", "официальный",
+    "официальное", "песня", "песни", "и", "с",
+];
+
+fn is_packaging_phrase(body: &str) -> bool {
+    let lower = body.to_lowercase();
+    let mut has_core = false;
+    let mut any = false;
+    for w in lower.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()) {
+        any = true;
+        if PACKAGING_CORE_WORDS.contains(&w) {
+            has_core = true;
+            continue;
+        }
+        let year = w.len() == 4
+            && (w.starts_with("19") || w.starts_with("20"))
+            && w.bytes().all(|b| b.is_ascii_digit());
+        if !year && !PACKAGING_EXTRA_WORDS.contains(&w) {
+            return false;
+        }
+    }
+    any && has_core
+}
+
+/// Cover version words in [`VERSION_WORDS`].
+const COVER_WORDS: &[&str] = &["cover", "кавер", "カバー"];
+
+/// Returns `true` when `body` is a cover bracket/dash-tail (used only after
+/// `version_match` has already accepted a self-credited cover video).
+fn is_cover_phrase(body: &str) -> bool {
+    let lower = body.to_lowercase();
+    let trimmed = lower.trim();
+    COVER_WORDS.iter().any(|w| qualifier(trimmed, w))
+}
+
+/// Removes pure YouTube video packaging brackets (`(Official Music Video)`,
+/// `[Lyrics]`, `(HD)`, …) and packaging dash tails (`- Official Video`,
+/// `- Official`), and when `strip_cover` is true also removes cover brackets
+/// / tails (`(Cover)`, `(Cover by …)`, `- Cover`). Preserves meaningful
+/// brackets such as `(Part 2)`, `(Explicit)`, or `(Cover Me)`.
+fn strip_video_packaging(raw: &str, strip_cover: bool) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let chars: Vec<char> = raw.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        let close = match chars[i] {
+            '(' => Some(')'),
+            '[' => Some(']'),
+            '【' => Some('】'),
+            _ => None,
+        };
+        if let Some(close) = close
+            && let Some(len) = chars[i + 1..].iter().position(|c| *c == close)
+        {
+            let body: String = chars[i + 1..i + 1 + len].iter().collect();
+            if is_packaging_phrase(&body) || (strip_cover && is_cover_phrase(&body)) {
+                out.push(' ');
+            } else {
+                out.push(chars[i]);
+                out.push_str(&body);
+                out.push(close);
+            }
+            i += len + 2;
+            continue;
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    let mut cur = out.split_whitespace().collect::<Vec<_>>().join(" ");
+    loop {
+        let mut stripped = false;
+        for &sep in TITLE_SEPS {
+            if let Some((head, tail)) = cur.rsplit_once(sep)
+                && !head.trim().is_empty()
+                && (is_packaging_phrase(tail) || (strip_cover && is_cover_phrase(tail)))
+            {
+                cur = head.trim().to_owned();
+                stripped = true;
+                break;
+            }
+        }
+        if !stripped {
+            break;
+        }
+    }
+    cur
+}
+
+/// Whether an artist name is short (< 4 alphanumeric characters) before or
+/// after `artist_key` transliteration. Checking raw Unicode length prevents
+/// Cyrillic digrams (`ж` -> `zh`, `ш` -> `sh`, `я` -> `ya`, …) from inflating
+/// 3-letter names like `"Жан"` into 4-letter keys (`"zhan"`) and bypassing
+/// the short-name exact-match guard.
+fn is_short_artist(raw: &str, key: &str) -> bool {
+    let base = search_artist(raw);
+    let trimmed = base.trim();
+    let raw_core = if trimmed.len() >= 4
+        && trimmed.is_char_boundary(4)
+        && trimmed[..4].eq_ignore_ascii_case("the ")
+    {
+        trimmed[4..].trim_start()
+    } else {
+        trimmed
+    };
+    raw_core.chars().filter(|c| c.is_alphanumeric()).count() < 4
+        || key.chars().filter(|c| c.is_alphanumeric()).count() < 4
+}
+
+/// Precomputed artist matcher for `q` (credited names, split multi-artist
+/// parts, and library aliases).
+struct ArtistMatcher {
+    names: Vec<String>,
+    /// `(artist_key, is_short)` pairs preserving pre-transliteration length.
+    keys: Vec<(String, bool)>,
+}
+
+impl ArtistMatcher {
+    fn new(q: &ResolveQuery) -> Self {
+        let mut names: Vec<String> = Vec::new();
+        let mut push = |s: &str| {
+            let s = s.trim();
+            if !s.is_empty() && !names.iter().any(|n| n.eq_ignore_ascii_case(s)) {
+                names.push(s.to_owned());
+            }
+        };
+        push(&q.artist);
+        let no_feat = search_artist(&q.artist);
+        push(&no_feat);
+        for p in split_artist_parts(&q.artist) {
+            push(p);
+        }
+        for p in split_artist_parts(&no_feat) {
+            push(p);
+        }
+        for alias in &q.aliases {
+            push(alias);
+        }
+        let keys: Vec<(String, bool)> = names
+            .iter()
+            .filter_map(|n| {
+                let k = artist_key(n);
+                (!k.is_empty()).then(|| {
+                    let short = is_short_artist(n, &k);
+                    (k, short)
+                })
+            })
+            .collect();
+        Self { names, keys }
+    }
+
+    /// Similarity of a single raw artist/credit string to `q`'s artist(s),
+    /// without channel-suffix stripping. Short names (< 4 alphanumeric chars on
+    /// either side, measured both before and after transliteration) require an
+    /// exact `same_name` or exact `artist_key` match so fuzzy Jaro-Winkler
+    /// never conflates short names like `"Sia"` vs `"Sian"` or `"Жан"` vs
+    /// `"Жана"`.
+    fn alike_raw(&self, name: &str) -> f64 {
+        let name = name.trim();
+        if name.is_empty() {
+            return 0.0;
+        }
+        if self.names.iter().any(|n| nikgob_core::names::same_name(n, name)) {
+            return 1.0;
+        }
+        let k = artist_key(name);
+        if k.is_empty() {
+            return 0.0;
+        }
+        let k_short = is_short_artist(name, &k);
+        self.keys
+            .iter()
+            .map(|(w, w_short)| {
+                if k == *w {
+                    1.0
+                } else if k_short || *w_short {
+                    0.0
+                } else {
+                    similarity(&k, w)
+                }
+            })
+            .fold(0.0, f64::max)
+    }
+
+    /// Like [`Self::alike_raw`], plus YouTube channel suffix stripping
+    /// (`"Chicka Music"` -> `"Chicka"`, `"SiaVEVO"` -> `"Sia"`,
+    /// `"Chicka - Topic"` -> `"Chicka"`). Short stems (< 4 alnum chars) are
+    /// guarded uniformly inside [`Self::alike_raw`].
+    fn alike_channel(&self, name: &str) -> f64 {
+        let mut best = self.alike_raw(name);
+        if best >= 1.0 {
+            return best;
+        }
+        if let Some(stem) = strip_channel_suffix(name) {
+            best = best.max(self.alike_raw(stem));
+        }
+        best
+    }
+
+    /// Matches a credited artist entry (supporting multi-artist strings like
+    /// `"A & B"` or `"A, B"` as well as YouTube channel suffixes).
+    fn alike_credited(&self, name: &str) -> f64 {
+        let mut best = self.alike_channel(name);
+        if best >= 1.0 {
+            return best;
+        }
+        for part in split_artist_parts(name) {
+            best = best.max(self.alike_channel(part));
+        }
+        best
+    }
+
+    /// Matches an artist prefix/suffix extracted from a video title
+    /// (`"Artist - Title"` or `"Title - Artist"`).
+    fn alike_in_title(&self, raw: &str) -> f64 {
+        let clean = strip_leading_title_brackets(raw);
+        let clean = search_artist(clean);
+        let mut best = self.alike_raw(&clean);
+        if best >= 1.0 {
+            return best;
+        }
+        for part in split_artist_parts(&clean) {
+            best = best.max(self.alike_raw(part));
+        }
+        best
+    }
+
+    /// Credited artist match from `hit.artists` alone (never `hit.title`).
+    fn credited(&self, hit: &StreamTrack) -> f64 {
+        hit.artists
+            .iter()
+            .map(|a| self.alike_credited(&a.name))
+            .fold(0.0, f64::max)
+    }
+}
+
+/// Title similarity of a candidate title text against `want` keys, also
+/// comparing with YouTube packaging brackets (`(Official Music Video)`,
+/// `[Lyrics]`, …) removed.
+fn title_score_text(text: &str, want: &[String], strip_cover: bool) -> f64 {
+    let mut got = nikgob_sources::text::title_keys(text);
+    let cleaned = strip_video_packaging(text, strip_cover);
+    if !cleaned.is_empty() && cleaned != text {
+        got.extend(nikgob_sources::text::title_keys(&cleaned));
     }
     got.iter()
         .flat_map(|g| want.iter().map(move |w| similarity(g, w)))
         .fold(0.0, f64::max)
 }
 
-/// How much a hit is by the wished artist (0..=1): a credited artist alike
-/// any of its names, or a clip titled "Artist - Title" by an uploader.
-fn artist_score(hit: &StreamTrack, q: &ResolveQuery) -> f64 {
-    let names: Vec<&str> = std::iter::once(q.artist.as_str())
-        .chain(q.artist.split([',', '&']).map(str::trim))
-        .chain(q.aliases.iter().map(String::as_str))
-        .filter(|n| !n.is_empty())
-        .collect();
-    let keys: Vec<String> = names.iter().map(|n| artist_key(n)).filter(|k| !k.is_empty()).collect();
-    let alike = |name: &str| -> f64 {
-        if names.iter().any(|n| nikgob_core::names::same_name(n, name)) {
-            return 1.0;
+/// Strict title match for a self-credited `(Cover)` hit: compares the hit's
+/// cover-stripped title directly against `q`'s own primary title key(s)
+/// (without dropping arbitrary non-noise brackets like `(Cover Me)` from
+/// `q.title`).
+fn self_cover_title_score(text: &str, q_primary: &[String]) -> f64 {
+    let cleaned = strip_video_packaging(text, true);
+    let key = title_key(&cleaned).base;
+    if key.is_empty() {
+        return 0.0;
+    }
+    q_primary
+        .iter()
+        .map(|w| similarity(&key, w))
+        .fold(0.0, f64::max)
+}
+
+/// Primary title key(s) of `q.title` (its full normalized key, plus halves
+/// only when `q.title` is dual-script like `"火星人 - Martian"`).
+fn primary_title_keys(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let full = title_key(raw).base;
+    if !full.is_empty() {
+        out.push(full);
+    }
+    let has_native = |s: &str| s.chars().any(|c| c.is_alphabetic() && (c as u32) >= 0x250);
+    let has_latin = |s: &str| s.chars().any(|c| c.is_ascii_alphabetic());
+    for sep in [" - ", " – ", " — ", " / ", "／"] {
+        if let Some((a, b)) = raw.split_once(sep) {
+            let mixed = (has_native(a) && has_latin(b) && !has_native(b))
+                || (has_native(b) && has_latin(a) && !has_native(a));
+            if mixed {
+                for half in [a, b] {
+                    let k = title_key(half).base;
+                    if !k.is_empty() && !out.contains(&k) {
+                        out.push(k);
+                    }
+                }
+            }
         }
-        let k = artist_key(name);
-        keys.iter().map(|w| similarity(&k, w)).fold(0.0, f64::max)
+    }
+    out
+}
+
+/// Best paired `(title_score, artist_score)` for `hit` against `q`.
+/// When `self_cover` is true, `credited` must already satisfy `MIN_ARTIST`,
+/// and the title must also satisfy [`MIN_SELF_COVER_TITLE`] against `q`'s
+/// primary title key(s).
+fn match_scores(
+    hit: &StreamTrack,
+    want: &[String],
+    q_primary: &[String],
+    matcher: &ArtistMatcher,
+    credited: f64,
+    self_cover: bool,
+) -> Option<(f64, f64)> {
+    let min_title = if self_cover { MIN_SELF_COVER_TITLE } else { MIN_TITLE };
+    let score_title = |s: &str| -> f64 {
+        if self_cover {
+            self_cover_title_score(s, q_primary)
+        } else {
+            title_score_text(s, want, false)
+        }
     };
-    let credited = hit.artists.iter().map(|a| alike(&a.name)).fold(0.0, f64::max);
-    let in_title = hit.title.split_once(" - ").map_or(0.0, |(head, _)| alike(head.trim()));
-    credited.max(in_title)
+    let mut best: Option<(f64, f64)> = None;
+    let mut consider = |t: f64, a: f64| {
+        if t < min_title || a < MIN_ARTIST {
+            return;
+        }
+        let score = t + 0.3 * a;
+        if best.is_none_or(|(bt, ba)| score > bt + 0.3 * ba) {
+            best = Some((t, a));
+        }
+    };
+
+    // 1. Direct match: credited artist(s) + full title.
+    consider(score_title(&hit.title), credited);
+
+    // 2. Separator splits: forward "Artist - Title" and reversed "Title - Artist".
+    for &sep in TITLE_SEPS {
+        if let Some((left, right)) = hit.title.split_once(sep) {
+            let left = left.trim();
+            let right = right.trim();
+            if left.is_empty() || right.is_empty() {
+                continue;
+            }
+            // Forward: "Artist - Title" (for self-cover, channel already proved
+            // the artist, so title extraction works even when `left` names the
+            // original artist like "[Oshi no Ko] YOASOBI - IDOL (Cover by Sati Akura)").
+            let fwd_artist = if self_cover {
+                credited
+            } else {
+                credited.max(matcher.alike_in_title(left))
+            };
+            consider(score_title(right), fwd_artist);
+
+            // Reversed: "Title - Artist (Official Audio)".
+            let right_artist_src = strip_video_packaging(right, self_cover);
+            let rev_artist = if self_cover {
+                credited
+            } else {
+                credited.max(matcher.alike_in_title(&right_artist_src))
+            };
+            consider(score_title(left), rev_artist);
+        }
+    }
+
+    // 3. Embedded credit in Japanese/promo uploads ("ヨルシカ「火星人」Official MV").
+    if let Some((emb_artist, emb_title)) = nikgob_sources::text::embedded_credit(&hit.title) {
+        let a = if self_cover {
+            credited
+        } else {
+            credited.max(matcher.alike_in_title(&emb_artist))
+        };
+        consider(score_title(&emb_title), a);
+    }
+
+    best
 }
 
 /// Words of another recording of a song: a live take, a remix, an
@@ -263,57 +769,198 @@ fn quals_of(title: &str, album: Option<&str>) -> std::collections::BTreeMap<&'st
     quals
 }
 
-/// A hit is another recording of the song than the wish (a live take, a
-/// remix, a karaoke, an acoustic or sped-up version, a cover): the two do
-/// not name the same version words in their titles and albums, either
-/// way (a live wish is never its studio song, nor the studio song a live
-/// one). Where both name what the version is, that must agree too, in any
-/// spelling («Live at Wembley» is not «Live at Leeds», «Club Remix» not
-/// «Dub Remix»; one may say more than the other: «Live at Wembley 1986»).
-/// A bare one against a named one («(Live)», «(Live at Leeds)») is the
-/// same only when both lengths are known and fit.
-fn other_version(hit: &StreamTrack, q: &ResolveQuery) -> bool {
-    let a = quals_of(&hit.title, hit.album.as_ref().map(|a| a.title.as_str()));
-    let b = quals_of(&q.title, q.album.as_deref());
-    if !a.keys().eq(b.keys()) {
+/// Instrument, arrangement, genre-swap, or AI modifiers inside a cover
+/// qualifier that mark an alternate arrangement rather than the artist's
+/// studio cover recording.
+const DENIED_COVER_WORDS: &[&str] = &[
+    "guitar", "piano", "drum", "drums", "bass", "violin", "cello", "flute", "sax", "saxophone", "ukulele", "harp",
+    "orchestra", "orchestral", "symphonic", "band", "choir", "choral", "acapella", "cappella", "fingerstyle",
+    "kalimba", "organ", "accordion", "synth", "chiptune", "bit", "midi", "metal", "rock", "jazz", "punk", "edm",
+    "trap", "drill", "hardstyle", "phonk", "reverb", "mashup", "medley", "parody", "ai", "гитара", "пианино",
+    "фортепиано", "барабаны", "скрипка", "бас", "флейта", "укулеле", "акапелла", "оркестр", "метал", "рок",
+    "джаз",
+];
+
+/// Benign cover-qualifier tokens (attribution/language/packaging) allowed
+/// inside a self-credited artist cover such as `(Cover)`, `(Full Cover)`,
+/// `(Cover by Sati Akura)`, or `(Russian Cover by Sati Akura)`.
+const COVER_FILLER_WORDS: &[&str] = &[
+    "cover", "кавер", "カバー", "by", "from", "от", "full", "song", "mv", "clip", "клип", "lyrics", "lyric",
+    "полная", "полный", "на", "русском", "русский", "english", "russian", "spanish", "french", "german",
+    "japanese", "korean", "chinese", "portuguese", "italian", "polish", "ukrainian", "eng", "rus", "jp", "jpn",
+    "esp",
+];
+
+/// Whether a named cover qualifier (e.g. `["cover", "by", "sati", "akura"]`)
+/// is safe to accept for a self-credited video by `matcher`.
+fn allowed_self_cover_qual(words: &[String], matcher: &ArtistMatcher) -> bool {
+    if words.iter().any(|w| DENIED_COVER_WORDS.contains(&w.as_str())) {
+        return false;
+    }
+    let rest: Vec<&str> = words
+        .iter()
+        .map(String::as_str)
+        .filter(|w| !COVER_FILLER_WORDS.contains(w))
+        .collect();
+    if rest.is_empty() {
         return true;
     }
+    let joined = rest.join(" ");
+    matcher.alike_raw(&joined) >= MIN_ARTIST
+}
+
+/// How closely a hit's recording version matches `q`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VersionMatch {
+    /// Same recording kind and qualifier names.
+    Exact,
+    /// The requested artist's own YouTube `(Cover)` video/upload when the
+    /// streaming release omits `(Cover)` per DSP metadata rules.
+    SelfCover,
+    /// Another recording (live, remix, acoustic, fan cover, karaoke, etc.).
+    Mismatch,
+}
+
+fn qualifiers_agree(x: &[Vec<String>], y: &[Vec<String>], lengths_fit: bool) -> bool {
     let within = |n: &Vec<String>, m: &Vec<String>| n.iter().all(|w| m.contains(w));
+    match (x.is_empty(), y.is_empty()) {
+        (true, true) => true,
+        (false, false) => x.iter().any(|n| y.iter().any(|m| within(n, m) || within(m, n))),
+        _ => lengths_fit,
+    }
+}
+
+/// Evaluates whether `hit` is the same recording as `q`, a safe self-credited
+/// `(Cover)` upload on the requested artist's own channel, or another version.
+fn version_match(hit: &StreamTrack, q: &ResolveQuery, credited: f64, matcher: &ArtistMatcher) -> VersionMatch {
+    let a = quals_of(&hit.title, hit.album.as_ref().map(|a| a.title.as_str()));
+    let b = quals_of(&q.title, q.album.as_deref());
     let lengths_fit = matches!((hit.duration_ms, q.duration_ms), (Some(x), Some(y)) if x.abs_diff(y) <= SLACK_MS);
-    a.values().zip(b.values()).any(|(x, y)| match (x.is_empty(), y.is_empty()) {
-        (true, true) => false,
-        (false, false) => !x.iter().any(|n| y.iter().any(|m| within(n, m) || within(m, n))),
-        _ => !lengths_fit,
-    })
+    if a.keys().eq(b.keys()) {
+        return if a
+            .values()
+            .zip(b.values())
+            .all(|(x, y)| qualifiers_agree(x, y, lengths_fit))
+        {
+            VersionMatch::Exact
+        } else {
+            VersionMatch::Mismatch
+        };
+    }
+
+    // Streaming distributors (Spotify, Deezer, Apple Music) forbid `(Cover)` in
+    // release titles, while cover artists routinely put `(Cover)` or
+    // `(Cover by <Artist>)` on their own YouTube upload. Accept it ONLY when:
+    // - the hit is a video/upload (never an ATV song with mismatched title),
+    // - the credited channel itself matches the requested artist (not merely
+    //   an "Artist - Title" prefix uploaded by a fan),
+    // - the ONLY extra version mark(s) are cover words (no live/remix/slowed/
+    //   acoustic/karaoke/etc.), and
+    // - the cover qualifier is bare, language-tagged, or self-attributed (never
+    //   an instrument/genre/other-performer cover).
+    if hit.kind == TrackKind::Song || credited < MIN_ARTIST {
+        return VersionMatch::Mismatch;
+    }
+    if b.keys().any(|k| COVER_WORDS.contains(k)) {
+        return VersionMatch::Mismatch;
+    }
+    if !b.iter().all(|(k, y)| {
+        a.get(k)
+            .is_some_and(|x| qualifiers_agree(x, y, lengths_fit))
+    }) {
+        return VersionMatch::Mismatch;
+    }
+    let mut saw_cover = false;
+    for (k, quals) in &a {
+        if b.contains_key(k) {
+            continue;
+        }
+        if !COVER_WORDS.contains(k) {
+            return VersionMatch::Mismatch;
+        }
+        if !quals.iter().all(|words| allowed_self_cover_qual(words, matcher)) {
+            return VersionMatch::Mismatch;
+        }
+        saw_cover = true;
+    }
+    if saw_cover {
+        VersionMatch::SelfCover
+    } else {
+        VersionMatch::Mismatch
+    }
+}
+
+/// Duration tier of `hit` relative to `q`: `Some(0)` within [`SLACK_MS`],
+/// `Some(1)` within bounded video intro/outro slack (or [`SELF_COVER_SLACK_MS`]
+/// for a self-credited cover video), `None` if lengths disagree.
+fn duration_tier(hit: &StreamTrack, q: &ResolveQuery, self_cover: bool) -> Option<u8> {
+    let (Some(got), Some(want)) = (hit.duration_ms, q.duration_ms) else {
+        // A self-credited `(Cover)` video must be confirmed by known matching
+        // durations on both sides so an unknown-length wish can never pick a
+        // 1-hour loop or unrelated upload tagged `(Cover)`.
+        return (!self_cover).then_some(0);
+    };
+    let diff = got.abs_diff(want);
+    if diff <= SLACK_MS {
+        return Some(0);
+    }
+    if hit.kind == TrackKind::Song {
+        return None;
+    }
+    if self_cover {
+        return (diff <= SELF_COVER_SLACK_MS).then_some(1);
+    }
+    if got < want {
+        (want - got <= VIDEO_SHORTER_SLACK_MS).then_some(1)
+    } else {
+        let max_extra = (want / 10).clamp(SLACK_MS, VIDEO_LONGER_SLACK_MS);
+        (got - want <= max_extra).then_some(1)
+    }
 }
 
 /// The best YouTube hit for `q`, if any is the song: playable, not refused,
-/// the length within 3 s, the title alike, by the artist, not another
-/// version.
+/// the length fits (within 3 s for songs, bounded intro/outro slack for
+/// videos), the title alike, by the artist, not another version (accepting
+/// the requested artist's own `(Cover)` video only as a lower-ranked
+/// fallback when credited to that artist's channel).
 pub(crate) fn pick_youtube(hits: &[StreamTrack], q: &ResolveQuery) -> Option<StreamTrack> {
     let want = nikgob_sources::text::title_keys(&q.title);
-    let mut ranked: Vec<(u8, f64, &StreamTrack)> = hits
+    let q_primary = primary_title_keys(&q.title);
+    let matcher = ArtistMatcher::new(q);
+    let mut ranked: Vec<(u8, u8, u8, f64, &StreamTrack)> = hits
         .iter()
         .filter(|h| h.playable && !q.exclude.contains(&h.id.id))
-        .filter(|h| match (h.duration_ms, q.duration_ms) {
-            (Some(a), Some(b)) => a.abs_diff(b) <= SLACK_MS,
-            _ => true,
-        })
-        .filter(|h| !other_version(h, q))
         .filter_map(|h| {
-            let title = title_score(h, &want);
-            if title < MIN_TITLE {
+            let credited = matcher.credited(h);
+            let vm = version_match(h, q, credited, &matcher);
+            if vm == VersionMatch::Mismatch {
                 return None;
             }
-            let artist = artist_score(h, q);
-            if artist < MIN_ARTIST {
-                return None;
-            }
-            Some((kind_rank(h.kind), title + 0.3 * artist, h))
+            let self_cover = vm == VersionMatch::SelfCover;
+            let dur_tier = duration_tier(h, q, self_cover)?;
+            let (title, artist) = match_scores(h, &want, &q_primary, &matcher, credited, self_cover)?;
+            Some((u8::from(self_cover), kind_rank(h.kind), dur_tier, title + 0.3 * artist, h))
         })
         .collect();
-    ranked.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.total_cmp(&a.1)));
+    ranked.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then(a.1.cmp(&b.1))
+            .then(a.2.cmp(&b.2))
+            .then(b.3.total_cmp(&a.3))
+    });
     ranked.first().map(|(.., h)| (*h).clone())
+}
+
+/// Title similarity of a hit (full title or right-hand title after a
+/// separator), used when ISRC lookup has no duration metadata.
+fn title_score_hit(hit: &StreamTrack, want: &[String]) -> f64 {
+    let mut best = title_score_text(&hit.title, want, false);
+    for &sep in TITLE_SEPS {
+        if let Some((_, right)) = hit.title.split_once(sep) {
+            best = best.max(title_score_text(right.trim(), want, false));
+        }
+    }
+    best
 }
 
 /// The hit of an ISRC lookup: the recording itself, whoever YouTube
@@ -327,7 +974,7 @@ fn pick_isrc(hit: &StreamTrack, q: &ResolveQuery) -> bool {
         && version_marks(&hit.title, false).iter().all(|w| version_marks(&q.title, false).contains(w))
         && match (hit.duration_ms, q.duration_ms) {
             (Some(a), Some(b)) => a.abs_diff(b) <= SLACK_MS,
-            _ => title_score(hit, &nikgob_sources::text::title_keys(&q.title)) >= MIN_TITLE,
+            _ => title_score_hit(hit, &nikgob_sources::text::title_keys(&q.title)) >= MIN_TITLE,
         }
 }
 
@@ -482,12 +1129,34 @@ async fn lookup_youtube(yt: &dyn nikgob_core::streaming::StreamService, q: &Reso
     lookup_noting(yt, q, &mut false).await
 }
 
+/// Fallback search query when [`ResolveQuery::text`] finds nothing: for
+/// multi-artist credits (`"A, B, C"`), retries with the primary artist plus
+/// title (avoiding bare-title floods on short/common titles); for single-
+/// artist tracks, falls back to the title alone (finding the artist under
+/// another script).
+fn fallback_query(q: &ResolveQuery, first: &str) -> Option<String> {
+    let title = search_title(&q.title);
+    let cleaned_artist = clean_query_artist(&q.artist);
+    let main = nikgob_sources::text::main_artist(&q.artist);
+    let next = if !main.is_empty() && !main.eq_ignore_ascii_case(&cleaned_artist) {
+        format!("{main} {title}")
+    } else {
+        title
+    };
+    let next = next.trim().to_owned();
+    (!next.is_empty() && !next.eq_ignore_ascii_case(first)).then_some(next)
+}
+
 /// [`lookup_youtube`] noting a failed request in `failed`.
 async fn lookup_noting(yt: &dyn nikgob_core::streaming::StreamService, q: &ResolveQuery, failed: &mut bool) -> Lookup {
-    if let Some(hit) = songs_then_videos(yt, &q.text(), &|_| true, q, failed).await? {
+    let first = q.text();
+    if let Some(hit) = songs_then_videos(yt, &first, &|_| true, q, failed).await? {
         return Ok(Some(hit));
     }
-    songs_then_videos(yt, &search_title(&q.title), &|_| true, q, failed).await
+    let Some(next) = fallback_query(q, &first) else {
+        return Ok(None);
+    };
+    songs_then_videos(yt, &next, &|_| true, q, failed).await
 }
 
 /// Machine-readable Spotify error prefixes matching `nikgob_spotify::audio::TAG_*`.
@@ -1424,5 +2093,281 @@ mod tests {
             failure_text_in("[spotify:unavailable] Spotify: unavailable", false, sp, Locale::En).0,
             "track unavailable"
         );
+    }
+
+    #[test]
+    fn self_credited_cover_video_resolves_while_fan_and_instrument_covers_stay_rejected() {
+        let by = |id: &str, title: &str, artist: &str, secs: u64, kind: TrackKind| {
+            let mut t = StreamTrack::new(RemoteId::new(Service::Youtube, id), title);
+            t.artists = vec![ArtistRef::new(None, artist)];
+            t.duration_ms = Some(secs * 1000);
+            t.kind = kind;
+            t
+        };
+
+        // Live 0.2.8 log case: Spotify track 4MuwzIZ3bGV3NfOQXbyISL has no ATV
+        // Song on YTM; Chicka's own YouTube upload on "Chicka Music" is titled
+        // with "(Cover)" and matches duration within 1.56 s.
+        let chicka_q = ResolveQuery {
+            title: "Things That Go Bump in the Night".into(),
+            artist: "Chicka".into(),
+            duration_ms: Some(205_440),
+            isrc: Some("QTA7X2698835".into()),
+            exclude: Vec::new(),
+            aliases: Vec::new(),
+            album: Some("Things That Go Bump in the Night".into()),
+        };
+        let chicka_video = by(
+            "zExa2MxzTUI",
+            "Chicka - Things That Go Bump in the Night (Cover)",
+            "Chicka Music",
+            207,
+            TrackKind::Video,
+        );
+        let original = by(
+            "p8nc_hmgMhg",
+            "Things That Go Bump In The Night",
+            "allSTARS",
+            207,
+            TrackKind::Song,
+        );
+        let slowed = by(
+            "slow",
+            "Chicka - Things That Go Bump in the Night (Cover) (Slowed)",
+            "Chicka Music",
+            207,
+            TrackKind::Video,
+        );
+        let guitar = by(
+            "gtr",
+            "Chicka - Things That Go Bump in the Night (Guitar Cover)",
+            "Chicka Music",
+            206,
+            TrackKind::Video,
+        );
+        let acoustic = by(
+            "aco",
+            "Chicka - Things That Go Bump in the Night (Acoustic Cover)",
+            "Chicka Music",
+            206,
+            TrackKind::Video,
+        );
+        let other_uploader = by(
+            "fan",
+            "Chicka - Things That Go Bump in the Night (Cover)",
+            "Random Fan Channel",
+            206,
+            TrackKind::Video,
+        );
+        let cover_by_other = by(
+            "bob",
+            "Chicka - Things That Go Bump in the Night (Cover by Bob)",
+            "Chicka Music",
+            206,
+            TrackKind::Video,
+        );
+
+        assert_eq!(
+            pick_youtube(&[original.clone(), slowed, guitar, acoustic, other_uploader.clone(), cover_by_other, chicka_video.clone()], &chicka_q)
+                .unwrap()
+                .id
+                .id,
+            "zExa2MxzTUI"
+        );
+        // Never pick a fan cover even when the title puts the artist first.
+        assert!(pick_youtube(&[other_uploader], &chicka_q).is_none());
+        // Never pick Chicka's cover when looking for allSTARS's original.
+        let allstars_q = ResolveQuery {
+            artist: "allSTARS".into(),
+            ..chicka_q.clone()
+        };
+        assert!(pick_youtube(&[chicka_video.clone()], &allstars_q).is_none());
+        // Non-cover Song always beats a self-credited cover video when present.
+        let chicka_song = by(
+            "atv1",
+            "Things That Go Bump in the Night",
+            "Chicka",
+            206,
+            TrackKind::Song,
+        );
+        assert_eq!(
+            pick_youtube(&[chicka_video, chicka_song], &chicka_q).unwrap().id.id,
+            "atv1"
+        );
+
+        // Self-attributed cover video with original artist in the video title
+        // (e.g. "[Oshi no Ko на русском] YOASOBI - IDOL (Cover by Sati Akura)").
+        let sati_q = ResolveQuery {
+            title: "Idol".into(),
+            artist: "Sati Akura".into(),
+            duration_ms: Some(252_000),
+            isrc: None,
+            exclude: Vec::new(),
+            aliases: Vec::new(),
+            album: None,
+        };
+        let sati_vid = by(
+            "H0egAZGA7MY",
+            "[Oshi no Ko на русском] YOASOBI - IDOL (Cover by Sati Akura)",
+            "Sati Akura",
+            252,
+            TrackKind::Video,
+        );
+        assert_eq!(pick_youtube(&[sati_vid.clone()], &sati_q).unwrap().id.id, "H0egAZGA7MY");
+        // Must NOT match YOASOBI's own original query.
+        let yoasobi_q = ResolveQuery {
+            artist: "YOASOBI".into(),
+            ..sati_q
+        };
+        assert!(pick_youtube(&[sati_vid], &yoasobi_q).is_none());
+
+        // Unknown wish duration must NEVER accept a `(Cover)` video (including a 1-hour cover loop).
+        let no_dur_q = ResolveQuery {
+            duration_ms: None,
+            ..chicka_q.clone()
+        };
+        let one_hour_cover = by(
+            "1h",
+            "Chicka - Things That Go Bump in the Night (Cover)",
+            "Chicka Music",
+            3600,
+            TrackKind::Video,
+        );
+        let normal_cover = by(
+            "nc",
+            "Chicka - Things That Go Bump in the Night (Cover)",
+            "Chicka Music",
+            207,
+            TrackKind::Video,
+        );
+        assert!(pick_youtube(&[one_hour_cover, normal_cover], &no_dur_q).is_none());
+    }
+
+    #[test]
+    fn youtube_channel_suffixes_dashes_packaging_and_video_duration_slack_match_safely() {
+        let by = |id: &str, title: &str, artist: &str, secs: u64, kind: TrackKind| {
+            let mut t = StreamTrack::new(RemoteId::new(Service::Youtube, id), title);
+            t.artists = vec![ArtistRef::new(None, artist)];
+            t.duration_ms = Some(secs * 1000);
+            t.kind = kind;
+            t
+        };
+
+        // Channel suffixes: " - Topic", " Music", " Official", "VEVO".
+        assert_eq!(strip_channel_suffix("Chicka Music"), Some("Chicka"));
+        assert_eq!(strip_channel_suffix("Chicka - Topic"), Some("Chicka"));
+        assert_eq!(strip_channel_suffix("Ado Official Channel"), Some("Ado"));
+        assert_eq!(strip_channel_suffix("SiaVEVO"), Some("Sia"));
+        assert_eq!(strip_channel_suffix("ZUTOMAYO Topic Fan"), None);
+
+        let sia_q = ResolveQuery {
+            title: "Chandelier".into(),
+            artist: "Sia".into(),
+            duration_ms: Some(216_000),
+            isrc: None,
+            exclude: Vec::new(),
+            aliases: Vec::new(),
+            album: None,
+        };
+        let vevo = by("v1", "Chandelier (Official Video)", "SiaVEVO", 224, TrackKind::Video);
+        let loop_1h = by("v2", "Chandelier", "SiaVEVO", 3600, TrackKind::Video);
+        let short_clip = by("v3", "Chandelier", "SiaVEVO", 180, TrackKind::Video);
+        let exact = by("v4", "Chandelier (Official Audio)", "Sia - Topic", 216, TrackKind::Video);
+        // Official video with +8 s intro/outro matches when no tight hit exists...
+        assert_eq!(pick_youtube(&[loop_1h, short_clip, vevo.clone()], &sia_q).unwrap().id.id, "v1");
+        // ...and a tight-duration match beats the +8 s video.
+        assert_eq!(pick_youtube(&[vevo, exact], &sia_q).unwrap().id.id, "v4");
+
+        // Short name guard: `"Sia"` must never fuzzy-match `"Sian"`, `"Sian Music"`, or `"Mia"`
+        // (neither for normal hits nor as `SelfCover`), and `"SiaVEVO"` must never match `"Mia"`.
+        let sian_raw = by("sn1", "Chandelier", "Sian", 216, TrackKind::Video);
+        let sian_music = by("sn2", "Chandelier", "Sian Music", 216, TrackKind::Video);
+        let sian_cover = by("sn3", "Chandelier (Cover)", "Sian Music", 216, TrackKind::Video);
+        assert!(pick_youtube(&[sian_raw, sian_music, sian_cover], &sia_q).is_none());
+        let mia_q = ResolveQuery {
+            artist: "Mia".into(),
+            ..sia_q
+        };
+        assert!(pick_youtube(&[by("v1", "Chandelier", "SiaVEVO", 216, TrackKind::Video)], &mia_q).is_none());
+        assert!(pick_youtube(&[by("v2", "Chandelier", "Sia", 216, TrackKind::Video)], &mia_q).is_none());
+
+        // Cyrillic digram short-name guard: 3-letter `"Жан"` transliterates to
+        // 4-letter `"zhan"`, so raw Unicode length must still block fuzzy
+        // matching against `"Жана"` (`"zhana"`), including channel/`SelfCover`.
+        let zhan_q = ResolveQuery {
+            title: "Ночь".into(),
+            artist: "Жан".into(),
+            duration_ms: Some(200_000),
+            isrc: None,
+            exclude: Vec::new(),
+            aliases: Vec::new(),
+            album: None,
+        };
+        let zhana_raw = by("zh1", "Ночь", "Жана", 200, TrackKind::Video);
+        let zhana_music = by("zh2", "Ночь", "Жана Music", 200, TrackKind::Video);
+        let zhana_cover = by("zh3", "Ночь (Cover)", "Жана Music", 200, TrackKind::Video);
+        assert!(pick_youtube(&[zhana_raw, zhana_music, zhana_cover], &zhan_q).is_none());
+        // Exact `"Жан Music"` channel still matches `"Жан"`.
+        let zhan_exact = by("zh_ok", "Ночь", "Жан Music", 200, TrackKind::Video);
+        assert_eq!(pick_youtube(&[zhan_exact], &zhan_q).unwrap().id.id, "zh_ok");
+        // Reverse direction (`"Жана"` must not fuzzy-match 3-letter `"Жан"`).
+        let zhana_q = ResolveQuery {
+            artist: "Жана".into(),
+            ..zhan_q
+        };
+        assert!(pick_youtube(&[by("zh_rev", "Ночь", "Жан", 200, TrackKind::Video)], &zhana_q).is_none());
+
+        // Em-dash separator, reversed "Title - Artist", and packaging brackets
+        // preserving meaningful brackets like "(Part 2)".
+        let q_part2 = ResolveQuery {
+            title: "BFM (Part 2)".into(),
+            artist: "asteria, Britney Manson, kets4eki".into(),
+            duration_ms: Some(149_000),
+            isrc: None,
+            exclude: Vec::new(),
+            aliases: Vec::new(),
+            album: None,
+        };
+        assert_eq!(q_part2.text(), "asteria, Britney Manson, kets4eki BFM Part 2");
+        assert_eq!(
+            fallback_query(&q_part2, &q_part2.text()).as_deref(),
+            Some("asteria BFM Part 2"),
+            "multi-artist fallback queries primary artist + title"
+        );
+        assert_eq!(
+            strip_video_packaging("BFM (Part 2) [Official Visualizer]", false),
+            "BFM (Part 2)"
+        );
+        let emdash = by(
+            "em",
+            "asteria — BFM (Part 2) [Official Visualizer]",
+            "Anarchist Sanctuary",
+            149,
+            TrackKind::Video,
+        );
+        assert_eq!(pick_youtube(&[emdash], &q_part2).unwrap().id.id, "em");
+
+        let rev = by(
+            "rev",
+            "BFM (Part 2) - asteria (Official Audio)",
+            "Some Reuploader",
+            149,
+            TrackKind::Video,
+        );
+        assert_eq!(pick_youtube(&[rev], &q_part2).unwrap().id.id, "rev");
+
+        // Single-artist fallback remains title-only (for cross-script artist names);
+        // Various Artists does not pollute the primary query or emit a duplicate fallback.
+        let va_q = ResolveQuery {
+            title: "Theme".into(),
+            artist: "Various Artists".into(),
+            duration_ms: None,
+            isrc: None,
+            exclude: Vec::new(),
+            aliases: Vec::new(),
+            album: None,
+        };
+        assert_eq!(va_q.text(), "Theme");
+        assert_eq!(fallback_query(&va_q, &va_q.text()), None);
     }
 }

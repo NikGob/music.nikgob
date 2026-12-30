@@ -243,11 +243,11 @@ impl Library {
     }
 
     fn chips(&mut self, ui: &mut Ui, rect: Rect, state: &ViewState, out: &mut Vec<Command>) {
-        let mut cui = ui.new_child(egui::UiBuilder::new().max_rect(rect.shrink2(vec2(0.0, 6.0))).id_salt("lib-chips"));
+        let mut cui = ui.new_child(egui::UiBuilder::new().max_rect(rect).id_salt("lib-chips"));
         cui.set_clip_rect(rect.intersect(ui.clip_rect()));
         nikgob_md3e::horizontal_scroll(&cui, "lib-chips-scroll")
             .show(&mut cui, |ui| {
-                ui.horizontal(|ui| {
+                ui.allocate_ui_with_layout(vec2(ui.available_width(), rect.height()), egui::Layout::left_to_right(egui::Align::Center), |ui| {
                     ui.add_space(16.0);
                     ui.spacing_mut().item_spacing.x = 8.0;
                     if self.chip.is_some() && ui.add(IconButton::new(Icon::Close).size(nikgob_md3e::components::Size::Xs).id_salt("lib-chip-clear")).clicked() {

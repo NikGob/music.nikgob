@@ -85,7 +85,8 @@ pub use stats::{
 pub use unwanted::Unwanted;
 pub use streams::{
     AdoptOutcome, DURATION_SLACK_MS, LikedClip, MatchRow, RELEASE_WEB_COVER_PREFIX,
-    SAME_RELEASE_DURATION_SLACK_MS, TrackSnapshot, event_id, is_web_ref, normal_isrc, other_scripts,
+    RemoteLikeItem, SAME_RELEASE_DURATION_SLACK_MS, TrackSnapshot, event_id, is_web_ref,
+    normal_isrc, other_scripts,
 };
 pub use types::{
     AlbumPlan, AlbumRules, AnalysisCounts, AnalysisTodo, ArtistRow, ArtistSort, ArtistSortKey, ConfirmRow, DeletedTrack, ExportReport, ImportReport, JobLogEntry,

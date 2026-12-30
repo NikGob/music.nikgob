@@ -723,6 +723,7 @@ impl FakeService {
             size: Some(9_780_408),
             expires_at: Some(1_801_699_311),
             has_key: false,
+            key_rejections: 0,
             offer,
         });
         self

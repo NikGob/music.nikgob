@@ -33,7 +33,6 @@ pub const ALL: &[SettingId] = {
         LyricsGapSize, LyricsCountdown, WaveFallback, LyricsReturn, LyricsFromStreams, LyricsGenius, SaveLyrics, LyricsCheck, LyricsKeepMisfits, LyricsWordsPlaying,
         LyricsLinesAuto, LyricsStreams, LyricsStreamKeep, LyricsRecognize, LyricsModels,
         KaraokeModel,
-        KaraokeCache,
         KaraokeShowButton,
         // Вид.
         Language, Theme, Scheme, Contrast, DesignStyle, GlassVariant, ReduceTransparency, Preset(Area::Track), SettingId::CoverShape, ShapeRange, ShapePick, CoverSpin, CoverDir,
@@ -48,7 +47,7 @@ pub const ALL: &[SettingId] = {
         SpotifyEnabled, Spotify, SpotifyPersonal, SpotifyPlayback, SpotifySoloist, ImportSpotify, YouTubeEnabled, YouTube,
         YouTubeCookies, ImportYouTube, SoundCloudEnabled, SoundCloud, SoundCloudToken, ImportSoundCloud, DeezerEnabled,
         DiscordRpc, ScrobbleListenbrainz, ListenbrainzToken, ScrobbleLastfm, LastfmKey, LastfmSecret, LastfmAuth,
-        PushLikes, AlbumLike, SingleLike, PlaylistSync, ImportFiles, ImportSavedSongs, StreamCache,
+        PushLikes, AlbumLike, SingleLike, PlaylistSync, ImportFiles, ImportSavedSongs,
         // Загрузки.
         Preset(Area::Sources), DownloadSource(Src::Torrents), DownloadSource(Src::Khinsider), DownloadSource(Src::Zophar), DownloadSource(Src::Soulseek),
         DownloadSource(Src::Qobuz),
@@ -58,8 +57,10 @@ pub const ALL: &[SettingId] = {
         Preset(Area::Seeding), SeedLimit, SeedDays, SeedRatio, DownloadLimit, UploadLimit, SoulseekUpload,
         // Межсеть.
         MeshEnabled, MeshDevices, MeshNearby, MeshKeepMasters, CloudBackupEnabled, CloudBackupProvider, CloudBackupAccount, CloudBackupLimit,
+        // Хранилище.
+        Storage, StreamCache, KaraokeCache,
         // Система.
-        UserName, AppUpdates, Storage, DiagnosticLogs, Autostart, AutostartHidden, ProtocolNikgob, ProtocolSpotify,
+        UserName, AppUpdates, DiagnosticLogs, Autostart, AutostartHidden, ProtocolNikgob, ProtocolSpotify,
         LowBandwidth, NetBgRecs, NetBgEnrichment, NetBgUpgrades, NetBgPreviews,
         Preset(Area::Load), FpsLimit, TrayKeepWindow, AutoDownloads, StreamAnalysis, LyricsSeparate, LyricsDeep,
         LyricsWordsAll, ToastTime, DownloadToasts, LibraryDir, MastersDir, Inbox, Trash, ExportData, FirstRun,
@@ -187,7 +188,7 @@ impl SettingId {
             | LyricsDim | LyricsCascade | LyricsGlow | LyricsSoftEdges | LyricsSoftDepth | LyricsSoftStrength | LyricsSoftFade | LyricsGap
             | LyricsGapWavesAuto | LyricsGapWaves | LyricsGapHeight | LyricsGapSize | LyricsCountdown | WaveFallback | LyricsReturn | LyricsFromStreams | LyricsGenius
             | SaveLyrics | LyricsCheck | LyricsWordsPlaying | LyricsLinesAuto | LyricsStreams | LyricsStreamKeep | LyricsRecognize
-            | LyricsModels | LyricsKeepMisfits | KaraokeModel | KaraokeCache | KaraokeShowButton => TAB_LYRICS,
+            | LyricsModels | LyricsKeepMisfits | KaraokeModel | KaraokeShowButton => TAB_LYRICS,
             Language | Theme | Scheme | Contrast | DesignStyle | GlassVariant | ReduceTransparency | CoverShape | ShapeRange | ShapePick
             | CoverSpin | CoverDir | CoverPulse | CoverPauseMorph
             | CoverSpinSpeed | CoverPulseStrength | HomeSections
@@ -199,7 +200,7 @@ impl SettingId {
             | PaneLyrics | PaneInfo | TrackMenu | PlayerButton(_) | NavRoot => TAB_LOOK,
             SpotifyEnabled | Spotify | SpotifyPersonal | SpotifyPlayback | SpotifySoloist | ImportSpotify | YouTubeEnabled
             | YouTube | YouTubeCookies | ImportYouTube | SoundCloudEnabled | SoundCloud | SoundCloudToken | ImportSoundCloud
-            | DeezerEnabled | DiscordRpc | ScrobbleListenbrainz | ListenbrainzToken | ScrobbleLastfm | LastfmKey | LastfmSecret | LastfmAuth | PushLikes | AlbumLike | SingleLike | PlaylistSync | ImportFiles | ImportSavedSongs | StreamCache => {
+            | DeezerEnabled | DiscordRpc | ScrobbleListenbrainz | ListenbrainzToken | ScrobbleLastfm | LastfmKey | LastfmSecret | LastfmAuth | PushLikes | AlbumLike | SingleLike | PlaylistSync | ImportFiles | ImportSavedSongs => {
                 TAB_SERVICES
             }
             DownloadSource(_) | LikeDownload | UpgradeBar | UpgradeEvery | OpusBitrate | UpgradeAuto | YoutubeFallback | FakeFlac | FakeRestore
@@ -207,7 +208,8 @@ impl SettingId {
             | SoulseekUpload => TAB_DOWNLOADS,
             MeshEnabled | MeshDevices | MeshNearby | MeshKeepMasters
             | CloudBackupEnabled | CloudBackupProvider | CloudBackupAccount | CloudBackupLimit => TAB_NET,
-            UserName | AppUpdates | Storage | DiagnosticLogs | Autostart | AutostartHidden | ProtocolNikgob | ProtocolSpotify
+            Storage | StreamCache | KaraokeCache => TAB_STORAGE,
+            UserName | AppUpdates | DiagnosticLogs | Autostart | AutostartHidden | ProtocolNikgob | ProtocolSpotify
             | LowBandwidth | NetBgRecs | NetBgEnrichment | NetBgUpgrades | NetBgPreviews
             | FpsLimit | TrayKeepWindow | AutoDownloads | StreamAnalysis | LyricsSeparate
             | LyricsDeep | LyricsWordsAll | ToastTime | DownloadToasts | LibraryDir | MastersDir | Inbox | Trash | ExportData | FirstRun
@@ -228,8 +230,8 @@ impl SettingId {
     /// step); the accounts, sources and folders the player needs. «Подробно»
     /// adds how strong, how fast, how long and which way; what only matters
     /// in a rare case (a fallback, a gesture, a part of the window); and the
-    /// technical rows (limits, the cache, the bitrate, the models, imports
-    /// from files, sync).
+    /// technical rows for bitrate, models and sync. Storage usage, cleanup
+    /// and cache limits are available in both modes.
     pub fn level(self) -> Level {
         use SettingId::*;
         match self {
@@ -238,21 +240,23 @@ impl SettingId {
             | MixesDownloadedOnly | DislikeButton | Marks
             // Тексты: preset, core highlight look/step/size/sync, search/save, voice models.
             | LyricsStyle | LyricsUnit | LyricsScale | LyricsLead | LyricsGlow
-            | LyricsFromStreams | LyricsGenius | SaveLyrics | LyricsWordsPlaying | LyricsModels | KaraokeModel | KaraokeCache | KaraokeShowButton
+            | LyricsFromStreams | LyricsGenius | SaveLyrics | LyricsWordsPlaying | LyricsModels | KaraokeModel | KaraokeShowButton
             // Вид: language, theme, palette, track-screen preset + core toggles, bitrate, scale, sidebar.
             | Language | Theme | Scheme | CoverShape | Ambient | BgShapes | ShowBitrate | NpVolume
             | HiddenMixes | UiScale | RailCompact | ReducedMotion
-            // Сервисы: streaming accounts, Spotify audio & import, archive import & stream cache.
+            // Сервисы: streaming accounts, Spotify audio & import, archive import.
             | SpotifyEnabled | Spotify | SpotifyPlayback | ImportSpotify
             | YouTubeEnabled | YouTube | ImportYouTube
             | SoundCloudEnabled | SoundCloud | ImportSoundCloud
-            | DeezerEnabled | ImportFiles | StreamCache
+            | DeezerEnabled | ImportFiles
             // Загрузки: sources preset & source list, like-download mode, upgrade cadence, seeding & speed cap.
             | DownloadSource(_) | LikeDownload | UpgradeEvery | NoSeed | DownloadLimit
             // Межсеть: devices/phone connect.
             | MeshEnabled | MeshDevices | MeshNearby
+            // Хранилище.
+            | Storage | StreamCache | KaraokeCache
             // Система: greeting name, updates, diagnostics, autostart, data saver, performance preset, notifications, library folder & trash.
-            | UserName | AppUpdates | Storage | DiagnosticLogs | Autostart | AutostartHidden | LowBandwidth | DownloadToasts | LibraryDir | Trash | Preset(_) => Level::Simple,
+            | UserName | AppUpdates | DiagnosticLogs | Autostart | AutostartHidden | LowBandwidth | DownloadToasts | LibraryDir | Trash | Preset(_) => Level::Simple,
             LyricsUi | LyricsGpu | LyricsModelsAuto | MusicBrainz | AcoustId
             | BackgroundCountsLess | ProfilesSplit | GraphServices | GraphOpenData | GraphPersonal | LibraryAsTaste
             | DislikeInRecs | DemoProfile => Level::Dev,

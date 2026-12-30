@@ -4,7 +4,10 @@
 //! its copies of the library come along; the ring holder also what each
 //! device is to store, and any device whose copies the owner paused there.
 
-use nikgob_view::{ApiActor, MeshCopy, MeshKind, MeshPlaying, MeshProfile, MeshScope, MeshStorage, MeshTransfer, PlaylistId, Status, SyncedGuestToken, TrackRow, ViewState};
+use nikgob_view::{
+    ApiActor, MeshCopy, MeshKind, MeshPeerUpdate, MeshPlaying, MeshProfile, MeshScope, MeshStorage,
+    MeshTransfer, PlaylistId, Status, SyncedGuestToken, TrackRow, ViewState,
+};
 use serde::{Deserialize, Serialize};
 
 fn is_false(b: &bool) -> bool {
@@ -16,6 +19,9 @@ pub struct Presence {
     pub name: String,
     pub kind: MeshKind,
     pub version: String,
+    /// Remote self-update capability and status of this device (absent on older builds).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub update: Option<MeshPeerUpdate>,
     /// Accepts key requests, graceful disconnects and unknown control frames.
     #[serde(default, skip_serializing_if = "is_false")]
     pub ctl_ext: bool,
@@ -185,6 +191,7 @@ pub fn of_view(st: &ViewState, name: &str, kind: MeshKind, version: &str, now_ms
         name: name.to_owned(),
         kind,
         version: version.to_owned(),
+        update: Some(st.update.peer_update()),
         ctl_ext: true,
         leaving: false,
         storage,
@@ -230,6 +237,7 @@ pub fn differs(old: &Presence, new: &Presence) -> bool {
         return true;
     }
     if old.ctl_ext != new.ctl_ext
+        || old.update != new.update
         || old.leaving != new.leaving
         || old.holder != new.holder
         || old.assign != new.assign
@@ -260,6 +268,38 @@ pub fn differs(old: &Presence, new: &Presence) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn update_presence_is_optional_and_forward_compatible() {
+        use nikgob_view::MeshPeerUpdateStatus as State;
+
+        assert!(serde_json::to_value(Presence::default()).unwrap().get("update").is_none());
+        let legacy = serde_json::json!({"name":"Pi", "kind":MeshKind::Pi, "version":"0.2.4"});
+        let old: Presence = serde_json::from_value(legacy.clone()).unwrap();
+        assert_eq!(old.update, None);
+        let mut current = of_view(&ViewState::default(), "Pi", MeshKind::Pi, "0.2.9", 0);
+        assert_eq!(current.update, Some(MeshPeerUpdate::default()));
+        for status in [
+            State::Idle, State::Checking, State::UpToDate,
+            State::Available { version: "1".into() },
+            State::Downloading { version: "1".into(), percent: None },
+            State::Downloading { version: "1".into(), percent: Some(50) },
+            State::Deferred { version: "1".into() },
+            State::Installing { version: "1".into() },
+            State::Error { message: "failed".into() },
+        ] {
+            let previous = current.clone();
+            current.update = Some(MeshPeerUpdate { can_update: true, auto_update: true, status });
+            assert!(differs(&previous, &current));
+            let decoded: Presence = serde_json::from_value(serde_json::to_value(&current).unwrap()).unwrap();
+            assert_eq!(decoded, current);
+            assert!(!differs(&decoded, &current));
+        }
+        let mut future = legacy;
+        future["update"] = serde_json::json!({"status":{"state":"verifying"}});
+        let decoded: Presence = serde_json::from_value(future).unwrap();
+        assert_eq!(decoded.update.unwrap().status, State::Unknown);
+    }
 
     #[test]
     fn control_capabilities_are_optional_and_changes_are_published() {

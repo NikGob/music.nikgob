@@ -69,6 +69,12 @@ pub fn set_touch_mode(ctx: &egui::Context, touch: bool) {
     ctx.data_mut(|d| d.insert_temp(egui::Id::new("md3e-touch-mode"), touch));
 }
 
+/// Touch input, independent of transient hover suppression while scrolling.
+pub fn is_touch_mode(ctx: &egui::Context) -> bool {
+    ctx.data(|d| d.get_temp::<bool>(egui::Id::new("md3e-touch-mode")))
+        .unwrap_or_else(|| is_phone(ctx))
+}
+
 #[derive(Clone, Copy, Debug)]
 struct ScrollHoverState {
     suppressed_until: f64,
@@ -121,10 +127,7 @@ pub fn is_scroll_hover_suppressed(ctx: &egui::Context) -> bool {
 /// Returns true when pointer-hover effects and hover-only animations should be
 /// suppressed (touch screens, or actively scrolling on desktop).
 pub fn suppress_hover(ctx: &egui::Context) -> bool {
-    let touch = ctx
-        .data(|d| d.get_temp::<bool>(egui::Id::new("md3e-touch-mode")))
-        .unwrap_or_else(|| is_phone(ctx));
-    touch || is_scroll_hover_suppressed(ctx)
+    is_touch_mode(ctx) || is_scroll_hover_suppressed(ctx)
 }
 
 /// Marks whether a horizontal shelf or swipe gesture owns the active touch drag,
@@ -143,6 +146,17 @@ pub fn set_horizontal_drag(ctx: &egui::Context, active: bool) {
 /// Returns true while a horizontal shelf or swipe owns the active pointer drag.
 pub fn is_horizontal_drag(ctx: &egui::Context) -> bool {
     ctx.data(|d| d.get_temp::<bool>(egui::Id::new("md3e-horiz-drag"))).unwrap_or(false)
+}
+
+/// Suppress card actions through the pass in which a shelf swipe ended.
+pub fn set_card_click_suppressed(ctx: &egui::Context) {
+    let pass = ctx.cumulative_pass_nr();
+    ctx.data_mut(|d| d.insert_temp(egui::Id::new("md3e-card-swipe"), pass));
+}
+
+pub fn is_card_click_suppressed(ctx: &egui::Context) -> bool {
+    is_horizontal_drag(ctx)
+        || ctx.data(|d| d.get_temp::<u64>(egui::Id::new("md3e-card-swipe"))) == Some(ctx.cumulative_pass_nr())
 }
 
 /// Returns the dominant axis claimed by the current pointer drag, if locked.
@@ -228,18 +242,29 @@ pub fn update_drag_axis(ctx: &egui::Context, threshold: f32) -> DragAxis {
         return current;
     }
     if let (Some(o), Some(p)) = (origin, pos) {
-        let dx = (p.x - o.x).abs();
-        let dy = (p.y - o.y).abs();
-        if dx >= threshold && dx > dy * 1.15 {
-            set_drag_axis(ctx, DragAxis::Horizontal);
-            return DragAxis::Horizontal;
+        let threshold = if is_phone(ctx) { threshold.max(8.0) } else { threshold };
+        let axis = drag_direction(p - o, threshold);
+        if axis != DragAxis::Undecided {
+            set_drag_axis(ctx, axis);
         }
-        if dy >= threshold && dy >= dx * 0.87 {
-            set_drag_axis(ctx, DragAxis::Vertical);
-            return DragAxis::Vertical;
-        }
+        return axis;
     }
     DragAxis::Undecided
+}
+
+fn drag_direction(delta: egui::Vec2, threshold: f32) -> DragAxis {
+    let (dx, dy) = (delta.x.abs(), delta.y.abs());
+    if dx.max(dy) < threshold {
+        DragAxis::Undecided
+    } else if dx >= threshold && dx > dy * 1.05 {
+        DragAxis::Horizontal
+    } else if dy >= threshold && dy > dx * 1.05 {
+        DragAxis::Vertical
+    } else if dx.hypot(dy) >= threshold * 1.35 {
+        if dx >= dy { DragAxis::Horizontal } else { DragAxis::Vertical }
+    } else {
+        DragAxis::Undecided
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -255,8 +280,10 @@ struct PhoneFling {
     vel: f32,
     /// Smoothed touch velocity recorded during the active drag (dp/s).
     drag_vel: f32,
+    has_vel: bool,
     /// Velocity carried from an interrupted same-direction fling for consecutive flick boost.
     carry_vel: f32,
+    origin: Option<egui::Pos2>,
     last_pos: Option<f32>,
     last_t: f64,
     last_target: Option<f32>,
@@ -265,6 +292,27 @@ struct PhoneFling {
     active: bool,
     /// True once this scroll area's offset actually changed during the drag.
     moved: bool,
+}
+
+impl PhoneFling {
+    fn sample(&mut self, pos: f32, now: f64) {
+        let dt = (now - self.last_t) as f32;
+        if dt > 0.09 {
+            self.drag_vel = 0.0;
+            self.has_vel = false;
+            self.carry_vel = 0.0;
+        }
+        if let Some(prev) = self.last_pos {
+            if dt <= 1e-4 || (pos - prev).abs() <= 0.25 {
+                return;
+            }
+            let inst_v = (prev - pos) / dt;
+            self.drag_vel = if !self.has_vel || dt > 0.08 { inst_v } else { self.drag_vel * 0.35 + inst_v * 0.65 };
+            self.has_vel = true;
+        }
+        self.last_pos = Some(pos);
+        self.last_t = now;
+    }
 }
 
 /// Kills the momentum of the scroll area whose state lives at `scroll_id`:
@@ -306,7 +354,7 @@ fn locked_scroll_area(
 ) -> egui::ScrollArea {
     use egui::containers::scroll_area::{ScrollBarVisibility, ScrollSource, State as ScrollState};
     let ctx = ui.ctx();
-    let allow_drag = allow_drag && !is_scroll_blocked(ctx);
+    let allow_drag = allow_drag && !is_scroll_blocked(ctx) && !is_control_drag(ctx);
     let scroll_id = ui.make_persistent_id(egui::IdSalt::new(&id));
     let lock_key = scroll_id.with("axis-lock");
     let (pressed, down) = ctx.input(|i| (i.pointer.primary_pressed(), i.pointer.primary_down()));
@@ -363,7 +411,9 @@ fn locked_scroll_area(
             pf = PhoneFling {
                 vel: 0.0,
                 drag_vel: 0.0,
+                has_vel: false,
                 carry_vel: carry,
+                origin: press_pt,
                 last_pos: if in_rect { pos_axis } else { None },
                 last_t: now,
                 last_target: None,
@@ -407,6 +457,7 @@ fn locked_scroll_area(
         if phone_fling {
             if !pf.active || !allow_drag || blocked || axis == other_axis {
                 pf.drag_vel = 0.0;
+                pf.has_vel = false;
                 pf.carry_vel = 0.0;
                 pf.last_pos = pos_axis;
                 pf.last_t = now;
@@ -415,26 +466,13 @@ fn locked_scroll_area(
                     pf.moved = true;
                 }
                 if let Some(p) = pos_axis {
-                    if let Some(prev_p) = pf.last_pos {
-                        let step_dt = (now - pf.last_t) as f32;
-                        let dp = p - prev_p;
-                        if step_dt > 1e-4 && dp.abs() > 0.25 {
-                            let inst_v = -dp / step_dt;
-                            pf.drag_vel = if step_dt > 0.08 { inst_v } else { pf.drag_vel * 0.35 + inst_v * 0.65 };
-                            pf.last_pos = Some(p);
-                            pf.last_t = now;
-                        } else if step_dt > 0.09 {
-                            pf.drag_vel = 0.0;
-                            pf.carry_vel = 0.0;
-                        }
-                    } else {
-                        pf.last_pos = Some(p);
-                        pf.last_t = now;
-                    }
+                    pf.sample(p, now);
                 }
             }
         }
-        if !allow_drag || blocked || axis == other_axis {
+        // egui can start dragging a few dp before the phone's touch slop.
+        let below_slop = phone_fling && axis == DragAxis::Undecided && !pressed;
+        if !allow_drag || blocked || axis == other_axis || below_slop {
             (ScrollSource::MOUSE_WHEEL, Some(st.anchor))
         } else if axis == DragAxis::Undecided {
             // Keep drag armed on press while freezing visual scroll until the
@@ -448,28 +486,38 @@ fn locked_scroll_area(
             (ScrollSource::ALL, None)
         }
     } else if let Some(st) = lock.take() {
-        if st.was_blocked || st.last_axis != my_axis {
+        // A quick flick can clear the global axis before its only move is seen.
+        let lift_flick = pf.active && st.last_axis == DragAxis::Undecided
+            && ctx.drag_stopped_id() == Some(scroll_id.with("area"))
+            && pf.origin.zip(press_pt).is_some_and(|(o, p)| drag_direction(p - o, 8.0) == my_axis);
+        if !allow_drag || st.was_blocked || (st.last_axis != my_axis && !lift_flick) {
             // The press never dragged this list (it was blocked, or the
             // swipe moved on another axis): no fling, and the list stands
             // at the one anchor it was pinned to.
             halt_scroll_momentum(ctx, scroll_id);
-            pf.coasting = false;
-            pf.vel = 0.0;
+            pf = PhoneFling::default();
             (ScrollSource::MOUSE_WHEEL, Some(st.anchor))
         } else if phone_fling {
             // Replace egui's sluggish desktop linear friction with responsive
             // native-style exponential touch momentum + consecutive flick boost.
             halt_scroll_momentum(ctx, scroll_id);
-            let moved = pf.moved || (current_offset - st.anchor).abs() > 1.5;
+            if pf.active && let Some(p) = pos_axis {
+                pf.sample(p, now);
+            }
+            let moved = lift_flick || pf.moved || (current_offset - st.anchor).abs() > 1.5;
             let still = now - pf.last_t > 0.09;
             if pf.active && moved && !still && pf.drag_vel.abs() > 140.0 {
-                let boost = 1.35 + (pf.drag_vel.abs() / 2200.0).min(0.75);
+                let (boost, limit) = if vertical {
+                    (1.35 + (pf.drag_vel.abs() / 2200.0).min(0.75), 12_000.0)
+                } else {
+                    (1.05 + (pf.drag_vel.abs() / 3200.0).min(0.30), 6_000.0)
+                };
                 let carry = if pf.carry_vel.signum() == pf.drag_vel.signum() && pf.carry_vel.abs() > 150.0 {
                     pf.carry_vel * 0.45
                 } else {
                     0.0
                 };
-                pf.vel = (pf.drag_vel * boost + carry).clamp(-12_000.0, 12_000.0);
+                pf.vel = (pf.drag_vel * boost + carry).clamp(-limit, limit);
                 pf.coasting = true;
                 pf.last_target = None;
             } else {
@@ -477,6 +525,7 @@ fn locked_scroll_area(
                 pf.coasting = false;
             }
             pf.drag_vel = 0.0;
+            pf.has_vel = false;
             pf.carry_vel = 0.0;
             pf.active = false;
             pf.moved = false;
@@ -488,6 +537,9 @@ fn locked_scroll_area(
         (if allow_drag { ScrollSource::ALL } else { ScrollSource::MOUSE_WHEEL }, None)
     };
 
+    if !allow_drag && !down {
+        pf = PhoneFling::default();
+    }
     if phone_fling && !down && pf.coasting && pin_offset.is_none() {
         // If ScrollArea clamped our previous coast target against top/bottom, stop cleanly.
         if let Some(prev_target) = pf.last_target
@@ -500,7 +552,8 @@ fn locked_scroll_area(
         } else {
             let step = pf.vel * dt;
             let next = (current_offset + step).max(0.0);
-            pf.vel *= (-2.5 * dt).exp();
+            let friction = if vertical { 2.5 } else { 3.8 };
+            pf.vel *= (-friction * dt).exp();
             if pf.vel.abs() < 25.0 || (next <= 0.0 && pf.vel < 0.0) {
                 pf.coasting = false;
                 pf.vel = 0.0;
@@ -656,6 +709,49 @@ pub fn scroll_speed_dp_s(ctx: &egui::Context) -> f32 {
 }
 
 #[cfg(test)]
+pub(crate) mod touch_test {
+    use egui::{Context, Event, Modifiers, PointerButton, Pos2, RawInput, Rect, Ui, vec2};
+
+    pub fn context() -> Context {
+        let ctx = Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        crate::typography::install_fonts(&mut fonts);
+        ctx.set_fonts(fonts);
+        crate::icons::install(&ctx);
+        crate::Theme::default().install(&ctx);
+        crate::set_phone(&ctx, true);
+        crate::set_touch_mode(&ctx, true);
+        ctx
+    }
+
+    pub fn button(pos: Pos2, pressed: bool) -> Vec<Event> {
+        let mut events = vec![
+            Event::PointerMoved(pos),
+            Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE },
+        ];
+        if !pressed {
+            events.push(Event::PointerGone);
+        }
+        events
+    }
+
+    pub fn frame<R>(ctx: &Context, events: Vec<Event>, mut show: impl FnMut(&mut Ui) -> R) -> R {
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(392.0, 852.0))),
+            time: Some(ctx.input(|i| i.time) + 0.02),
+            events,
+            ..Default::default()
+        };
+        let mut result = None;
+        let _ = ctx.run_ui(input, |ui| {
+            crate::update_drag_axis(ui.ctx(), 6.0);
+            result = Some(show(ui));
+        });
+        result.unwrap()
+    }
+}
+
+#[cfg(test)]
 mod drag_axis_tests {
     use super::*;
     use egui::{Event, Modifiers, PointerButton, Pos2, RawInput, Rect, pos2, vec2};
@@ -678,6 +774,61 @@ mod drag_axis_tests {
 
     fn release(pos: Pos2) -> Vec<Event> {
         vec![Event::PointerButton { pos, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE }]
+    }
+
+    #[test]
+    fn phone_waits_for_slop_then_chooses_the_larger_axis() {
+        let ctx = egui::Context::default();
+        set_phone(&ctx, true);
+        let start = pos2(100.0, 200.0);
+        for (delta, axis) in [
+            (vec2(9.0, 8.0), DragAxis::Horizontal),
+            (vec2(8.0, 9.0), DragAxis::Vertical),
+            (vec2(8.0, 8.0), DragAxis::Horizontal),
+        ] {
+            run_pointer(&ctx, press(start));
+            assert_eq!(run_pointer(&ctx, vec![Event::PointerMoved(start + vec2(7.5, 7.5))]), DragAxis::Undecided);
+            assert_eq!(run_pointer(&ctx, vec![Event::PointerMoved(start + delta)]), axis);
+            assert_eq!(run_pointer(&ctx, touch_test::button(start + delta, false)), DragAxis::Undecided);
+        }
+    }
+
+    #[test]
+    fn a_control_claim_pins_the_page_without_a_release_fling() {
+        let ctx = touch_test::context();
+        let step = |events, claim| touch_test::frame(&ctx, events, |ui| {
+            if claim {
+                set_control_drag(ui.ctx());
+            }
+            vertical_scroll(ui, "page", false, true).show(ui, |ui| ui.add_space(2400.0)).state.offset.y
+        });
+        step(vec![], false);
+        step(vec![], false);
+        step(press(pos2(150.0, 500.0)), false);
+        assert_eq!(step(vec![Event::PointerMoved(pos2(150.0, 420.0))], true), 0.0);
+        assert_eq!(step(vec![Event::PointerMoved(pos2(150.0, 320.0))], true), 0.0);
+        assert_eq!(step(touch_test::button(pos2(150.0, 280.0), false), false), 0.0);
+        assert_eq!(step(vec![], false), 0.0);
+    }
+
+    #[test]
+    fn chip_fling_uses_the_whole_first_sample_and_the_lift_delta() {
+        let ctx = touch_test::context();
+        let step = |events| touch_test::frame(&ctx, events, |ui| {
+            let so = horizontal_scroll(ui, "chips").show(ui, |ui| {
+                let _ = ui.allocate_exact_size(vec2(3000.0, 48.0), egui::Sense::hover());
+            });
+            ctx.data(|d| d.get_temp::<PhoneFling>(so.id.with("phone-fling"))).unwrap()
+        });
+        step(vec![]);
+        step(vec![]);
+        step(press(pos2(300.0, 24.0)));
+        let first = step(vec![Event::PointerMoved(pos2(280.0, 24.0))]);
+        assert!(first.has_vel && (first.drag_vel - 1000.0).abs() < 0.1);
+        let lift = step(touch_test::button(pos2(240.0, 24.0), false));
+        assert!(lift.coasting && (1800.0..2250.0).contains(&lift.vel), "{lift:?}");
+        let next = step(vec![]);
+        assert!(next.vel > 0.0 && next.vel < lift.vel);
     }
 
     #[test]

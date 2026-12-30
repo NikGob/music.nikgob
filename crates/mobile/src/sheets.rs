@@ -284,29 +284,38 @@ impl SleepSheet {
         let ctx = ui.ctx().clone();
         let theme = Theme::get(&ctx);
         let s = theme.scheme;
-        let (rect, resp) = ui.allocate_exact_size(vec2(width, 48.0), Sense::click_and_drag());
+        let touch = nikgob_md3e::is_touch_mode(&ctx);
+        let size = vec2(width, 48.0);
+        let (rect, resp) = if touch {
+            let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+            (rect, ui.interact(rect, id, Sense::click()))
+        } else {
+            ui.allocate_exact_size(size, Sense::click_and_drag())
+        };
         let pad = 8.0;
         let track_l = rect.left() + pad;
         let track_r = rect.right() - pad;
         let track_w = (track_r - track_l).max(1.0);
         let cy = rect.center().y;
 
-        let active_press = resp.drag_started()
-            || resp.dragged()
-            || resp.clicked()
-            || (resp.is_pointer_button_down_on() && ctx.input(|i| i.pointer.primary_pressed()));
-        if active_press
-            && let Some(pos) = ctx.input(|i| i.pointer.interact_pos().or(i.pointer.latest_pos()))
-        {
+        let pos = if touch {
+            let (live, commit) = nikgob_md3e::components::slider::scroll_slider_touch(ui, id, rect, vec2(12.0, 4.0));
+            self.dragging = live.is_some();
+            live.or(commit)
+        } else {
+            self.dragging = resp.dragged() || resp.is_pointer_button_down_on();
+            if self.dragging {
+                nikgob_md3e::set_control_drag(&ctx);
+            }
+            let active = resp.drag_started() || resp.dragged() || resp.clicked()
+                || (resp.is_pointer_button_down_on() && ctx.input(|i| i.pointer.primary_pressed()));
+            ctx.input(|i| i.pointer.interact_pos().or(i.pointer.latest_pos())).filter(|_| active)
+        };
+        if let Some(pos) = pos {
             let f = ((pos.x - track_l) / track_w).clamp(0.0, 1.0);
             let idx = (f * (SLEEP_TICKS - 1) as f32).round().clamp(0.0, (SLEEP_TICKS - 1) as f32) as u16;
             self.minutes = SLEEP_MIN + idx * SLEEP_STEP;
         }
-        self.dragging = resp.dragged() || resp.is_pointer_button_down_on();
-        if self.dragging {
-            nikgob_md3e::set_control_drag(&ctx);
-        }
-
         let target_f = f32::from(self.minutes.saturating_sub(SLEEP_MIN)) / f32::from(SLEEP_MAX - SLEEP_MIN);
         let frac = if self.dragging {
             anim::snap_f32(&ctx, id.with("f"), target_f);
@@ -375,6 +384,44 @@ fn dialog_pill(ui: &mut Ui, rect: Rect, id: Id, label: &str, selected: bool, ena
     let g = text::line(ui, label, st, ink.gamma_multiply(alpha), (rect.width() - 20.0).max(16.0));
     ui.painter().galley(pos2(rect.center().x - g.size().x * 0.5, rect.center().y - g.size().y * 0.5), g, ink.gamma_multiply(alpha));
     enabled && resp.clicked()
+}
+
+#[cfg(test)]
+#[test]
+fn sleep_slider_adjusts_sideways_and_yields_a_downward_swipe_to_the_sheet() {
+    use crate::gesture::touch_test::{button, context, frame};
+    use egui::Event::PointerMoved;
+
+    let ctx = context();
+    let mut state = ViewState::default();
+    state.prefs.sleep_default_mins = 30;
+    let mut sheet = SleepSheet::default();
+    sheet.open();
+    let mut step = |events| frame(&ctx, events, |ui| {
+        let mut out = vec![];
+        sheet.show(ui.ctx(), &state, &mut out);
+        assert!(out.is_empty());
+        (sheet.minutes, sheet.dragging, nikgob_md3e::is_control_drag(ui.ctx()), sheet.is_open())
+    });
+    for _ in 0..40 {
+        step(vec![]);
+    }
+    let slider = Id::new("phone-sleep-sheet").with("slider");
+    let rect = ctx.read_response(slider).unwrap().rect;
+    let start = rect.center();
+    assert_eq!(step(button(start, true)), (30, false, false, true));
+    let end = rect.right_center() - vec2(8.0, 0.0);
+    assert_eq!(step(vec![PointerMoved(end)]), (120, true, true, true));
+    assert_eq!(step(button(end, false)).0, 120);
+    step(vec![]);
+    step(vec![]);
+    assert_eq!(step(button(start, true)).0, 120);
+    let down = start + vec2(3.0, 148.0);
+    let (minutes, dragging, _, _) = step(vec![PointerMoved(down)]);
+    assert_eq!((minutes, dragging), (120, false));
+    let (minutes, _, _, open) = step(button(down, false));
+    assert_eq!(minutes, 120);
+    assert!(!open);
 }
 
 fn action_button(ui: &mut Ui, rect: Rect, id: Id, label: &str, fill: Color32, ink: Color32, enabled: bool) -> bool {

@@ -11,6 +11,8 @@ pub struct StorageStrings {
     pub calc_failed: &'static str,
     pub recalculate_tooltip: &'static str,
     pub clear_cache_btn: &'static str,
+    pub action_clear: &'static str,
+    pub action_optimize: &'static str,
     pub clearing_cache: &'static str,
     pub cache_is_clear: &'static str,
     pub nothing_to_clear: &'static str,
@@ -22,6 +24,10 @@ pub struct StorageStrings {
 
     // Segmented bar legend
     pub seg_music: &'static str,
+    pub seg_streams: &'static str,
+    pub seg_karaoke: &'static str,
+    pub seg_covers: &'static str,
+    pub seg_temp: &'static str,
     pub seg_models: &'static str,
     pub seg_db_logs: &'static str,
     pub seg_cache: &'static str,
@@ -55,8 +61,10 @@ pub struct StorageStrings {
     pub db_optimize_short: &'static str,
     pub db_no_opt_needed: &'static str,
     pub db_old_logs_hint: &'static str,
+    pub db_reclaim_detail: &'static str,
     pub temp_sub: &'static str,
     pub empty: &'static str,
+    pub used_prefix: &'static str,
 
     // Action tooltips / accessible names
     pub tip_clear_streams: &'static str,
@@ -68,12 +76,16 @@ pub struct StorageStrings {
     pub tip_open_streams_in_storage: &'static str,
     pub tip_open_karaoke_in_storage: &'static str,
 
-    // Cache limits group (Android) + corrected stream limit hint
+    // Cache limits and library folders
     pub group_cache_limits: &'static str,
     pub limit_streams: &'static str,
     pub limit_streams_shared: &'static str,
     pub limit_karaoke: &'static str,
     pub group_flac: &'static str,
+    pub group_folders: &'static str,
+    pub folders_hint: &'static str,
+    pub open_in_system: &'static str,
+    pub open_in_storage: &'static str,
 
     // Toasts
     pub toast_freed_prefix: &'static str,
@@ -97,6 +109,8 @@ const RU: StorageStrings = StorageStrings {
     calc_failed: "Не удалось подсчитать размер",
     recalculate_tooltip: "Пересчитать размер",
     clear_cache_btn: "Очистить кэш",
+    action_clear: "Очистить",
+    action_optimize: "Оптимизировать",
     clearing_cache: "Очищаем кэш",
     cache_is_clear: "Кэш чист",
     nothing_to_clear: "Нечего очищать",
@@ -107,6 +121,10 @@ const RU: StorageStrings = StorageStrings {
     free_only: "свободно",
 
     seg_music: "Музыка",
+    seg_streams: "Стримы",
+    seg_karaoke: "Караоке",
+    seg_covers: "Обложки",
+    seg_temp: "Временные файлы",
     seg_models: "Модели",
     seg_db_logs: "База и логи",
     seg_cache: "Кэш",
@@ -138,8 +156,10 @@ const RU: StorageStrings = StorageStrings {
     db_optimize_short: "Оптимизация",
     db_no_opt_needed: "Оптимизация не требуется",
     db_old_logs_hint: "Старые логи и сжатие базы",
+    db_reclaim_detail: "старые логи и пустые страницы базы",
     temp_sub: "Остатки загрузок",
     empty: "Пусто",
+    used_prefix: "Занято",
 
     tip_clear_streams: "Очистить кэш стримов",
     tip_clear_karaoke: "Очистить кэш караоке",
@@ -155,6 +175,10 @@ const RU: StorageStrings = StorageStrings {
     limit_streams_shared: "Общий лимит для всех сервисов",
     limit_karaoke: "Караоке",
     group_flac: "Файлы FLAC",
+    group_folders: "Папки библиотеки",
+    folders_hint: "Открыть папки или перенести архив FLAC можно в разделе «Система».",
+    open_in_system: "Открыть в «Системе»",
+    open_in_storage: "Открыть в «Хранилище»",
 
     toast_freed_prefix: "Освобождено",
     toast_cleared: "Кэш очищен",
@@ -176,6 +200,8 @@ const EN: StorageStrings = StorageStrings {
     calc_failed: "Couldn't calculate storage usage",
     recalculate_tooltip: "Recalculate storage usage",
     clear_cache_btn: "Clear cache",
+    action_clear: "Clear",
+    action_optimize: "Optimize",
     clearing_cache: "Clearing cache",
     cache_is_clear: "Cache is clear",
     nothing_to_clear: "Nothing to clear",
@@ -186,6 +212,10 @@ const EN: StorageStrings = StorageStrings {
     free_only: "free",
 
     seg_music: "Music",
+    seg_streams: "Streams",
+    seg_karaoke: "Karaoke",
+    seg_covers: "Covers",
+    seg_temp: "Temporary files",
     seg_models: "Models",
     seg_db_logs: "Database & logs",
     seg_cache: "Cache",
@@ -217,8 +247,10 @@ const EN: StorageStrings = StorageStrings {
     db_optimize_short: "Free up",
     db_no_opt_needed: "No optimization needed",
     db_old_logs_hint: "Old logs and unused space",
+    db_reclaim_detail: "old logs and unused DB pages",
     temp_sub: "Leftover downloads",
     empty: "Empty",
+    used_prefix: "Used",
 
     tip_clear_streams: "Clear stream cache",
     tip_clear_karaoke: "Clear karaoke cache",
@@ -234,6 +266,10 @@ const EN: StorageStrings = StorageStrings {
     limit_streams_shared: "Shared across services",
     limit_karaoke: "Karaoke",
     group_flac: "FLAC files",
+    group_folders: "Library folders",
+    folders_hint: "Open folders or move the FLAC archive in System.",
+    open_in_system: "Open in System",
+    open_in_storage: "Open in Storage",
 
     toast_freed_prefix: "Freed",
     toast_cleared: "Cache cleared",
@@ -277,6 +313,15 @@ pub fn fmt_to_clear_in(loc: Locale, size: &str) -> String {
     }
 }
 
+/// Explains the space recovered by database and log maintenance.
+pub fn fmt_db_reclaim_in(loc: Locale, size: &str) -> String {
+    let detail = storage_in(loc).db_reclaim_detail;
+    match loc {
+        Locale::Ru => format!("можно освободить {size} ({detail})"),
+        Locale::En => format!("{size} reclaimable ({detail})"),
+    }
+}
+
 /// Formats `сохранено 40 МБ` / `40 MB saved`.
 pub fn fmt_saved_in(loc: Locale, size: &str) -> String {
     let s = storage_in(loc);
@@ -315,6 +360,37 @@ pub fn fmt_freed_toast_in(loc: Locale, freed_size: Option<&str>, partial: bool) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn storage_actions_navigation_and_reclaim_details_are_localized() {
+        for (loc, clear, optimize, segments, folders, system, storage) in [
+            (
+                Locale::Ru, "Очистить", "Оптимизировать",
+                ["Стримы", "Караоке", "Обложки", "Временные файлы"],
+                "Папки библиотеки", "Открыть в «Системе»", "Открыть в «Хранилище»",
+            ),
+            (
+                Locale::En, "Clear", "Optimize",
+                ["Streams", "Karaoke", "Covers", "Temporary files"],
+                "Library folders", "Open in System", "Open in Storage",
+            ),
+        ] {
+            let s = storage_in(loc);
+            assert_eq!((s.action_clear, s.action_optimize), (clear, optimize));
+            assert_eq!([s.seg_streams, s.seg_karaoke, s.seg_covers, s.seg_temp], segments);
+            assert_eq!((s.group_folders, s.open_in_system, s.open_in_storage), (folders, system, storage));
+            assert!(s.folders_hint.contains("FLAC"));
+            assert!(!s.used_prefix.is_empty());
+        }
+        assert_eq!(
+            fmt_db_reclaim_in(Locale::Ru, "8 МБ"),
+            "можно освободить 8 МБ (старые логи и пустые страницы базы)"
+        );
+        assert_eq!(
+            fmt_db_reclaim_in(Locale::En, "8 MB"),
+            "8 MB reclaimable (old logs and unused DB pages)"
+        );
+    }
 
     #[test]
     fn storage_strings_cover_both_locales() {

@@ -172,32 +172,50 @@ pub async fn open(session: &Session, id: &str, premium: Option<bool>) -> Result<
     let loaded_id = SpotifyId::try_from(&item.track_id).unwrap_or(track_id);
 
     // The file and its key are asked for at once (one round trip less
-    // before the first sound).
-    let (file, key) = tokio::join!(
+    // before the first sound), cancelling the file download immediately
+    // if Spotify refuses the audio key instead of waiting out a 10+ s CDN
+    // timeout only to discard the file.
+    let (file, key) = match open_file_and_key(
         AudioFile::open(session, file_id, bytes_per_second),
-        session.audio_key().request(loaded_id, file_id)
-    );
-    let file = file.map_err(|e| failed(network(e)))?;
+        session.audio_key().request(loaded_id, file_id),
+    )
+    .await
+    {
+        Ok(pair) => pair,
+        Err(FileOrKeyError::File(e)) => return Err(failed(network(e))),
+        Err(FileOrKeyError::Key { error: e, file }) => {
+            if let Some(file) = file
+                && let Ok(ctl) = file.get_stream_loader_controller()
+            {
+                ctl.close();
+            }
+            if !is_audio_key_refusal(e.kind) {
+                log::warn!("spotify: audio key request failed for {id}: {e}");
+                return Err(failed(network(e)));
+            }
+            log::warn!("spotify: audio key refused for {id}: {e}");
+            // Spotify refuses keys to free accounts, and lately to some
+            // Premium ones too (librespot #1649). If the plan was not yet
+            // known (Development Mode apps may omit `product` from `/me`),
+            // check the live session briefly before concluding Free so a
+            // Premium account is never falsely signed out.
+            let confirmed_premium = match premium {
+                Some(p) => Some(p),
+                None => crate::session::premium_within(session, Duration::from_secs(1)).await,
+            };
+            return Err(if confirmed_premium == Some(false) {
+                failed(StreamError::PremiumRequired)
+            } else {
+                OpenError { key_refused: true, ..failed(StreamError::Unavailable) }
+            });
+        }
+    };
     let cached = file.is_cached();
     let controller = Closing(
         file.get_stream_loader_controller()
             .map_err(|e| failed(network(e)))?,
     );
     let size = controller.0.len() as u64;
-    let key = match key {
-        Ok(key) => key,
-        Err(e) => {
-            log::warn!("spotify: audio key refused for {id}: {e}");
-            drop(controller);
-            // Spotify refuses keys to free accounts, and lately to some
-            // Premium ones too (librespot #1649).
-            return Err(if premium == Some(true) {
-                OpenError { key_refused: true, ..failed(StreamError::Unavailable) }
-            } else {
-                failed(StreamError::PremiumRequired)
-            });
-        }
-    };
     // The first range is fetched in random-access mode, then streaming
     // mode prefetches ahead of the read position. Keep the semaphore permit
     // and a cancel-close guard in this async frame so aborting or timing out
@@ -258,6 +276,59 @@ async fn playable(session: &Session, item: AudioItem) -> Option<AudioItem> {
         }
     }
     None
+}
+
+/// Which of the concurrent [`AudioFile::open`] / `audio_key().request()`
+/// operations failed first.
+#[derive(Debug, PartialEq, Eq)]
+enum FileOrKeyError<File, E> {
+    File(E),
+    /// Key request failed; carries `Some(file)` if the file had already
+    /// finished opening so the caller can close its stream loader cleanly.
+    Key { error: E, file: Option<File> },
+}
+
+/// Runs encrypted file open and audio key retrieval concurrently, aborting
+/// the file download immediately if the audio key fails and preferring a
+/// ready key failure over a concurrent file error so `key_refused` is never
+/// masked by a CDN timeout.
+async fn open_file_and_key<F, K, File, Key, E>(
+    file_fut: F,
+    key_fut: K,
+) -> Result<(File, Key), FileOrKeyError<File, E>>
+where
+    F: Future<Output = Result<File, E>>,
+    K: Future<Output = Result<Key, E>>,
+{
+    tokio::pin!(file_fut);
+    tokio::pin!(key_fut);
+    tokio::select! {
+        biased;
+        key_res = &mut key_fut => match key_res {
+            Ok(key) => match file_fut.await {
+                Ok(file) => Ok((file, key)),
+                Err(e) => Err(FileOrKeyError::File(e)),
+            },
+            Err(error) => Err(FileOrKeyError::Key { error, file: None }),
+        },
+        file_res = &mut file_fut => match file_res {
+            Ok(file) => match key_fut.await {
+                Ok(key) => Ok((file, key)),
+                Err(error) => Err(FileOrKeyError::Key { error, file: Some(file) }),
+            },
+            Err(e) => Err(FileOrKeyError::File(e)),
+        },
+    }
+}
+
+/// Whether a librespot audio-key error indicates Spotify refused the key
+/// (as opposed to a transient local timeout or cancellation).
+fn is_audio_key_refusal(kind: librespot_core::error::ErrorKind) -> bool {
+    matches!(
+        kind,
+        librespot_core::error::ErrorKind::Unavailable
+            | librespot_core::error::ErrorKind::PermissionDenied
+    )
 }
 
 fn network(e: librespot_core::Error) -> StreamError {
@@ -1310,5 +1381,103 @@ mod tests {
             describe(&StreamError::RateLimited { retry_after: None }),
             "Spotify: rate limited"
         );
+    }
+
+    #[tokio::test]
+    async fn open_file_and_key_cancels_stalled_cdn_when_key_fails() {
+        struct DropFlag(Arc<AtomicBool>);
+        impl Drop for DropFlag {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let file_dropped = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&file_dropped);
+        let (file_started_tx, file_started_rx) = tokio::sync::oneshot::channel::<()>();
+        let res = tokio::time::timeout(
+            Duration::from_secs(2),
+            open_file_and_key(
+                async move {
+                    let _guard = DropFlag(flag);
+                    let _ = file_started_tx.send(());
+                    std::future::pending::<Result<u32, &'static str>>().await
+                },
+                async move {
+                    let _ = file_started_rx.await;
+                    Err::<u32, _>("audio key error")
+                },
+            ),
+        )
+        .await
+        .expect("open_file_and_key stalled instead of cancelling CDN wait");
+
+        assert_eq!(
+            res,
+            Err(FileOrKeyError::Key {
+                error: "audio key error",
+                file: None,
+            })
+        );
+        assert!(file_dropped.load(Ordering::SeqCst), "stalled file future must be dropped immediately");
+    }
+
+    #[tokio::test]
+    async fn open_file_and_key_returns_already_opened_file_on_key_error_and_prefers_key_error() {
+        // File succeeds first, then key fails: file is returned so its loader can be closed.
+        let res = open_file_and_key(
+            async { Ok::<u32, &'static str>(42) },
+            async {
+                tokio::task::yield_now().await;
+                Err::<u32, _>("audio key error")
+            },
+        )
+        .await;
+        assert_eq!(
+            res,
+            Err(FileOrKeyError::Key {
+                error: "audio key error",
+                file: Some(42),
+            })
+        );
+
+        // Both ready with errors simultaneously: key error wins (never masked by CDN error).
+        let both_err = open_file_and_key(
+            async { Err::<u32, _>("cdn timeout") },
+            async { Err::<u32, _>("audio key error") },
+        )
+        .await;
+        assert_eq!(
+            both_err,
+            Err(FileOrKeyError::Key {
+                error: "audio key error",
+                file: None,
+            })
+        );
+
+        // Happy path: both succeed.
+        let ok = open_file_and_key(
+            async { Ok::<u32, &'static str>(7) },
+            async { Ok::<u32, &'static str>(9) },
+        )
+        .await;
+        assert_eq!(ok, Ok((7, 9)));
+
+        // File fails immediately while key hangs: returns File error without waiting.
+        let file_err = open_file_and_key(
+            async { Err::<u32, _>("cdn reset") },
+            std::future::pending::<Result<u32, &'static str>>(),
+        )
+        .await;
+        assert_eq!(file_err, Err(FileOrKeyError::File("cdn reset")));
+    }
+
+    #[test]
+    fn audio_key_refusal_distinguishes_refusals_from_timeouts() {
+        use librespot_core::error::ErrorKind;
+        assert!(is_audio_key_refusal(ErrorKind::Unavailable));
+        assert!(is_audio_key_refusal(ErrorKind::PermissionDenied));
+        assert!(!is_audio_key_refusal(ErrorKind::DeadlineExceeded));
+        assert!(!is_audio_key_refusal(ErrorKind::Cancelled));
     }
 }

@@ -22,8 +22,6 @@ pub(super) fn show(ui: &mut Ui, state: &ViewState, p: &mut Prefs, pages: &mut Pa
 
     updates_group(ui, state, out);
 
-    super::storage::show(ui, state, p, pages, out);
-
     diagnostics_group(ui, state, pages, out);
 
     group(ui, st.g_startup);
@@ -463,6 +461,15 @@ fn load(ui: &mut Ui, state: &ViewState, p: &mut Prefs) {
     rows::switch_with_progress(ui, Id::LyricsWordsAll, &mut p.lyrics_words_all, words, None);
 }
 
+/// The path shown by both the Storage overview and the folder controls.
+pub(super) fn masters_dir(p: &Prefs) -> std::path::PathBuf {
+    if p.masters_dir.as_os_str().is_empty() {
+        p.library_dir.join(".musiclib").join("masters")
+    } else {
+        p.masters_dir.clone()
+    }
+}
+
 /// «Библиотека»: the folders (the path is the row's value) with «Открыть»,
 /// the FLAC archive's move, the Trash, the export.
 fn library(ui: &mut Ui, p: &mut Prefs, out: &mut Vec<Command>) {
@@ -474,7 +481,7 @@ fn library(ui: &mut Ui, p: &mut Prefs, out: &mut Vec<Command>) {
             let _ = rows::open_folder(&p.library_dir);
         }
     });
-    let masters_dir = if p.masters_dir.as_os_str().is_empty() { p.library_dir.join(".musiclib").join("masters") } else { p.masters_dir.clone() };
+    let masters_dir = masters_dir(p);
     let masters = masters_dir.display().to_string();
     row_note(ui, Id::MastersDir, Some(Note::Value(&masters)), |ui| {
         ui.spacing_mut().item_spacing.x = 8.0;
@@ -546,7 +553,7 @@ mod tests {
         };
 
         let simple = run(false, 0.1);
-        for id in [Id::UserName, Id::AppUpdates, Id::Storage, Id::DiagnosticLogs, Id::LowBandwidth] {
+        for id in [Id::UserName, Id::AppUpdates, Id::DiagnosticLogs, Id::LowBandwidth, Id::LibraryDir] {
             assert!(simple.contains(&id), "Simple missing {id:?}: {simple:?}");
         }
         for id in [Id::NetBgPreviews, Id::FirstRun, Id::ApiEnabled] {
@@ -554,10 +561,12 @@ mod tests {
         }
 
         let deep = run(true, 0.2);
+        assert!(!simple.contains(&Id::Storage) && !deep.contains(&Id::Storage));
         for id in [
             Id::UserName,
             Id::AppUpdates,
-            Id::Storage,
+            Id::LibraryDir,
+            Id::MastersDir,
             Id::DiagnosticLogs,
             Id::FirstRun,
             Id::LowBandwidth,

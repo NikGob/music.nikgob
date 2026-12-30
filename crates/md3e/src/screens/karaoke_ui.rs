@@ -707,7 +707,9 @@ pub fn vocal_slider(
 ) -> f32 {
     let ctx = ui.ctx().clone();
     let theme = Theme::get(&ctx);
-    let response = ui.interact(rect, id, Sense::click_and_drag());
+    let touch = crate::is_touch_mode(&ctx);
+    let sense = if touch { Sense::click() } else { Sense::click_and_drag() };
+    let response = ui.interact(rect, id, sense);
     if !crate::suppress_hover(&ctx) && (response.hovered() || response.dragged()) {
         ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
     }
@@ -741,29 +743,31 @@ pub fn vocal_slider(
     let prev_latched = ctx
         .data(|d| d.get_temp::<Option<f32>>(latched_id))
         .flatten();
-    let active_drag = !ignored && (response.dragged() || response.is_pointer_button_down_on());
+    let (live, commit) = if touch {
+        crate::components::slider::scroll_slider_touch(ui, id, rect, vec2(12.0, 4.0))
+    } else {
+        let active = !ignored && (response.dragged() || response.is_pointer_button_down_on());
+        if active {
+            crate::set_control_drag(&ctx);
+        }
+        let released = !ignored && !was_ignored && (response.drag_stopped() || response.clicked());
+        let pos = response.interact_pointer_pos();
+        (pos.filter(|_| active), pos.filter(|_| released))
+    };
 
     let mut dragging_val = None;
     let mut committed_val = None;
-    if active_drag && let Some(p) = response.interact_pointer_pos() {
+    if let Some(p) = live {
         let (snapped, next_latched) = snap_vocal_with_hysteresis(to_raw(p), true, prev_latched);
         ctx.data_mut(|d| d.insert_temp(latched_id, next_latched));
         dragging_val = Some(snapped);
     }
-    if active_drag {
-        crate::set_control_drag(&ctx);
-    }
-    let released = response.drag_stopped() || response.clicked();
-    if released
-        && !ignored
-        && !was_ignored
-        && let Some(p) = response.interact_pointer_pos()
-    {
+    if let Some(p) = commit {
         let (snapped, _) =
-            snap_vocal_with_hysteresis(to_raw(p), response.drag_stopped(), prev_latched);
+            snap_vocal_with_hysteresis(to_raw(p), response.drag_stopped() || (touch && prev_latched.is_some()), prev_latched);
         committed_val = Some(snapped);
     }
-    if !active_drag {
+    if live.is_none() {
         ctx.data_mut(|d| d.remove::<Option<f32>>(latched_id));
     }
 
@@ -2500,6 +2504,34 @@ mod tests {
         crate::icons::install(&ctx);
         Theme::default().with_reduced_motion(true).install(&ctx);
         ctx
+    }
+
+    #[test]
+    fn vocal_touch_preserves_the_sheet_hit_and_yields_vertical_motion() {
+        use crate::touch_test::{button, context, frame};
+
+        let ctx = context();
+        let rect = Rect::from_min_size(pos2(32.0, 220.0), vec2(320.0, 48.0));
+        let id = Id::new("vocal-touch");
+        let step = |events| frame(&ctx, events, |ui| {
+            let mut out = Vec::new();
+            vocal_slider(ui, id, rect, 0.5, 0, false, &mut out);
+            assert_eq!(ctx.read_response(id).unwrap().rect, rect);
+            (out, crate::is_control_drag(&ctx))
+        });
+        step(vec![]);
+        let start = rect.center();
+        let down = start + vec2(3.0, 72.0);
+        for events in [button(start, true), vec![Event::PointerMoved(down)], button(down, false)] {
+            let (out, claimed) = step(events);
+            assert!(out.is_empty() && !claimed);
+        }
+        assert!(step(button(start, true)).0.is_empty());
+        let right = start + vec2(100.0, 12.0);
+        let (out, claimed) = step(vec![Event::PointerMoved(right)]);
+        assert!(claimed && matches!(out.as_slice(), [Command::KaraokeSetVocal(v)] if *v > 0.7));
+        let (out, _) = step(button(rect.right_center(), false));
+        assert!(matches!(out.as_slice(), [Command::KaraokeSetVocal(v)] if *v == 1.0));
     }
 
     fn sample_track() -> nikgob_view::TrackRow {

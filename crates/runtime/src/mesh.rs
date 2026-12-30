@@ -612,6 +612,36 @@ impl Worker {
 
     pub(crate) fn mesh_command(&mut self, c: Command) {
         match c {
+            c @ (Command::MeshCheckPeerUpdate(_)
+            | Command::MeshInstallPeerUpdate(_)
+            | Command::MeshSetPeerAutoUpdate { .. }) => {
+                if self.mesh.link.is_none() {
+                    self.toast_err(nikgob_core::i18n::mesh_in(self.locale()).mesh_not_running, None);
+                    return;
+                }
+                if self.state.read().mesh.is_guest() {
+                    return;
+                }
+                self.mesh_forward(c);
+            }
+            Command::MeshPeerUpdateResult { node_id, update, error } => {
+                if let Some(update) = update
+                    && let Some(live) = &mut self.mesh.live
+                    && let Some(node) = live.nodes.iter_mut().find(|n| n.view.id == node_id)
+                {
+                    node.view.update = Some(update);
+                    self.mesh_publish();
+                }
+                if let Some(err) = error {
+                    let name = self.state.read().mesh.node(&node_id).map(|n| n.name.clone());
+                    let prefix = nikgob_core::i18n::update_in(self.locale()).failed_prefix;
+                    let message = match name.filter(|s| !s.trim().is_empty()) {
+                        Some(name) => format!("{prefix} ({name}): {err}"),
+                        None => format!("{prefix}: {err}"),
+                    };
+                    self.toast_err(message, None);
+                }
+            }
             Command::MeshSetEnabled(on) => self.mesh_edit(|m| {
                 let changed = m.enabled != on;
                 m.enabled = on;

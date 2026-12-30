@@ -1563,4 +1563,112 @@ mod tests {
         // The divider is no item: the settings come right after the choices.
         assert_eq!(source_pick(3, 1), SourcePick::Settings);
     }
+
+    #[test]
+    fn duplicate_tracks_in_desktop_queue_highlight_only_the_active_entry() {
+        let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        crate::typography::install_fonts(&mut fonts);
+        ctx.set_fonts(fonts);
+        crate::icons::install(&ctx);
+        Theme::default().install(&ctx);
+        let scheme = Theme::get(&ctx).scheme;
+
+        let make_track = |title: &str| TrackRow {
+            id: TrackId::new(),
+            title: title.into(),
+            artist: "Kevin Penkin".into(),
+            album: None,
+            release_id: None,
+            artists: Default::default(),
+            disc_no: 1,
+            track_no: 1,
+            duration: None,
+            quality: None,
+            source: None,
+            has_local: true,
+            recording_local: false,
+            liked: false,
+            cover: None,
+            clip: false,
+            in_library: true,
+            temporary: false,
+        };
+        let track_a = make_track("KATSURAKUTEI");
+        let track_b = make_track("Other Track");
+
+        // Queue: [track_a (entry 10), track_b (entry 20), track_a (entry 30)].
+        let mut state_at_0 = ViewState::default();
+        state_at_0.player.status = nikgob_view::Status::Playing;
+        state_at_0.player.current = Some(track_a.clone());
+        state_at_0.queue.current = Some(track_a.clone());
+        state_at_0.queue.current_entry = Some(10);
+        state_at_0.queue.next = vec![
+            QueueEntry { entry: 20, track: track_b.clone(), why: None },
+            QueueEntry { entry: 30, track: track_a.clone(), why: None },
+        ];
+
+        let mut state_at_2 = ViewState::default();
+        state_at_2.player.status = nikgob_view::Status::Playing;
+        state_at_2.player.current = Some(track_a.clone());
+        state_at_2.queue.prev = vec![
+            QueueEntry { entry: 10, track: track_a.clone(), why: None },
+            QueueEntry { entry: 20, track: track_b.clone(), why: None },
+        ];
+        state_at_2.queue.current = Some(track_a.clone());
+        state_at_2.queue.current_entry = Some(30);
+
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(380.0, 600.0));
+        let mut chrome = Chrome::default();
+        let mut render = |state: &ViewState, time: f64| -> egui::FullOutput {
+            let mut out = Vec::new();
+            let mut frame = ctx.run_ui(
+                egui::RawInput { screen_rect: Some(screen), time: Some(time), ..Default::default() },
+                |ui| queue(ui, state, &mut chrome, &mut out),
+            );
+            frame.textures_delta.clear();
+            frame
+        };
+
+        let inspect = |frame: &egui::FullOutput| -> (Vec<Rect>, Vec<f32>) {
+            let mut selected_rows = Vec::new();
+            let mut dup_title_ys = Vec::new();
+            for clipped in &frame.shapes {
+                match &clipped.shape {
+                    egui::Shape::Rect(r) => {
+                        if r.fill == scheme.secondary_container
+                            && r.rect.width() > 150.0
+                            && (r.rect.height() - QUEUE_ROW_H).abs() < 1.5
+                        {
+                            selected_rows.push(r.rect);
+                        }
+                    }
+                    egui::Shape::Text(t) if t.galley.text() == "KATSURAKUTEI" => {
+                        dup_title_ys.push(t.pos.y);
+                    }
+                    _ => {}
+                }
+            }
+            dup_title_ys.sort_by(f32::total_cmp);
+            (selected_rows, dup_title_ys)
+        };
+
+        // Case 1: index 0 (entry 10) active -> only the upper KATSURAKUTEI row is selected.
+        let _ = render(&state_at_0, 0.0);
+        let frame0 = render(&state_at_0, 0.1);
+        let (sel0, ys0) = inspect(&frame0);
+        assert_eq!(sel0.len(), 1, "exactly one queue row must be highlighted, got {sel0:?}");
+        assert_eq!(ys0.len(), 2, "both occurrences of KATSURAKUTEI must be visible, got {ys0:?}");
+        assert!(sel0[0].top() <= ys0[0] && ys0[0] <= sel0[0].bottom(), "active entry 10 must be inside selected rect");
+        assert!(!(sel0[0].top() <= ys0[1] && ys0[1] <= sel0[0].bottom()), "duplicate entry 30 must not be highlighted");
+
+        // Case 2: index 2 (entry 30) active -> only the lower KATSURAKUTEI row is selected.
+        let _ = render(&state_at_2, 1.0);
+        let frame2 = render(&state_at_2, 2.0);
+        let (sel2, ys2) = inspect(&frame2);
+        assert_eq!(sel2.len(), 1, "exactly one queue row must be highlighted, got {sel2:?}");
+        assert_eq!(ys2.len(), 2, "both occurrences of KATSURAKUTEI must be visible, got {ys2:?}");
+        assert!(!(sel2[0].top() <= ys2[0] && ys2[0] <= sel2[0].bottom()), "played duplicate entry 10 must not be highlighted");
+        assert!(sel2[0].top() <= ys2[1] && ys2[1] <= sel2[0].bottom(), "active entry 30 must be inside selected rect");
+    }
 }

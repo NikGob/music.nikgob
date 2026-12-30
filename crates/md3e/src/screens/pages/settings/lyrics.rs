@@ -8,7 +8,7 @@ use nikgob_view::{Command, LYRICS_BY_LETTERS, Prefs, ViewState};
 
 use super::super::{PageState, settings_help::SettingId as Id};
 use super::preset;
-use super::rows::{self, Note, Num, child, dimmed, group, menu, segments, sub, switch};
+use super::rows::{self, Num, child, dimmed, group, menu, segments, sub, switch};
 use super::{out_push, size_label, take_pushed};
 use crate::{
     Icon, Theme, TypeRole,
@@ -42,8 +42,8 @@ pub(super) fn show(ui: &mut Ui, state: &ViewState, p: &mut Prefs, pages: &mut Pa
     }
 }
 
-/// Karaoke model and memory status, stem cache limit and usage, a link
-/// to Storage and the optional quick mic button.
+/// Karaoke model and memory status, cache usage with a link to Storage,
+/// and the optional quick mic button.
 fn karaoke(ui: &mut Ui, state: &ViewState, p: &mut Prefs, pages: &mut PageState, out: &mut Vec<Command>) {
     let loc = rows::current_locale(ui.ctx());
     let k = i18n::karaoke_in(loc);
@@ -51,62 +51,7 @@ fn karaoke(ui: &mut Ui, state: &ViewState, p: &mut Prefs, pages: &mut PageState,
     segments(ui, Id::KaraokeModel, p);
     karaoke_model_memory_row(ui, loc, state.karaoke.loaded_model, out);
 
-    let used = state.karaoke.cache_bytes;
-    let entries = state.karaoke.cache_entries;
-    let usage = if used > 0 {
-        let sz = nikgob_view::size_in(loc, used);
-        if entries > 0 {
-            format!("{} · {sz}", i18n::tracks_count_in(loc, u64::from(entries)))
-        } else {
-            match loc {
-                i18n::Locale::Ru => format!("Занято: {sz}"),
-                i18n::Locale::En => format!("Used: {sz}"),
-            }
-        }
-    } else if p.karaoke_cache_mb == nikgob_view::KARAOKE_CACHE_MB_OFF {
-        k.cache_off_note.to_owned()
-    } else {
-        match loc {
-            i18n::Locale::Ru => "Пусто".to_owned(),
-            i18n::Locale::En => "Empty".to_owned(),
-        }
-    };
-    let open = IconButton::new(Icon::ArrowForward)
-        .tooltip(i18n::storage_in(loc).tip_open_karaoke_in_storage)
-        .id_salt("karaoke-cache-storage");
-    let target = crate::tokens::spacing::TARGET;
-    let unlimited_stop = (nikgob_view::KARAOKE_CACHE_MB_MAX + 128) as f32;
-    let slider_val = if p.karaoke_cache_mb == nikgob_view::KARAOKE_CACHE_MB_UNLIMITED {
-        unlimited_stop
-    } else {
-        p.karaoke_cache_mb as f32
-    };
-    let num = Num::new(0.0, unlimited_stop, 128.0, 0, "")
-        .zero(k.cache_off)
-        .max_label(k.cache_unlimited)
-        .mb_auto_gb();
-    if let Some(v) = rows::slider_note_with(
-        ui,
-        Id::KaraokeCache,
-        Some(Note::Value(&usage)),
-        slider_val,
-        num,
-        target + 8.0,
-        |ui| {
-            if ui.add_sized([target, target], open).clicked() {
-                super::storage::open_category(pages, Id::KaraokeCache);
-            }
-        },
-    ) {
-        p.karaoke_cache_mb = if v >= (nikgob_view::KARAOKE_CACHE_MB_MAX + 64) as f32 {
-            nikgob_view::KARAOKE_CACHE_MB_UNLIMITED
-        } else if v < 64.0 {
-            nikgob_view::KARAOKE_CACHE_MB_OFF
-        } else {
-            nikgob_view::clamp_karaoke_cache_mb(v.round() as u32)
-        };
-    }
-
+    super::storage::cache_jump_card(ui, state, p, pages, Id::KaraokeCache);
     switch(ui, Id::KaraokeShowButton, &mut p.karaoke_show_button);
 }
 

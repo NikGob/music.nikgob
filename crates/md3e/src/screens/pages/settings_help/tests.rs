@@ -107,7 +107,7 @@
             (S::LyricsUi, TAB_SYSTEM),
             (S::LyricsModels, TAB_LYRICS),
             (S::KaraokeModel, TAB_LYRICS),
-            (S::KaraokeCache, TAB_LYRICS),
+            (S::KaraokeCache, TAB_STORAGE),
             (S::KaraokeShowButton, TAB_LYRICS),
             (S::BgHue, TAB_LOOK),
             (S::MixesProfiles, TAB_LOOK),
@@ -142,7 +142,8 @@
             (S::ApiEnabled, TAB_SYSTEM),
             (S::ApiTokens, TAB_SYSTEM),
             (S::AppUpdates, TAB_SYSTEM),
-            (S::Storage, TAB_SYSTEM),
+            (S::Storage, TAB_STORAGE),
+            (S::StreamCache, TAB_STORAGE),
             (S::DiagnosticLogs, TAB_SYSTEM),
             (S::LowBandwidth, TAB_SYSTEM),
             (S::NetBgPreviews, TAB_SYSTEM),
@@ -156,6 +157,8 @@
             assert_eq!(id.tab(), tab, "{id:?}");
         }
         assert_eq!(TABS[TAB_LYRICS], nikgob_core::i18n::settings_in(Locale::Ru).tab_lyrics);
+        assert_eq!(TABS[TAB_STORAGE], nikgob_core::i18n::settings_in(Locale::Ru).tab_storage);
+        assert!(!stage_tab(TAB_STORAGE));
         assert!(stage_tab(TAB_LYRICS) && stage_tab(TAB_LOOK) && !stage_tab(TAB_SYSTEM));
     }
 

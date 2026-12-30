@@ -279,7 +279,8 @@ impl Settings {
                 .id_salt(("phone-settings", self.sub)),
         );
         bui.set_clip_rect(body.intersect(ui.clip_rect()));
-        crate::scroll(&bui, scroll_salt, frame.reset).show(&mut bui, |ui| {
+        let drag = !nikgob_md3e::is_horizontal_drag(bui.ctx()) && !nikgob_md3e::is_control_drag(bui.ctx());
+        crate::scroll_drag(&bui, scroll_salt, frame.reset, drag).show(&mut bui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
             match self.sub {
                 None => self.root(ui, body, state, &p, out, &mut page),
@@ -1471,12 +1472,15 @@ impl Group<'_> {
             slider.disable();
         }
         let output = Slider::new((salt, "sl"), fraction)
+            .in_scroll(true)
+            .touch_overhang(if scale == Scale::Lead { 6.0 } else { 12.0 })
             .width(hit.width())
             .smooth(true)
             .show(&mut slider);
         // egui updates the existing widget's interaction rect by ID. Keep the
         // native 44dp handle and extend its single drag target by 2dp per side.
-        slider.interact(hit, output.response.id, Sense::click_and_drag());
+        let sense = if nikgob_md3e::is_touch_mode(ui.ctx()) { Sense::click() } else { Sense::click_and_drag() };
+        slider.interact(hit, output.response.id, sense);
         let from_fraction = |f: f32| scale.snap(lo + f * (hi - lo));
         let committed = stepped.or_else(|| output.committed.map(from_fraction));
         let live = output
@@ -3120,7 +3124,7 @@ fn bitrate_options(loc: Locale, current: u32) -> Vec<(u32, String)> {
 }
 
 /// Give each control its own stable slot, even when a category or legend line disappears.
-/// The MD3E widget owns the only click target (48 dp for a 40 dp icon button).
+/// MD3E expands small controls to a 48 dp touch target.
 fn storage_control(ui: &mut Ui, salt: &str, rect: Rect, widget: impl egui::Widget) -> bool {
     let mut slot = ui.new_child(
         UiBuilder::new()
@@ -3141,10 +3145,44 @@ fn storage_caption(ui: &mut Ui, text: &str, centered: bool) {
     ui.painter().galley(pos2(x, r.top()), g, ink);
 }
 
-fn storage_bar(ui: &mut Ui, loc: Locale, summary: &StorageSummary) {
+/// The legend, track and category cards use the same bytes and color for each category.
+#[derive(Clone, Copy)]
+struct StorageSegment {
+    icon: Icon,
+    tint: Color32,
+    label: &'static str,
+    bytes: u64,
+}
+
+fn storage_segments(ui: &Ui, loc: Locale, summary: &StorageSummary) -> [StorageSegment; 6] {
+    use nikgob_md3e::lerp_color;
+
+    let s = Theme::get(ui.ctx()).scheme;
+    let st = storage_in(loc);
+    let segment = |icon, tint, label, bytes| StorageSegment { icon, tint, label, bytes };
+    [
+        segment(Icon::LibraryMusic, s.primary, st.seg_music, summary.music_bytes),
+        segment(Icon::Radio, s.tertiary, st.seg_streams, summary.stream_bytes),
+        segment(
+            Icon::Lyrics,
+            lerp_color(s.primary, s.tertiary, 0.5),
+            st.seg_karaoke,
+            summary.karaoke_bytes,
+        ),
+        segment(
+            Icon::Album,
+            lerp_color(s.secondary, s.tertiary, 0.5),
+            st.seg_covers,
+            summary.covers_bytes,
+        ),
+        segment(Icon::Dns, s.outline, st.seg_db_logs, summary.db_logs_bytes),
+        segment(Icon::HourglassEmpty, s.on_surface_variant, st.seg_temp, summary.temp_bytes),
+    ]
+}
+
+fn storage_bar(ui: &mut Ui, loc: Locale, summary: &StorageSummary, segments: &[StorageSegment; 6]) {
     let theme = Theme::get(ui.ctx());
     let s = theme.scheme;
-    let st = storage_in(loc);
     let width = ui.available_width();
     let (bar, _) = ui.allocate_exact_size(vec2(width, 12.0), Sense::hover());
     if !summary.known || summary.total_bytes == 0 {
@@ -3152,9 +3190,7 @@ fn storage_bar(ui: &mut Ui, loc: Locale, summary: &StorageSummary) {
         return;
     }
 
-    let bytes = [summary.music_bytes, summary.db_logs_bytes, summary.cache_segment_bytes];
-    let colors = [s.primary, s.outline_variant, s.tertiary];
-    let labels = [st.seg_music, st.seg_db_logs, st.seg_cache];
+    let bytes = segments.map(|segment| segment.bytes);
     let widths = allocate_bar_segments(width, 2.0, 6.0, bytes);
     let mut remaining = bytes.iter().filter(|&&b| b > 0).count();
     let mut left = bar.left();
@@ -3186,10 +3222,16 @@ fn storage_bar(ui: &mut Ui, loc: Locale, summary: &StorageSummary) {
         let end = if remaining == 0 { 6 } else { 2 };
         let corners = egui::CornerRadius { nw: start, sw: start, ne: end, se: end };
         let rect = Rect::from_min_max(pos2(left, bar.top()), pos2(right, bar.bottom()));
-        ui.painter().rect_filled(rect, corners, colors[i]);
-        if i == 1 && nikgob_md3e::contrast_ratio(colors[i], s.surface_container) < 1.5 {
+        let segment = segments[i];
+        ui.painter().rect_filled(rect, corners, segment.tint);
+        if segment.icon == Icon::Dns
+            && nikgob_md3e::contrast_ratio(segment.tint, s.surface_container) < 1.5
+        {
             ui.painter().rect_stroke(
-                rect, corners, Stroke::new(1.0, s.outline), egui::StrokeKind::Inside,
+                rect,
+                corners,
+                Stroke::new(1.0, s.on_surface_variant),
+                egui::StrokeKind::Inside,
             );
         }
         left = right + 2.0;
@@ -3198,17 +3240,16 @@ fn storage_bar(ui: &mut Ui, loc: Locale, summary: &StorageSummary) {
 
     ui.add_space(8.0);
     let style = TypeRole::BodySmall.style();
-    let layout = egui::Layout::left_to_right(egui::Align::Center).with_main_wrap(true);
-    ui.allocate_ui_with_layout(vec2(width, style.line_height), layout, |ui| {
+    ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = vec2(12.0, 6.0);
-        for (i, size) in bytes.into_iter().enumerate() {
-            if size == 0 {
+        for segment in segments {
+            if segment.bytes == 0 {
                 continue;
             }
-            let label = format!("{} {}", labels[i], size_in(loc, size));
+            let label = format!("{} {}", segment.label, size_in(loc, segment.bytes));
             let g = settings_text(ui, &label, style, s.on_surface_variant, width - 14.0);
             let (r, _) = ui.allocate_exact_size(g.size() + vec2(14.0, 0.0), Sense::hover());
-            ui.painter().circle_filled(pos2(r.left() + 4.0, r.center().y), 4.0, colors[i]);
+            ui.painter().circle_filled(pos2(r.left() + 4.0, r.center().y), 4.0, segment.tint);
             ui.painter().galley(r.min + vec2(14.0, 0.0), g, s.on_surface_variant);
         }
     });
@@ -3251,7 +3292,7 @@ fn storage_footer(
             }
             let (r, _) = ui.allocate_exact_size(vec2(width, Size::M.height()), Sense::hover());
             let salt = "set-storage-clear-all";
-            let button = button.style(Style::Filled).min_width(width).enabled(enabled).id_salt(salt);
+            let button = button.style(Style::Tonal).min_width(width).enabled(enabled).id_salt(salt);
             if storage_control(ui, salt, r, button) && enabled {
                 out.push(Command::CleanStorage(StorageCleanup::AllCaches));
             }
@@ -3289,6 +3330,7 @@ impl Group<'_> {
         loc: Locale,
         storage: &StorageView,
         summary: &StorageSummary,
+        segments: &[StorageSegment; 6],
         enabled: bool,
         out: &mut Vec<Command>,
     ) {
@@ -3345,7 +3387,7 @@ impl Group<'_> {
                 storage_caption(ui, &line, false);
             }
             ui.add_space(12.0);
-            storage_bar(ui, loc, summary);
+            storage_bar(ui, loc, summary, segments);
             if summary.known || summary.cleaning {
                 storage_footer(ui, loc, summary, enabled, out);
             }
@@ -3358,16 +3400,15 @@ impl Group<'_> {
 
 struct StorageAction {
     salt: &'static str,
-    tip: String,
+    label: &'static str,
     command: Command,
 }
 
 struct StorageRow<'a> {
     salt: &'static str,
-    icon: Icon,
+    segment: StorageSegment,
     title: &'static str,
     support: &'a str,
-    bytes: u64,
     action: Option<StorageAction>,
 }
 
@@ -3387,65 +3428,73 @@ impl Group<'_> {
             (24.0, 12.0)
         };
         let leading = icon_size + gap;
-        let width = self.content_width() - leading;
-        // Reserve one common right edge for the figures. Supporting text may
-        // use the empty action column when this category has no button.
-        let actions = summary.known && summary.reclaimable_categories >= 2;
-        let action = row.action;
-        let header_width = (width - if actions { 60.0 } else { 0.0 }).max(1.0);
-        let value = (summary.known || row.bytes > 0).then(|| size_in(loc, row.bytes));
-        let header = Header::new(
+        let content_w = self.content_width();
+        let width = (content_w - leading).max(1.0);
+        let segment = row.segment;
+        let value = (summary.known || segment.bytes > 0).then(|| {
+            settings_text(
+                self.ui,
+                &size_in(loc, segment.bytes),
+                TypeRole::LabelLarge.style(),
+                s.on_surface,
+                width,
+            )
+        });
+        let value_w = value.as_ref().map_or(0.0, |v| v.size().x + 12.0);
+        let title = settings_text(
             self.ui,
             row.title,
             TypeRole::BodyLarge.style(),
             s.on_surface,
-            header_width,
-            value.as_deref().map(|size| (size, s.on_surface)),
+            width - value_w,
         );
         let sub = settings_text(
             self.ui,
             row.support,
             TypeRole::BodySmall.style(),
             s.on_surface_variant,
-            if action.is_some() { header_width } else { width },
+            width,
         );
-        let text_h = header.height + 2.0 + sub.size().y;
-        let response = self.card(Id::new(row.salt), SUB_ROW_H.max(text_h + 24.0), false);
+        let text_h = title.size().y + 2.0 + sub.size().y;
+        // The 32 dp outlined button has a 48 dp touch target. Keep it clear of
+        // the supporting text and the next card, even when the title wraps.
+        let btn_h = Size::Xs.height();
+        let action_h = if row.action.is_some() { 12.0 + btn_h } else { 0.0 };
+        let card_h = SUB_ROW_H.max(text_h + action_h + 24.0);
+        let response = self.card(Id::new(row.salt), card_h, false);
         response.widget_info(|| {
-            let label = format!("{} · {} · {}", row.title, value.as_deref().unwrap_or_default(), row.support);
+            let size = value.as_ref().map_or("", |v| v.text());
+            let label = format!("{} · {size} · {}", row.title, row.support);
             egui::WidgetInfo::labeled(egui::WidgetType::Label, true, label)
         });
         let r = response.rect;
         let ui = &mut *self.ui;
-        let at = pos2(r.left() + 16.0 + leading, r.center().y - text_h * 0.5);
-        let icon_center = pos2(r.left() + 16.0 + icon_size * 0.5, at.y + 12.0);
-        let tint = match row.icon {
-            Icon::LibraryMusic => s.primary,
-            Icon::Dns => s.on_surface_variant,
-            _ => s.tertiary,
-        };
-        row.icon.widget(false, tint, icon_size).paint_at(
+        let at = pos2(r.left() + 16.0 + leading, r.center().y - (text_h + action_h) * 0.5);
+        let first_line_y = at.y + TypeRole::BodyLarge.style().line_height * 0.5;
+        let icon_center = pos2(r.left() + 16.0 + icon_size * 0.5, first_line_y);
+        segment.icon.widget(false, segment.tint, icon_size).paint_at(
             ui,
             Rect::from_center_size(icon_center, vec2(icon_size, icon_size)),
         );
-        ui.painter().galley(at + vec2(0.0, header.height + 2.0), sub, s.on_surface_variant);
-        header.paint(ui, at, header_width);
+        if let Some(value) = value {
+            let pos = pos2(r.right() - 16.0 - value.size().x, first_line_y - value.size().y * 0.5);
+            ui.painter().galley(pos, value, s.on_surface);
+        }
+        ui.painter().galley(at + vec2(0.0, title.size().y + 2.0), sub, s.on_surface_variant);
+        ui.painter().galley(at, title, s.on_surface);
 
-        if let Some(action) = action {
-            let icon = if matches!(
-                &action.command,
-                Command::CleanStorage(StorageCleanup::DatabaseAndLogs)
-            ) {
-                Icon::AutoAwesome
-            } else {
-                Icon::Delete
-            };
-            let target = Rect::from_center_size(pos2(r.right() - 32.0, r.center().y), vec2(48.0, 48.0));
-            let button = IconButton::new(icon)
+        if let Some(action) = row.action {
+            let button = Button::new(action.label)
+                .style(Style::Outlined)
+                .size(Size::Xs)
                 .id_salt(action.salt)
-                .tooltip(action.tip)
                 .enabled(enabled);
-            if storage_control(ui, action.salt, target, button) && enabled {
+            let btn_w = button.natural_width(ui).ceil().min(content_w);
+            let btn_rect = Rect::from_min_size(
+                pos2(r.right() - 16.0 - btn_w, r.bottom() - 12.0 - btn_h),
+                vec2(btn_w, btn_h),
+            );
+            if storage_control(ui, action.salt, btn_rect, button) && enabled {
                 out.push(action.command);
             }
         }
@@ -3473,16 +3522,14 @@ impl Settings {
         let enabled = !busy && self.pending_storage.is_none();
         let start = out.len();
         let focus_karaoke = std::mem::take(&mut self.focus_karaoke);
+        let segments = storage_segments(ui, loc, &summary);
+        let [music, streams, karaoke, covers, db_logs, temp] = segments;
         group(ui, st.app_data, |g| {
-            g.storage_summary(loc, &state.downloads.storage, &summary, enabled, out);
+            g.storage_summary(loc, &state.downloads.storage, &summary, &segments, enabled, out);
             let mut karaoke_target = None;
             let mut category = |row: StorageRow<'_>| g.storage_row(loc, &summary, row, enabled, out);
-            let action = |salt, tip: &str, bytes, command| {
-                (summary.known && bytes > 0 && summary.reclaimable_categories >= 2).then(|| StorageAction {
-                    salt,
-                    tip: format!("{tip} · {}", size_in(loc, bytes)),
-                    command,
-                })
+            let action = |salt, label, bytes, command| {
+                (bytes > 0).then_some(StorageAction { salt, label, command })
             };
 
             if summary.known || summary.music_bytes > 0 {
@@ -3499,15 +3546,14 @@ impl Settings {
                 };
                 category(StorageRow {
                     salt: "set-storage-music",
-                    icon: Icon::LibraryMusic,
+                    segment: music,
                     title: st.cat_music,
                     support: &support,
-                    bytes: summary.music_bytes,
                     action: None,
                 });
             }
 
-            let streams = if p.stream_cache_mb > 0 {
+            let stream_support = if p.stream_cache_mb > 0 {
                 let limit = fmt_limit_in(loc, &mobile::fmt_cache_in(loc, p.stream_cache_mb));
                 format!("{} · {limit}", st.streams_recent)
             } else if summary.stream_bytes == 0 {
@@ -3517,36 +3563,29 @@ impl Settings {
             };
             category(StorageRow {
                 salt: "set-storage-streams",
-                icon: Icon::Radio,
+                segment: streams,
                 title: st.cat_streams,
-                support: &streams,
-                bytes: summary.stream_bytes,
+                support: &stream_support,
                 action: action(
                     "set-storage-clear-streams",
-                    st.tip_clear_streams,
+                    st.action_clear,
                     summary.stream_bytes,
                     Command::ClearStreamCache,
                 ),
             });
 
             if state.karaoke.available || summary.karaoke_bytes > 0 {
-                let mut clear = action(
-                    "set-storage-clear-karaoke",
-                    st.tip_clear_karaoke,
-                    summary.karaoke_reclaimable_bytes,
-                    Command::CleanStorage(StorageCleanup::KaraokeUnsaved),
-                );
-                if let Some(clear) = &mut clear && summary.karaoke_saved_bytes > 0 {
-                    clear.tip.push('\n');
-                    clear.tip.push_str(st.tip_clear_karaoke_saved_kept);
-                }
                 let rect = category(StorageRow {
                     salt: "set-storage-karaoke",
-                    icon: Icon::Lyrics,
+                    segment: karaoke,
                     title: st.cat_karaoke,
                     support: &karaoke_cache_subtitle(state, p, &summary, false),
-                    bytes: summary.karaoke_bytes,
-                    action: clear,
+                    action: action(
+                        "set-storage-clear-karaoke",
+                        st.action_clear,
+                        summary.karaoke_reclaimable_bytes,
+                        Command::CleanStorage(StorageCleanup::KaraokeUnsaved),
+                    ),
                 });
                 if focus_karaoke {
                     karaoke_target = Some(rect);
@@ -3556,13 +3595,12 @@ impl Settings {
             if summary.known || summary.covers_bytes > 0 {
                 category(StorageRow {
                     salt: "set-storage-covers",
-                    icon: Icon::Album,
+                    segment: covers,
                     title: st.cat_covers,
                     support: st.covers_sub,
-                    bytes: summary.covers_bytes,
                     action: action(
                         "set-storage-clear-covers",
-                        st.tip_clear_covers,
+                        st.action_clear,
                         summary.covers_bytes,
                         Command::CleanStorage(StorageCleanup::Covers),
                     ),
@@ -3579,18 +3617,18 @@ impl Settings {
                 );
                 let reclaim = summary.db_logs_reclaimable_bytes;
                 if reclaim > 0 {
+                    let size = size_in(loc, reclaim);
                     support.push_str(" · ");
-                    support.push_str(&fmt_to_clear_in(loc, &size_in(loc, reclaim)));
+                    support.push_str(&nikgob_core::i18n::storage::fmt_db_reclaim_in(loc, &size));
                 }
                 category(StorageRow {
                     salt: "set-storage-db",
-                    icon: Icon::Dns,
+                    segment: db_logs,
                     title: st.cat_db_logs,
                     support: &support,
-                    bytes: summary.db_logs_bytes,
                     action: action(
                         "set-storage-optimize-db",
-                        st.tip_optimize_db,
+                        st.action_optimize,
                         reclaim,
                         Command::CleanStorage(StorageCleanup::DatabaseAndLogs),
                     ),
@@ -3600,13 +3638,12 @@ impl Settings {
             if summary.temp_bytes > 0 {
                 category(StorageRow {
                     salt: "set-storage-temp",
-                    icon: Icon::HourglassEmpty,
+                    segment: temp,
                     title: st.cat_temp,
                     support: st.temp_sub,
-                    bytes: summary.temp_bytes,
                     action: action(
                         "set-storage-clear-temp",
-                        st.tip_clear_temp,
+                        st.action_clear,
                         summary.temp_bytes,
                         Command::CleanStorage(StorageCleanup::Temp),
                     ),
@@ -5690,9 +5727,9 @@ mod tests {
     }
 
     #[test]
-    fn storage_and_lyrics_fit_at_320_and_360_in_both_locales() {
+    fn storage_and_lyrics_fit_at_320_360_and_392_in_both_locales() {
         for lang in [LangPref::Ru, LangPref::En] {
-            for width in [320.0, 360.0] {
+            for width in [320.0, 360.0, 392.0] {
                 for (saved, cleaning, empty) in [
                     (0_u64, false, true),
                     (0, false, false),
@@ -5740,7 +5777,32 @@ mod tests {
                         width,
                         &format!("{lang:?} {width} storage empty={empty} saved={saved} cleaning={cleaning}"),
                     );
-                    assert!(!phone.texts().iter().any(|text| *text == "ИИ-модели" || *text == "AI models"));
+                    let texts = phone.texts();
+                    let loc = phone.state.prefs.resolved_locale();
+                    let st = storage_in(loc);
+                    assert!(!texts.contains(&st.cat_models));
+                    for (label, bytes) in [
+                        (st.seg_music, 50_u64 << 30),
+                        (st.seg_streams, 240 << 20),
+                        (st.seg_karaoke, 120 << 20),
+                        (st.seg_covers, 64 << 20),
+                        (st.seg_db_logs, 108 << 20),
+                        (st.seg_temp, 20 << 20),
+                    ] {
+                        let entry = format!("{label} {}", size_in(loc, if empty { 0 } else { bytes }));
+                        assert_eq!(texts.contains(&entry.as_str()), !empty, "{lang:?} {width} {entry}");
+                    }
+                    let has_karaoke_action = phone
+                        .ctx
+                        .read_response(Id::new("set-storage-clear-karaoke"))
+                        .is_some();
+                    assert_eq!(has_karaoke_action, !empty && saved < (120 << 20));
+                    if !empty {
+                        let card = phone.rect("set-storage-db");
+                        let button = phone.rect("set-storage-optimize-db");
+                        assert!(card.contains_rect(button), "{lang:?} {width} {card:?} {button:?}");
+                        assert!(texts.contains(&st.action_optimize));
+                    }
 
                     let mut lyrics = Phone::new(Some(SubPage::Lyrics), width, 3200.0);
                     lyrics.state = phone.state.clone();
@@ -5752,7 +5814,7 @@ mod tests {
     }
 
     #[test]
-    fn storage_actions_use_safe_commands_and_hide_single_category_clear() {
+    fn storage_actions_use_safe_commands_and_label_single_category_actions() {
         let mut phone = Phone::page(SubPage::Storage);
         phone.state.prefs.language = LangPref::En;
         phone.state.downloads.storage.known = true;
@@ -5783,15 +5845,48 @@ mod tests {
         );
         assert!(!karaoke.iter().any(|command| matches!(command, &Command::KaraokeClearCache)));
 
-        let mut one = Phone::page(SubPage::Storage);
-        one.state.downloads.storage.known = true;
-        one.state.downloads.storage.caches.known = true;
-        one.state.stream_cache_bytes = 120 << 20;
-        one.step(Vec::new());
-        assert!(
-            one.ctx.read_response(Id::new("set-storage-clear-streams")).is_none(),
-            "the single reclaimable category is represented by the master CTA"
-        );
+        for (lang, clear, optimize) in [
+            (LangPref::Ru, "Очистить", "Оптимизировать"),
+            (LangPref::En, "Clear", "Optimize"),
+        ] {
+            let mut one = Phone::new(Some(SubPage::Storage), 320.0, 3200.0);
+            one.state.prefs.language = lang;
+            one.state.downloads.storage.known = true;
+            one.state.downloads.storage.caches.known = true;
+            one.state.downloads.storage.caches.db_bytes = 96 << 20;
+            one.state.stream_cache_bytes = 120 << 20;
+            one.step(Vec::new());
+            let loc = one.state.prefs.resolved_locale();
+            let texts = one.texts();
+            assert!(texts.contains(&clear));
+            assert!(!texts.contains(&optimize));
+            assert!(!texts.iter().any(|text| text.contains(storage_in(loc).db_reclaim_detail)));
+            assert_eq!(one.tap("set-storage-clear-streams"), vec![Command::ClearStreamCache]);
+            assert!(one.tap("set-storage-clear-streams").is_empty(), "pending cleanup");
+
+            let mut db = Phone::new(Some(SubPage::Storage), 320.0, 3200.0);
+            db.state.prefs.language = lang;
+            let storage = &mut db.state.downloads.storage;
+            storage.known = true;
+            storage.caches.known = true;
+            storage.caches.db_bytes = 96 << 20;
+            storage.caches.logs_bytes = 12 << 20;
+            storage.caches.db_reclaimable_bytes = 2 << 20;
+            storage.caches.logs_clearable_bytes = 6 << 20;
+            storage.caches.refreshing = true;
+            db.step(Vec::new());
+            let texts = db.texts();
+            assert!(texts.contains(&optimize));
+            assert!(!texts.contains(&clear));
+            let detail = nikgob_core::i18n::storage::fmt_db_reclaim_in(loc, &size_in(loc, 8 << 20));
+            assert!(texts.iter().any(|text| text.ends_with(&detail)));
+            assert!(db.tap("set-storage-optimize-db").is_empty(), "refresh in progress");
+            db.state.downloads.storage.caches.refreshing = false;
+            assert_eq!(
+                db.tap("set-storage-optimize-db"),
+                vec![Command::CleanStorage(StorageCleanup::DatabaseAndLogs)]
+            );
+        }
     }
 
     #[test]
@@ -6066,5 +6161,105 @@ mod tests {
                 vec![Command::ApiRestoreToken("mcp-1".into())]
             );
         }
+    }
+
+    #[test]
+    fn lyrics_scale_touch_scrolls_vertically_and_commits_only_a_sideways_edit() {
+        use crate::gesture::touch_test::{button, context, frame};
+        use egui::Event::PointerMoved;
+
+        for vertical in [true, false] {
+            let ctx = context();
+            let mut settings = Settings::default();
+            settings.open_sub(SubPage::Lyrics);
+            let mut state = ViewState::default();
+            state.prefs.language = LangPref::En;
+            state.prefs.lyrics_scale = 0.8;
+            let mut step = |events| frame(&ctx, events, |ui| {
+                let mut out = vec![];
+                let page = PageFrame {
+                    rect: ui.max_rect(),
+                    top: 0.0,
+                    bottom_pad: 360.0,
+                    reset: false,
+                };
+                let edge = crate::gesture::edge_back(ui.ctx(), page.rect, Id::new("edge"), true);
+                assert_eq!(edge, crate::gesture::EdgeSwipe::default());
+                settings.show(ui, page, &state, &mut out);
+                out
+            });
+            step(vec![]);
+            step(vec![]);
+            let card = || ctx.read_response(Id::new("set-lyrics-scale")).unwrap().rect;
+            let initial = card();
+            let start = pos2(initial.left() + 5.0, initial.bottom() - 34.0);
+            assert!(ctx.content_rect().contains(start));
+            assert!(step(button(start, true)).is_empty());
+            if vertical {
+                let end = start - vec2(3.0, 100.0);
+                assert!(step(vec![PointerMoved(start - vec2(1.0, 16.0))]).is_empty());
+                assert!(step(vec![PointerMoved(end)]).is_empty());
+                assert!(step(button(end, false)).is_empty());
+                assert!(step(vec![]).is_empty());
+                assert!(card().top() < initial.top() - 50.0);
+            } else {
+                let end = start + vec2(280.0, -32.0);
+                assert!(step(vec![PointerMoved(end)]).is_empty());
+                let out = step(button(end, false));
+                assert!(matches!(out.as_slice(), [Command::SetPref(PrefPatch::Edit { before, after })]
+                    if before.lyrics_scale == 0.8 && after.lyrics_scale > 1.2));
+                assert!(step(vec![]).is_empty());
+                assert_eq!(card().top(), initial.top());
+            }
+        }
+    }
+
+    #[test]
+    fn lyrics_lead_step_buttons_never_overlap_slider_overhang() {
+        use crate::gesture::touch_test::{button, context, frame};
+        use egui::Event::PointerMoved;
+
+        let ctx = context();
+        let mut settings = Settings::default();
+        settings.open_sub(SubPage::Lyrics);
+        let mut state = ViewState::default();
+        state.prefs.language = LangPref::En;
+        state.prefs.lyrics_lead = 0.0;
+        let mut step = |events| frame(&ctx, events, |ui| {
+            let mut out = vec![];
+            let page = PageFrame {
+                rect: ui.max_rect(),
+                top: 0.0,
+                bottom_pad: 360.0,
+                reset: false,
+            };
+            settings.show(ui, page, &state, &mut out);
+            (out, nikgob_md3e::is_control_drag(ui.ctx()))
+        });
+        step(vec![]);
+        step(vec![]);
+        let lead = Id::new("set-lyrics-lead");
+        let minus = ctx.read_response(lead.with("minus")).unwrap().rect;
+        let plus = ctx.read_response(lead.with("plus")).unwrap().rect;
+
+        // Horizontal drag starting on the inner edge of `−` must not grab the slider.
+        let inner_minus = pos2(minus.right() - 2.0, minus.center().y);
+        assert_eq!(step(button(inner_minus, true)), (vec![], false));
+        assert_eq!(step(vec![PointerMoved(inner_minus + vec2(80.0, 0.0))]), (vec![], false));
+        assert_eq!(step(button(inner_minus + vec2(80.0, 0.0), false)), (vec![], false));
+
+        // Horizontal drag starting on the inner edge of `+` must not grab the slider.
+        let inner_plus = pos2(plus.left() + 2.0, plus.center().y);
+        assert_eq!(step(button(inner_plus, true)), (vec![], false));
+        assert_eq!(step(vec![PointerMoved(inner_plus - vec2(80.0, 0.0))]), (vec![], false));
+        assert_eq!(step(button(inner_plus - vec2(80.0, 0.0), false)), (vec![], false));
+
+        // Grabbing inside the 6 dp gap overhang (outside `−`) still drags and commits.
+        let overhang = pos2(minus.right() + 4.0, minus.center().y);
+        assert_eq!(step(button(overhang, true)), (vec![], false));
+        let (drag_out, claimed) = step(vec![PointerMoved(overhang + vec2(180.0, 0.0))]);
+        assert!(drag_out.is_empty() && claimed);
+        let (commit_out, _) = step(button(overhang + vec2(180.0, 0.0), false));
+        assert!(matches!(commit_out.as_slice(), [Command::SetPref(PrefPatch::LyricsLead(lead))] if *lead > 0.2));
     }
 }

@@ -19,8 +19,6 @@ const GAP: f32 = 12.0;
 const RADIUS: f32 = 28.0;
 /// Movement under this is still a tap.
 const SLOP: f32 = 8.0;
-/// A pull is sideways once it went this far, and mostly so.
-const SIDEWAYS: f32 = 8.0;
 
 /// A card's width in a row `view` wide (between the margins): one card
 /// fills it, several leave the next one peeking in.
@@ -56,8 +54,28 @@ pub(crate) fn settle(x: f32, v: f32, step: f32, max: f32) -> f32 {
 struct Pull {
     origin: Pos2,
     from: f32,
+    engage_x: f32,
+    last_dx: f32,
+    last_at: f64,
+    vel_x: f32,
+    has_vel: bool,
     /// Decided: sideways (the row moves) or not (the page scrolls).
     sideways: Option<bool>,
+}
+
+impl Pull {
+    fn track(&mut self, dx: f32, now: f64) {
+        let dt = (now - self.last_at) as f32;
+        if dt > 1e-4 && dx != self.last_dx {
+            let v = (dx - self.last_dx) / dt;
+            self.vel_x = if !self.has_vel || dt > 0.08 { v } else { self.vel_x * 0.45 + v * 0.55 };
+            self.has_vel = true;
+            self.last_dx = dx;
+            self.last_at = now;
+        } else if dt > 0.10 {
+            self.vel_x = 0.0;
+        }
+    }
 }
 
 pub(crate) struct Worlds {
@@ -75,10 +93,14 @@ impl Worlds {
     /// Draws the row (nothing when the worlds are off or there are none);
     /// returns the world tapped.
     pub(crate) fn show(&mut self, ui: &mut Ui, state: &ViewState, out: &mut Vec<Command>) -> Option<Route> {
-        let worlds = &state.home.worlds;
-        if !state.prefs.home_card_shown() || worlds.is_empty() {
+        if !state.prefs.home_card_shown() || state.home.worlds.is_empty() {
             return None;
         }
+        self.show_row(ui, state, out)
+    }
+
+    fn show_row(&mut self, ui: &mut Ui, state: &ViewState, out: &mut Vec<Command>) -> Option<Route> {
+        let worlds = &state.home.worlds;
         let ctx = ui.ctx().clone();
         let theme = Theme::get(&ctx);
         let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), H), Sense::hover());
@@ -90,12 +112,16 @@ impl Worlds {
         let now = anim::now(&ctx);
 
         let blocked = nikgob_md3e::is_control_drag(&ctx) || nikgob_md3e::is_scroll_blocked(&ctx);
-        let (pressed, down, origin, pos, velocity) =
-            ctx.input(|i| (i.pointer.primary_pressed(), i.pointer.primary_down(), i.pointer.press_origin(), i.pointer.interact_pos(), i.pointer.velocity()));
+        let mut suppress_tap = false;
+        let (pressed, down, origin, pos, velocity) = ctx.input(|i| {
+            let p = &i.pointer;
+            (p.primary_pressed(), p.primary_down(), p.press_origin(), p.interact_pos().or(p.latest_pos()), p.velocity().x)
+        });
         if blocked {
             if let Some(p) = self.pull.take()
                 && p.sideways == Some(true)
             {
+                suppress_tap = true;
                 let x = self.x.value(now);
                 self.x.release(x, 0.0, settle(x, 0.0, step, max), theme.motion.default_spatial, now);
             }
@@ -105,46 +131,44 @@ impl Worlds {
             && ui.clip_rect().intersect(row).contains(o)
             && n > 1
         {
-            self.pull = Some(Pull { origin: o, from: self.x.value(now), sideways: None });
+            self.pull = Some(Pull {
+                origin: o, from: self.x.value(now), sideways: None, engage_x: 0.0,
+                last_dx: 0.0, last_at: now, vel_x: 0.0, has_vel: false,
+            });
         }
         if let Some(mut p) = self.pull {
-            let d = pos.map_or(vec2(0.0, 0.0), |q| q - p.origin);
-            if down {
-                if p.sideways.is_none() {
-                    let locked = nikgob_md3e::drag_axis(&ctx);
-                    if locked == nikgob_md3e::DragAxis::Vertical {
-                        p.sideways = Some(false);
-                    } else if locked == nikgob_md3e::DragAxis::Horizontal
-                        || (d.x.abs() >= SIDEWAYS && d.x.abs() > d.y.abs() * 1.15)
-                    {
-                        p.sideways = Some(true);
-                    } else if d.y.abs() >= SLOP && d.y.abs() >= d.x.abs() * 0.87 {
-                        p.sideways = Some(false);
-                    }
-                }
+            let d = pos.map_or(vec2(p.last_dx, 0.0), |q| q - p.origin);
+            p.track(d.x, now);
+            if p.sideways.is_none() {
+                p.sideways = match nikgob_md3e::drag_axis(&ctx) {
+                    nikgob_md3e::DragAxis::Vertical => Some(false),
+                    nikgob_md3e::DragAxis::Horizontal => Some(true),
+                    nikgob_md3e::DragAxis::Undecided => (d.x.abs().max(d.y.abs()) >= SLOP).then_some(d.x.abs() >= d.y.abs()),
+                };
                 if p.sideways == Some(true) {
+                    p.from = self.x.value(now);
+                    p.engage_x = d.x.clamp(-SLOP, SLOP);
+                }
+            }
+            if p.sideways == Some(true) {
+                suppress_tap = true;
+                let raw = p.from - (d.x - p.engage_x);
+                let x = if raw < 0.0 { -rubber(-raw, 0.0) } else { rubber(raw, max) };
+                if down {
                     nikgob_md3e::set_drag_axis(&ctx, nikgob_md3e::DragAxis::Horizontal);
-                    let raw = p.from - d.x;
-                    // Past the ends it goes on with resistance.
-                    let x = if raw < 0.0 {
-                        -rubber(-raw, 0.0)
-                    } else if raw > max {
-                        max + rubber(raw - max, 0.0)
-                    } else {
-                        raw
-                    };
                     self.x.hold(x, now);
                     ctx.request_repaint();
+                } else {
+                    let (v, target) = if (0.0..=max).contains(&x) {
+                        let v = if p.has_vel { -p.vel_x } else { -velocity };
+                        (v, settle(x, v, step, max))
+                    } else {
+                        (0.0, x.clamp(0.0, max))
+                    };
+                    self.x.release(x, v, target, theme.motion.default_spatial.without_bounce(), now);
                 }
-                self.pull = Some(p);
-            } else {
-                if p.sideways == Some(true) {
-                    let x = self.x.value(now);
-                    let v = -velocity.x;
-                    self.x.release(x, v, settle(x, v, step, max), theme.motion.default_spatial, now);
-                }
-                self.pull = None;
             }
+            self.pull = down.then_some(p);
         }
         // A row that got fewer worlds or a narrower window stays in reach.
         if self.pull.is_none() && self.x.target() > max {
@@ -162,17 +186,17 @@ impl Worlds {
             if !clip.intersects(card) {
                 continue;
             }
-            if card_ui(ui, card, i, world, state, out) {
+            if card_ui(ui, card, i, world, state, out, blocked || suppress_tap) {
                 nav = Some(Route::World(world.key.clone()));
             }
         }
         // A pull that moved the row (or an occluded/blocked touch) is not a tap on a card.
-        if blocked || self.pull.is_some_and(|p| p.sideways == Some(true)) { None } else { nav }
+        if blocked || suppress_tap { None } else { nav }
     }
 }
 
 /// One world's card; tapped: true.
-fn card_ui(ui: &mut Ui, card: Rect, i: usize, world: &World, state: &ViewState, out: &mut Vec<Command>) -> bool {
+fn card_ui(ui: &mut Ui, card: Rect, i: usize, world: &World, state: &ViewState, out: &mut Vec<Command>, suppress_tap: bool) -> bool {
     let ctx = ui.ctx().clone();
     let theme = Theme::get(&ctx);
     let s = theme.scheme;
@@ -180,7 +204,8 @@ fn card_ui(ui: &mut Ui, card: Rect, i: usize, world: &World, state: &ViewState, 
     let resp = ui.interact(card, id, Sense::click());
     let radii = Radii::all(RADIUS);
     paint::container(ui.painter(), card, radii, s.surface_container_high, Stroke::NONE);
-    let layer = anim::fraction(&ctx, id.with("l"), if resp.is_pointer_button_down_on() { 0.10 } else { 0.0 }, theme.motion.fast_effects);
+    let pressed = resp.is_pointer_button_down_on() && nikgob_md3e::drag_axis(&ctx) == nikgob_md3e::DragAxis::Undecided;
+    let layer = anim::fraction(&ctx, id.with("l"), if pressed { 0.10 } else { 0.0 }, theme.motion.fast_effects);
     paint::state_layer(ui.painter(), card, radii, s.on_surface, layer);
 
     let cover = Rect::from_min_size(card.min, vec2(H, H)).shrink(8.0);
@@ -215,16 +240,80 @@ fn card_ui(ui: &mut Ui, card: Rect, i: usize, world: &World, state: &ViewState, 
     let live = world.playing && matches!(state.player.status, Status::Playing | Status::Buffering);
     let buffering = world.playing && state.player.status == Status::Buffering;
     let mut pressed_play = false;
-    if !world.primary.is_empty() && player::play_button(ui, play, id.with("play"), live, buffering, 14.0, 24.0) {
+    if !world.primary.is_empty() && player::play_button(ui, play, id.with("play"), live, buffering, 14.0, 24.0) && !suppress_tap {
         pressed_play = true;
         out.push(if world.playing { Command::TogglePlay } else { phone::world_play(world) });
     }
-    resp.clicked() && !pressed_play
+    !suppress_tap && resp.clicked() && !pressed_play
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn touch_flick_suppresses_card_and_play_taps_and_yields_vertical_swipes() {
+        use crate::gesture::touch_test::{button, context, frame};
+        use egui::Event::PointerMoved;
+
+        let mut state = ViewState::default();
+        state.home.worlds = (0..3).map(|i| World {
+            key: i.to_string(), title: "World".into(), kind: Default::default(), release: None,
+            cover: None, cover_hd: None, kicker: String::new(), facts: String::new(),
+            heard: 0, total: 1, start: Default::default(), playing: true,
+            primary: vec![nikgob_view::TrackId::new()], primary_tip: String::new(),
+            shuffled: vec![], albums: vec![], cards: vec![],
+        }).collect();
+        for (on_play, vertical) in [(false, false), (true, false), (false, true)] {
+            let ctx = context();
+            if !vertical {
+                ctx.options_mut(|o| o.input_options.max_click_dist = 64.0);
+            }
+            let mut worlds = Worlds::default();
+            let mut step = |events| frame(&ctx, events, |ui| {
+                let mut out = Vec::new();
+                let so = crate::scroll(ui, "home-test", false).show(ui, |ui| {
+                    let nav = worlds.show_row(ui, &state, &mut out);
+                    ui.add_space(2000.0);
+                    nav
+                });
+                (so.inner, out, worlds.x.target(), so.state.offset.y)
+            });
+            step(vec![]);
+            step(vec![]);
+            let card = Id::new(("phone-world", 0usize));
+            let hit = if on_play { card.with("play") } else { card };
+            let start = ctx.read_response(hit).unwrap().rect.center();
+            if !vertical {
+                step(button(start, true));
+                let (nav, out, _, _) = step(button(start, false));
+                if on_play {
+                    assert_eq!(out, vec![Command::TogglePlay]);
+                } else {
+                    assert_eq!(nav, Some(Route::World("0".into())));
+                }
+                step(vec![]);
+                step(vec![]);
+            }
+            step(button(start, true));
+            if vertical {
+                step(vec![PointerMoved(start - vec2(6.0, 16.0))]);
+                let end = start - vec2(24.0, 64.0);
+                let (_, _, x, y) = step(vec![PointerMoved(end)]);
+                assert!(y > 0.0 && x == 0.0);
+                step(button(end, false));
+            } else {
+                let end = start - vec2(20.0, 4.0);
+                if on_play {
+                    step(vec![PointerMoved(start - vec2(10.0, 2.0))]);
+                }
+                let (nav, out, target, y) = step(button(end, false));
+                assert!(nav.is_none() && out.is_empty());
+                assert_eq!(target, card_w(360.0, 3) + GAP);
+                assert_eq!(y, 0.0);
+            }
+        }
+    }
 
     #[test]
     fn the_next_card_peeks_in_and_one_fills_the_row() {

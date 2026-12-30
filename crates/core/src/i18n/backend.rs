@@ -15,6 +15,8 @@ pub struct BackendStrings {
     pub soloist_only_expired: &'static str,
     pub soloist_redirected: &'static str,
     pub soloist_build_expired: &'static str,
+    pub soloist_auth_failed: &'static str,
+    pub soloist_auth_timed_out: &'static str,
     pub soloist_stopped: &'static str,
     pub soloist_not_connected: &'static str,
     pub soloist_disconnected: &'static str,
@@ -41,6 +43,8 @@ pub static RU: BackendStrings = BackendStrings {
     soloist_only_expired: "у Spotify пока только просроченная сборка Soloist",
     soloist_redirected: "не скачалось: загрузка ушла с сервера Spotify",
     soloist_build_expired: "Сборка Soloist устарела, новой пока нет",
+    soloist_auth_failed: "Не удалось авторизовать Soloist — проверь ключ и подключи снова",
+    soloist_auth_timed_out: "Soloist не дождался подключения — проверь сеть и ключ, затем попробуй снова",
     soloist_stopped: "Soloist остановился",
     soloist_not_connected: "Spotify Soloist не подключён",
     soloist_disconnected: "Spotify Soloist отключился",
@@ -61,6 +65,8 @@ pub static EN: BackendStrings = BackendStrings {
     soloist_only_expired: "Spotify only has an expired Soloist build available",
     soloist_redirected: "download failed: redirected away from Spotify's server",
     soloist_build_expired: "The Soloist build has expired and there is no new one yet",
+    soloist_auth_failed: "Soloist authentication failed — check your key and connect again",
+    soloist_auth_timed_out: "Soloist timed out waiting to connect — check your network and key, then try again",
     soloist_stopped: "Soloist stopped",
     soloist_not_connected: "Spotify Soloist is not connected",
     soloist_disconnected: "Spotify Soloist disconnected",
@@ -273,6 +279,8 @@ mod tests {
             RU.soloist_only_expired,
             RU.soloist_redirected,
             RU.soloist_build_expired,
+            RU.soloist_auth_failed,
+            RU.soloist_auth_timed_out,
             RU.soloist_stopped,
             RU.soloist_not_connected,
             RU.soloist_disconnected,
@@ -293,6 +301,8 @@ mod tests {
             EN.soloist_only_expired,
             EN.soloist_redirected,
             EN.soloist_build_expired,
+            EN.soloist_auth_failed,
+            EN.soloist_auth_timed_out,
             EN.soloist_stopped,
             EN.soloist_not_connected,
             EN.soloist_disconnected,
@@ -359,5 +369,15 @@ mod tests {
         assert_eq!(fmt_soloist_save_failed_in(Locale::En, "disk"), "Could not save: disk");
         assert_eq!(backend_in(Locale::Ru).soloist_build_expired, "Сборка Soloist устарела, новой пока нет");
         assert_eq!(backend_in(Locale::En).soloist_stopped, "Soloist stopped");
+        assert_eq!(backend_in(Locale::Ru).soloist_auth_failed, "Не удалось авторизовать Soloist — проверь ключ и подключи снова");
+        assert_eq!(backend_in(Locale::En).soloist_auth_failed, "Soloist authentication failed — check your key and connect again");
+        assert_eq!(
+            backend_in(Locale::Ru).soloist_auth_timed_out,
+            "Soloist не дождался подключения — проверь сеть и ключ, затем попробуй снова"
+        );
+        assert_eq!(
+            backend_in(Locale::En).soloist_auth_timed_out,
+            "Soloist timed out waiting to connect — check your network and key, then try again"
+        );
     }
 }

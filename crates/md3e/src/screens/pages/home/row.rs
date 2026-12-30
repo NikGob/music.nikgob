@@ -101,6 +101,9 @@ pub struct Scroll {
     /// The drag's speed (offset per second) and its last move (when, to
     /// what offset).
     speed: f32,
+    has_speed: bool,
+    /// Touch position including the resisted distance past either end.
+    visual: f32,
     moved: Option<(f64, f32)>,
     /// The pitch of the cards the offset was set for (0: not yet seen).
     pitch: f32,
@@ -338,7 +341,91 @@ impl Scroll {
         self.press_y = None;
         self.dragging = false;
         self.speed = 0.0;
+        self.has_speed = false;
         self.moved = None;
+    }
+
+    pub fn begin_touch_drag(&mut self, x: f32, now: f64) {
+        self.press(x);
+        self.end_turn();
+        self.loose = false;
+        self.dragging = true;
+        self.visual = self.offset;
+        self.moved = Some((now, self.offset));
+    }
+
+    pub fn drag_rubber(&mut self, x: f32, max: f32, now: f64) -> f32 {
+        let Some((last_x, from)) = self.press else { return self.offset };
+        self.press = Some((x, from));
+        let delta = last_x - x;
+        let next = self.visual + delta;
+        // Resist only the part of this step going farther past an end.
+        // A reversal immediately tracks the full finger movement.
+        self.visual = if next < 0.0 && delta < 0.0 {
+            let edge = self.visual.min(0.0);
+            edge + (next - edge) * 0.35
+        } else if next > max && delta > 0.0 {
+            let edge = self.visual.max(max);
+            edge + (next - edge) * 0.35
+        } else {
+            next
+        };
+        self.offset = self.visual.clamp(0.0, max);
+        if self.visual != self.offset {
+            self.speed = 0.0;
+            self.has_speed = false;
+            self.moved = Some((now, self.offset));
+        } else {
+            self.record_move(self.offset, now);
+        }
+        self.visual
+    }
+
+    fn record_move(&mut self, offset: f32, now: f64) {
+        if let Some((t, old)) = self.moved {
+            let dt = now - t;
+            if offset == old || dt <= 0.0 {
+                return;
+            }
+            let v = (offset - old) / dt as f32;
+            self.speed = if !self.has_speed || dt > FLING_STILL { v } else { 0.5 * self.speed + 0.5 * v };
+            self.has_speed = true;
+        }
+        self.moved = Some((now, offset));
+    }
+
+    pub fn speed(&self, now: f64) -> f32 {
+        if self.moved.is_some_and(|(t, _)| now - t <= FLING_STILL) { self.speed } else { 0.0 }
+    }
+
+    pub fn release_touch(&mut self, visual: f32, pitch: f32, max: f32, fling_cards: usize, pager: bool, now: f64) -> f32 {
+        let from = self.press.map_or(self.offset, |(_, from)| from);
+        let mut v = self.speed(now);
+        if (visual <= 0.0 && v < 0.0) || (visual >= max && v > 0.0) {
+            v = 0.0;
+        }
+        self.offset = if visual < 0.0 || visual > max || pitch <= 0.0 {
+            visual.clamp(0.0, max)
+        } else if pager {
+            let at = visual / pitch;
+            let page = if v > 220.0 {
+                at.floor() + 1.0
+            } else if v < -220.0 {
+                at.ceil() - 1.0
+            } else if (visual - from).abs() > 0.22 * pitch {
+                let start = (from / pitch).round();
+                if visual > from { at.round().max(start + 1.0) } else { at.round().min(start - 1.0) }
+            } else {
+                at.round()
+            };
+            (page * pitch).clamp(0.0, max)
+        } else {
+            let reach = fling_cards.max(1) as f32 * pitch;
+            let on = (v * 0.34).clamp(-reach, reach);
+            (((visual + on) / pitch).round() * pitch).clamp(0.0, max)
+        };
+        self.end_drag();
+        v
     }
 
     /// The button went down on the row at `pos` (tracking both axes to avoid
@@ -382,19 +469,7 @@ impl Scroll {
         }
         if self.dragging {
             let offset = (from - (x - x0)).clamp(0.0, max.max(0.0));
-            match self.moved {
-                Some((t, o)) if offset != o => {
-                    let dt = now - t;
-                    if dt > 0.0 {
-                        let v = (offset - o) / dt as f32;
-                        // A move after a pause starts the speed afresh.
-                        self.speed = if dt > FLING_STILL { v } else { 0.5 * self.speed + 0.5 * v };
-                        self.moved = Some((now, offset));
-                    }
-                }
-                Some(_) => {}
-                None => self.moved = Some((now, offset)),
-            }
+            self.record_move(offset, now);
             self.offset = offset;
             self.loose = false;
         }
@@ -413,17 +488,22 @@ impl Scroll {
     pub fn release_with_fling(&mut self, pitch: f32, max: f32, per: usize, fling_s: f32, now: f64) -> bool {
         let was = self.dragging;
         if was && pitch > 0.0 {
-            let still = self.moved.is_none_or(|(t, _)| now - t > FLING_STILL);
             let reach = per.max(1) as f32 * pitch;
-            let on = if still { 0.0 } else { (self.speed * fling_s).clamp(-reach, reach) };
+            let on = (self.speed(now) * fling_s).clamp(-reach, reach);
             self.offset = (((self.offset + on) / pitch).round() * pitch).clamp(0.0, max.max(0.0));
         }
+        self.end_drag();
+        was
+    }
+
+    fn end_drag(&mut self) {
         self.press = None;
         self.press_y = None;
         self.dragging = false;
         self.speed = 0.0;
+        self.has_speed = false;
+        self.visual = 0.0;
         self.moved = None;
-        was
     }
 
     pub fn dragging(&self) -> bool {
@@ -653,6 +733,40 @@ mod tests {
     /// Eight cards 216 apart (a gap of 16), six of them in view.
     const PITCH: f32 = 216.0;
     const VIEW: f32 = 6.0 * PITCH - 16.0;
+
+    #[test]
+    fn touch_tracks_from_engagement_and_reverses_immediately_past_the_ends() {
+        let mut s = Scroll::default();
+        s.begin_touch_drag(192.0, 0.0);
+        assert_eq!(s.drag_rubber(192.0, PITCH, 0.0), 0.0);
+        assert_eq!(s.drag_rubber(212.0, PITCH, 0.02), -7.0);
+        assert_eq!(s.offset, 0.0);
+        assert_eq!(s.drag_rubber(210.0, PITCH, 0.04), -5.0);
+        assert_eq!(s.drag_rubber(200.0, PITCH, 0.06), 5.0);
+        assert_eq!(s.drag_rubber(-31.0, PITCH, 0.08), PITCH + 7.0);
+        assert_eq!(s.offset, PITCH);
+        assert_eq!(s.release_touch(PITCH + 7.0, PITCH, PITCH, 3, true, 0.08), 0.0);
+        assert_eq!(s.offset, PITCH);
+    }
+
+    #[test]
+    fn touch_hands_off_the_first_sample_and_snaps_by_shelf_type() {
+        let mut s = Scroll::default();
+        let max = 10.0 * PITCH;
+        s.begin_touch_drag(192.0, 0.0);
+        let x = s.drag_rubber(186.0, max, 0.02);
+        assert_eq!(x, 6.0);
+        assert!((s.release_touch(x, PITCH, max, 3, true, 0.02) - 300.0).abs() < 0.01);
+        assert_eq!(s.offset, PITCH);
+        s.begin_touch_drag(100.0, 1.0);
+        let x = s.drag_rubber(160.0, max, 1.1);
+        assert_eq!(s.release_touch(x, PITCH, max, 3, true, 1.2), 0.0);
+        assert_eq!(s.offset, 0.0);
+        s.begin_touch_drag(100.0, 2.0);
+        let x = s.drag_rubber(60.0, max, 2.02);
+        s.release_touch(x, PITCH, max, 8, false, 2.02);
+        assert_eq!(s.offset, 3.0 * PITCH);
+    }
 
     #[test]
     fn a_row_scrolls_between_its_ends() {

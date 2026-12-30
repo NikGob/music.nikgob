@@ -12,6 +12,7 @@ pub struct SettingsStrings {
     pub tab_services: &'static str,
     pub tab_downloads: &'static str,
     pub tab_net: &'static str,
+    pub tab_storage: &'static str,
     pub tab_system: &'static str,
     pub level_simple: &'static str,
     pub level_deep: &'static str,
@@ -37,6 +38,7 @@ pub static RU: SettingsStrings = SettingsStrings {
     tab_services: "Сервисы",
     tab_downloads: "Загрузки",
     tab_net: "Mesh-сеть",
+    tab_storage: "Хранилище",
     tab_system: "Система",
     level_simple: "Просто",
     level_deep: "Подробно",
@@ -62,6 +64,7 @@ pub static EN: SettingsStrings = SettingsStrings {
     tab_services: "Services",
     tab_downloads: "Downloads",
     tab_net: "Mesh",
+    tab_storage: "Storage",
     tab_system: "System",
     level_simple: "Simple",
     level_deep: "Detailed",
@@ -88,14 +91,14 @@ locale_table! {
     { Ru => RU, En => EN }
 }
 
-/// The seven settings tabs' labels in `loc`, in the order `settings_help::TABS` lists them.
-pub const fn tabs_in(loc: Locale) -> [&'static str; 7] {
+/// The eight settings tabs' labels in `loc`, in the order `settings_help::TABS` lists them.
+pub const fn tabs_in(loc: Locale) -> [&'static str; 8] {
     let s = settings_in(loc);
-    [s.tab_music, s.tab_lyrics, s.tab_look, s.tab_services, s.tab_downloads, s.tab_net, s.tab_system]
+    [s.tab_music, s.tab_lyrics, s.tab_look, s.tab_services, s.tab_downloads, s.tab_net, s.tab_storage, s.tab_system]
 }
 
-/// The seven settings tabs' labels in the active process locale.
-pub fn tabs() -> [&'static str; 7] {
+/// The eight settings tabs' labels in the active process locale.
+pub fn tabs() -> [&'static str; 8] {
     tabs_in(locale())
 }
 
@@ -2485,8 +2488,8 @@ mod tests {
 
     #[test]
     fn tab_labels_cover_both_locales_in_order() {
-        assert_eq!(tabs_in(Locale::Ru), ["Музыка", "Текст", "Вид", "Сервисы", "Загрузки", "Mesh-сеть", "Система"]);
-        assert_eq!(tabs_in(Locale::En), ["Music", "Lyrics", "Appearance", "Services", "Downloads", "Mesh", "System"]);
+        assert_eq!(tabs_in(Locale::Ru), ["Музыка", "Текст", "Вид", "Сервисы", "Загрузки", "Mesh-сеть", "Хранилище", "Система"]);
+        assert_eq!(tabs_in(Locale::En), ["Music", "Lyrics", "Appearance", "Services", "Downloads", "Mesh", "Storage", "System"]);
     }
 
     #[test]

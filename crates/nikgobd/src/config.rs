@@ -30,6 +30,8 @@ pub struct Config {
     /// The sound analysis and the file checks in the background. Off by
     /// default: a Raspberry Pi gets their results from the PC.
     pub background_compute: bool,
+    /// Optional startup override for the automatic update switch saved in prefs.
+    pub auto_update: Option<bool>,
     /// env_logger filters: `info`, `debug`, `info,nikgob_runtime=debug`.
     pub log: String,
     /// The local API (REST, `/docs`): on by default, it is how this player
@@ -64,6 +66,7 @@ impl Default for Config {
             masters_dir: None,
             output_device: None,
             background_compute: false,
+            auto_update: None,
             log: "info".to_owned(),
             api: true,
             api_address: None,
@@ -174,7 +177,7 @@ pub fn parse(text: &str) -> Result<Config, String> {
 
 /// `NIKGOBD_DATA_DIR`, `NIKGOBD_LIBRARY_DIR`, `NIKGOBD_MASTERS_DIR`,
 /// `NIKGOBD_OUTPUT_DEVICE`, `NIKGOBD_BACKGROUND_COMPUTE` (`1`/`0`,
-/// `true`/`false`), `NIKGOBD_LOG`, `NIKGOBD_NAME` and `NIKGOBD_MESH` over
+/// `true`/`false`), `NIKGOBD_AUTO_UPDATE`, `NIKGOBD_LOG`, `NIKGOBD_NAME` and `NIKGOBD_MESH` over
 /// the file; an empty value is none.
 pub fn apply_env(cfg: &mut Config, var: impl Fn(&str) -> Option<String>) {
     let var = |k: &str| var(k).map(|v| v.trim().to_owned()).filter(|v| !v.is_empty());
@@ -195,6 +198,13 @@ pub fn apply_env(cfg: &mut Config, var: impl Fn(&str) -> Option<String>) {
             "1" | "true" | "yes" | "on" => cfg.background_compute = true,
             "0" | "false" | "no" | "off" => cfg.background_compute = false,
             other => eprintln!("NIKGOBD_BACKGROUND_COMPUTE={other}: not a yes or no, left as it was"),
+        }
+    }
+    if let Some(v) = var("NIKGOBD_AUTO_UPDATE") {
+        match v.to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" | "on" => cfg.auto_update = Some(true),
+            "0" | "false" | "no" | "off" => cfg.auto_update = Some(false),
+            other => eprintln!("NIKGOBD_AUTO_UPDATE={other}: not a yes or no, left as it was"),
         }
     }
     if let Some(v) = var("NIKGOBD_LOG") {
@@ -269,6 +279,26 @@ mod tests {
         assert!(!Config::default().interactive_pairing());
         assert_eq!(cfg.name.as_deref(), Some("Raspberry Pi"));
         assert_eq!(cfg.mesh_kind(), nikgob_view::MeshKind::Pi);
+    }
+
+    #[test]
+    fn automatic_updates_use_saved_prefs_unless_overridden() {
+        assert_eq!(parse(EXAMPLE).unwrap().auto_update, None);
+        for enabled in [true, false] {
+            let mut cfg = parse(&format!("auto_update = {enabled}")).unwrap();
+            assert_eq!(cfg.auto_update, Some(enabled));
+            for value in ["maybe", "", "  "] {
+                apply_env(&mut cfg, |k| (k == "NIKGOBD_AUTO_UPDATE").then(|| value.to_owned()));
+                assert_eq!(cfg.auto_update, Some(enabled));
+            }
+            for (value, want) in [
+                ("1", true), ("0", false), ("TRUE", true), ("false", false),
+                (" yes ", true), ("no", false), ("On", true), ("off", false),
+            ] {
+                apply_env(&mut cfg, |k| (k == "NIKGOBD_AUTO_UPDATE").then(|| value.to_owned()));
+                assert_eq!(cfg.auto_update, Some(want));
+            }
+        }
     }
 
     #[test]

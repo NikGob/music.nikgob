@@ -47,6 +47,545 @@ fn unlike_prefix(service: Service) -> String {
     format!("unliked_here.{}.", service.as_str())
 }
 
+/// Local cache key in `meta` remembering a track's original live
+/// `likes.updated_at` right before a remote `gone` unliked it
+/// (`"{tombstone_at}|{prev_liked_at}|{device}|{service}"`), keyed per track
+/// (and copied onto linked recording twins) so a transient remote omission can
+/// restore its original chronological slot across services without overriding
+/// an explicit local or Mesh unlike.
+fn remote_gone_key_str(track: &str) -> String {
+    format!("{}remote_gone.{track}", import::CACHE_PREFIX)
+}
+
+fn remote_gone_key(track: TrackId) -> String {
+    remote_gone_key_str(&track.to_string())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RemoteGoneState {
+    /// No `remote_gone` marker recorded for this track.
+    None,
+    /// Marker matches the current tombstone (`stored_tomb == tomb_at` and same
+    /// writer across the recording group): transient remote omission.
+    Matches,
+    /// Marker exists, but the current tombstone disagrees (different timestamp
+    /// or writer, locally or on a linked twin): overwritten by an explicit
+    /// local or Mesh unlike.
+    Overridden,
+}
+
+fn track_like_row_full_in(tx: &Connection, track: TrackId) -> Result<Option<(i64, bool, String)>> {
+    Ok(tx
+        .prepare_cached(
+            "SELECT updated_at, deleted != 0, updated_by FROM likes WHERE target_kind = 'track' AND target_id = ?1",
+        )?
+        .query_row([track.to_string()], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .optional()?)
+}
+
+fn read_remote_gone_state_in(
+    tx: &Connection,
+    track: TrackId,
+    tombstone_at: i64,
+    updated_by: &str,
+) -> Result<RemoteGoneState> {
+    let Some(v) = meta_get(tx, &remote_gone_key(track))? else {
+        return Ok(RemoteGoneState::None);
+    };
+    let mut parts = v.splitn(4, '|');
+    let (Some(at_str), Some(prev_str)) = (parts.next(), parts.next()) else {
+        return Ok(RemoteGoneState::None);
+    };
+    let (Ok(at), Ok(_)) = (at_str.parse::<i64>(), prev_str.parse::<i64>()) else {
+        return Ok(RemoteGoneState::None);
+    };
+    let stored_by = parts.next();
+    if at != tombstone_at || stored_by.is_some_and(|b| b != updated_by) {
+        return Ok(RemoteGoneState::Overridden);
+    }
+    let mut stmt = tx.prepare_cached(
+        "SELECT updated_at, deleted != 0, updated_by FROM likes WHERE target_kind = 'track' AND target_id = ?1",
+    )?;
+    for twin in crate::recordings::twins_in(tx, &track.to_string())? {
+        if let Some((twin_at, twin_del, twin_by)) = stmt
+            .query_row([&twin], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, bool>(1)?, r.get::<_, String>(2)?))
+            })
+            .optional()?
+            && twin_del
+            && (twin_at != at || stored_by.is_some_and(|b| b != twin_by.as_str()))
+        {
+            return Ok(RemoteGoneState::Overridden);
+        }
+    }
+    Ok(RemoteGoneState::Matches)
+}
+
+fn record_remote_gone_group_in(
+    tx: &Connection,
+    track: TrackId,
+    tombstone_at: i64,
+    prev_at: i64,
+    device: &str,
+    service: Service,
+) -> Result<()> {
+    let val = format!("{tombstone_at}|{prev_at}|{device}|{}", service.as_str());
+    let tid = track.to_string();
+    meta_set(tx, &remote_gone_key_str(&tid), &val)?;
+    for twin in crate::recordings::twins_in(tx, &tid)? {
+        meta_set(tx, &remote_gone_key_str(&twin), &val)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn drop_remote_gone_group_in(tx: &Connection, track: TrackId) -> Result<()> {
+    let tid = track.to_string();
+    tx.execute("DELETE FROM meta WHERE key = ?1", [remote_gone_key_str(&tid)])?;
+    for twin in crate::recordings::twins_in(tx, &tid)? {
+        tx.execute("DELETE FROM meta WHERE key = ?1", [remote_gone_key_str(&twin)])?;
+    }
+    Ok(())
+}
+
+/// Whether `track` or any of its linked recording twins still has a
+/// `remote_like` row or a pending `unliked_here` entry in `meta` (across
+/// all services when `only_service` is `None`, or on that service alone).
+fn group_still_tracked_remotely_in(
+    tx: &Connection,
+    tid: &str,
+    only_service: Option<Service>,
+) -> Result<bool> {
+    let mut group_ids = vec![tid.to_owned()];
+    group_ids.extend(crate::recordings::twins_in(tx, tid)?);
+    for member in &group_ids {
+        let has_remote: bool = match only_service {
+            Some(svc) => tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM remote_like WHERE service = ?1 AND track_id = ?2)",
+                params![svc.as_str(), member],
+                |r| r.get(0),
+            )?,
+            None => tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM remote_like WHERE track_id = ?1)",
+                [member],
+                |r| r.get(0),
+            )?,
+        };
+        if has_remote {
+            return Ok(true);
+        }
+        for ext in externals_of(tx, EntityKind::Track, member)? {
+            if only_service.is_some_and(|svc| ext.service != svc) {
+                continue;
+            }
+            let ukey = format!("{}{}", unlike_prefix(ext.service), ext.id);
+            if meta_get(tx, &ukey)?.is_some() {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+fn strip_remote_gone_origin(value: &str) -> Option<String> {
+    let mut parts = value.splitn(4, '|');
+    let at = parts.next()?;
+    let prev = parts.next()?;
+    let device = parts.next()?;
+    parts.next()?;
+    Some(format!("{at}|{prev}|{device}"))
+}
+
+/// Settles an `Overridden` `remote_gone` marker for `track`'s recording group
+/// once `service` confirms absence (either in `gone` or at the end of a
+/// non-partial pull):
+/// * Drops stale markers for tracks with no tombstone (`None` or live like).
+/// * Never touches active `Matches` markers or markers whose `origin_service`
+///   belongs to a different service.
+/// * Drops the group marker when no service tracks the group anymore; if
+///   `service` is the origin and has confirmed absence on itself while another
+///   service still tracks the group, strips the `|{service}` origin lock so
+///   the remaining service can drop the marker once it settles too.
+fn settle_overridden_remote_gone_in(
+    tx: &Connection,
+    track: TrackId,
+    service: Service,
+) -> Result<()> {
+    let tid = track.to_string();
+    let Some(value) = meta_get(tx, &remote_gone_key_str(&tid))? else {
+        return Ok(());
+    };
+    match track_like_row_full_in(tx, track)? {
+        None | Some((_, false, _)) => {
+            drop_remote_gone_group_in(tx, track)?;
+        }
+        Some((tomb_at, true, updated_by)) => {
+            if read_remote_gone_state_in(tx, track, tomb_at, &updated_by)?
+                != RemoteGoneState::Overridden
+            {
+                return Ok(());
+            }
+            let origin_service = value.splitn(4, '|').nth(3).and_then(Service::parse);
+            if origin_service.is_some_and(|s| s != service) {
+                return Ok(());
+            }
+            if !group_still_tracked_remotely_in(tx, &tid, None)? {
+                drop_remote_gone_group_in(tx, track)?;
+            } else if origin_service == Some(service)
+                && !group_still_tracked_remotely_in(tx, &tid, Some(service))?
+                && let Some(stripped) = strip_remote_gone_origin(&value)
+            {
+                meta_set(tx, &remote_gone_key_str(&tid), &stripped)?;
+                for twin in crate::recordings::twins_in(tx, &tid)? {
+                    meta_set(tx, &remote_gone_key_str(&twin), &stripped)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn track_like_row_in(tx: &Connection, track: TrackId) -> Result<Option<(i64, bool)>> {
+    Ok(tx
+        .prepare_cached(
+            "SELECT updated_at, deleted != 0 FROM likes WHERE target_kind = 'track' AND target_id = ?1",
+        )?
+        .query_row([track.to_string()], |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()?)
+}
+
+fn live_anchor_ts_in(tx: &Connection, track: TrackId) -> Result<Option<i64>> {
+    let own = track_like_row_in(tx, track)?.and_then(|(ts, del)| (!del).then_some(ts));
+    let twin = crate::recordings::earliest_twin_like_in(tx, &track.to_string())?;
+    Ok(match (own, twin) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    })
+}
+
+/// Maximum `likes.updated_at` across `track` and all its live twin recordings,
+/// so a remote `gone` tombstone strictly supersedes every row in the group for
+/// LWW userdata merges without jumping to wall-clock `now`.
+fn max_group_like_ts_in(tx: &Connection, track: TrackId) -> Result<Option<i64>> {
+    let mut max_at = track_like_row_in(tx, track)?.map(|(ts, _)| ts);
+    let mut stmt = tx.prepare_cached(
+        "SELECT updated_at FROM likes WHERE target_kind = 'track' AND target_id = ?1",
+    )?;
+    for twin in crate::recordings::twins_in(tx, &track.to_string())? {
+        if let Some(ts) = stmt.query_row([&twin], |r| r.get::<_, i64>(0)).optional()? {
+            max_at = Some(max_at.map_or(ts, |m| m.max(ts)));
+        }
+    }
+    Ok(max_at)
+}
+
+/// Computes `count` timestamps (newest-first: `out[0]` newest, `out[count-1]`
+/// oldest) strictly below `upper` (when `upper > 0`), staying strictly inside
+/// `(lower, upper)` whenever `upper - lower >= 2` and never falling below
+/// `lower` on an adjacent 1 ms gap (`upper - lower == 1`).
+fn anchored_timestamps(
+    count: usize,
+    upper: Option<i64>,
+    lower: Option<i64>,
+    fallback_tick: impl FnOnce() -> i64,
+) -> Vec<i64> {
+    if count == 0 {
+        return Vec::new();
+    }
+    let k = count as i64;
+    match upper {
+        Some(u) => {
+            if let Some(l) = lower.filter(|&l| l < u) {
+                let span = i128::from(u) - i128::from(l);
+                let denom = i128::from(k) + 1;
+                if span >= denom {
+                    return (0..count)
+                        .map(|j| {
+                            let offset = (i128::from(j as i64 + 1) * span) / denom;
+                            ((i128::from(u) - offset) as i64).max(0)
+                        })
+                        .collect();
+                }
+                if span >= 2 {
+                    // Tight gap with at least one interior integer `[l + 1, u - 1]`:
+                    // spread monotonically inside `(l, u)` without touching either bound.
+                    let hi = u - 1;
+                    let lo = l + 1;
+                    let range = i128::from(hi) - i128::from(lo);
+                    let steps = i128::from((k - 1).max(1));
+                    return (0..count)
+                        .map(|j| {
+                            let offset = (i128::from(j as i64) * range) / steps;
+                            ((i128::from(hi) - offset) as i64).max(0)
+                        })
+                        .collect();
+                }
+                // Adjacent 1 ms gap (`u - l == 1`, no integer strictly between):
+                // stay strictly `< u` and never drop below `l` (new rows carry a
+                // higher `track.seq` so `ORDER BY updated_at DESC, seq DESC`
+                // still places them ahead of `lower`).
+                return vec![l.max(0); count];
+            }
+            // Tail below known anchors (or initial historical import below
+            // `existing_min`): space by 1 s when headroom permits so future
+            // anchored re-insertions fit cleanly between neighbors.
+            let step: i64 = if u > k.saturating_add(1).saturating_mul(1_000) {
+                1_000
+            } else {
+                1
+            };
+            (0..count)
+                .map(|j| u.saturating_sub((j as i64 + 1).saturating_mul(step)).max(0))
+                .collect()
+        }
+        None => {
+            let base = fallback_tick();
+            let step: i64 = if base > k.saturating_add(1).saturating_mul(1_000) {
+                1_000
+            } else {
+                1
+            };
+            (0..count)
+                .map(|j| base.saturating_sub((j as i64).saturating_mul(step)).max(0))
+                .collect()
+        }
+    }
+}
+
+/// One position in a service's newest-first liked list passed to
+/// [`Library::take_remote_likes_sync`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RemoteLikeItem {
+    /// Already known from a prior pull (`remote_like` or `remote_unlikes`):
+    /// never re-stamped; acts as a chronological anchor so any unknown track
+    /// appearing below it in the service's newest-first list is placed below
+    /// it rather than jumping to the top of «Любимые».
+    Known(Option<TrackId>),
+    /// Not yet recorded in `remote_like` (and not suppressed by
+    /// `remote_unlikes` or a recent local echo).
+    Add(StreamTrack),
+}
+
+struct PendingAnchored<'a> {
+    idx: usize,
+    stream: &'a StreamTrack,
+    track: TrackId,
+    /// `tombstone_at` when restoring a track previously unliked by a transient
+    /// remote `gone`.
+    gone_tombstone_at: Option<i64>,
+    twin_ts: Option<i64>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_anchored_entries_in(
+    lib: &Library,
+    tx: &Connection,
+    entries: &[(usize, &StreamTrack)],
+    songs: &std::collections::HashMap<String, StreamTrack>,
+    upper: Option<i64>,
+    lower: Option<i64>,
+    seen_at: UnixMs,
+    device: &nikgob_core::model::DeviceId,
+    anchor_ts: &mut [Option<i64>],
+    new: &mut Vec<TrackId>,
+) -> Result<()> {
+    let mut pending: Vec<PendingAnchored<'_>> = Vec::new();
+    let mut pending_tracks = std::collections::HashSet::new();
+    let mut dup_remotes: Vec<(&StreamTrack, TrackId)> = Vec::new();
+
+    // Upsert oldest-first so newly created tracks receive monotonically higher
+    // `track.seq` for newer items, preserving newest-first order in
+    // `liked_tracks` (`ORDER BY updated_at DESC, t.seq DESC`) even when a
+    // tight anchor gap forces tied timestamps.
+    let mut resolved: Vec<(usize, &StreamTrack, TrackId)> = Vec::with_capacity(entries.len());
+    for &(idx, t) in entries.iter().rev() {
+        let song = songs.get(&t.id.id).filter(|s| s.id.service == t.id.service);
+        let Ok(track) = upsert_stream_track_in(lib, tx, song.unwrap_or(t), None) else {
+            continue;
+        };
+        if song.is_some() {
+            set_external(tx, t.id.service, EntityKind::Track, &t.id.id, &track.to_string())?;
+        }
+        resolved.push((idx, t, track));
+    }
+    resolved.reverse();
+
+    for (idx, t, track) in resolved {
+        if pending_tracks.contains(&track) {
+            dup_remotes.push((t, track));
+            continue;
+        }
+        match track_like_row_full_in(tx, track)? {
+            Some((live_ts, false, _)) => {
+                anchor_ts[idx] = Some(live_ts);
+                put_remote_like_in(
+                    tx,
+                    &RemoteLike {
+                        remote: t.id.clone(),
+                        track_id: track,
+                        pulled: false,
+                        seen_at,
+                    },
+                )?;
+            }
+            Some((tomb_at, true, updated_by)) => {
+                match read_remote_gone_state_in(tx, track, tomb_at, &updated_by)? {
+                    RemoteGoneState::Matches => {
+                        let twin_ts =
+                            crate::recordings::earliest_twin_like_in(tx, &track.to_string())?;
+                        pending_tracks.insert(track);
+                        pending.push(PendingAnchored {
+                            idx,
+                            stream: t,
+                            track,
+                            gone_tombstone_at: Some(tomb_at),
+                            twin_ts,
+                        });
+                    }
+                    RemoteGoneState::Overridden => {
+                        // Keep the overridden `remote_gone` marker in place until
+                        // a genuine live like clears it in `set_like_in`, so a
+                        // second remote ID or twin returning in a later pull also
+                        // sees `Overridden` and never resurrects.
+                        put_remote_like_in(
+                            tx,
+                            &RemoteLike {
+                                remote: t.id.clone(),
+                                track_id: track,
+                                pulled: false,
+                                seen_at,
+                            },
+                        )?;
+                    }
+                    RemoteGoneState::None => {
+                        // Explicitly unliked locally (or via Mesh): do not resurrect
+                        // from a historical or below-anchor remote entry.
+                        put_remote_like_in(
+                            tx,
+                            &RemoteLike {
+                                remote: t.id.clone(),
+                                track_id: track,
+                                pulled: false,
+                                seen_at,
+                            },
+                        )?;
+                    }
+                }
+            }
+            None => {
+                let _ = crate::recordings::link_recording_for_liked_track_in(tx, &track.to_string())?;
+                if let Some((live_ts, false)) = track_like_row_in(tx, track)? {
+                    anchor_ts[idx] = Some(live_ts);
+                    put_remote_like_in(
+                        tx,
+                        &RemoteLike {
+                            remote: t.id.clone(),
+                            track_id: track,
+                            pulled: false,
+                            seen_at,
+                        },
+                    )?;
+                    continue;
+                }
+                if crate::recordings::has_tombstoned_twin_in(tx, &track.to_string())? {
+                    put_remote_like_in(
+                        tx,
+                        &RemoteLike {
+                            remote: t.id.clone(),
+                            track_id: track,
+                            pulled: false,
+                            seen_at,
+                        },
+                    )?;
+                    continue;
+                }
+                let twin_ts = crate::recordings::earliest_twin_like_in(tx, &track.to_string())?;
+                pending_tracks.insert(track);
+                pending.push(PendingAnchored {
+                    idx,
+                    stream: t,
+                    track,
+                    gone_tombstone_at: None,
+                    twin_ts,
+                });
+            }
+        }
+    }
+
+    let need_slots = pending.iter().filter(|p| p.twin_ts.is_none()).count();
+    let mut slot_times = anchored_timestamps(need_slots, upper, lower, || lib.tick()).into_iter();
+    let mut prev_emitted: Option<i64> = None;
+    let base_floor = lower.map_or(0, |l| {
+        if upper.is_some_and(|u| u.saturating_sub(l) >= 2) {
+            l.saturating_add(1).max(0)
+        } else {
+            l.max(0)
+        }
+    });
+
+    for p in pending {
+        let ts = if let Some(t0) = p.twin_ts {
+            p.gone_tombstone_at
+                .map_or(t0, |tomb_at| t0.max(tomb_at.saturating_add(1)))
+        } else {
+            let computed = slot_times.next().unwrap_or_else(|| lib.tick());
+            let (raw, floor) = match p.gone_tombstone_at {
+                Some(tomb_at) => {
+                    // Always strictly exceed `tomb_at` so JSON userdata LWW
+                    // (`userdata::merge_like`) never lets the older transient
+                    // tombstone overwrite this restored live like.
+                    let min_lww = tomb_at.saturating_add(1);
+                    let chosen = if upper.is_none_or(|u| min_lww < u) && lower.is_none_or(|l| min_lww > l) {
+                        min_lww
+                    } else if computed > tomb_at {
+                        computed
+                    } else {
+                        min_lww
+                    };
+                    (chosen, base_floor.max(min_lww))
+                }
+                None => (computed, base_floor),
+            };
+            let clamped = match prev_emitted {
+                Some(prev) if raw > prev => prev.saturating_sub(1).max(floor),
+                _ => raw,
+            };
+            prev_emitted = Some(clamped);
+            clamped
+        };
+        crate::playlists::set_like_in(
+            tx,
+            nikgob_core::model::LikeTarget::Track(p.track),
+            false,
+            ts,
+            device,
+        )?;
+        anchor_ts[p.idx] = Some(ts);
+        new.push(p.track);
+        put_remote_like_in(
+            tx,
+            &RemoteLike {
+                remote: p.stream.id.clone(),
+                track_id: p.track,
+                pulled: true,
+                seen_at,
+            },
+        )?;
+    }
+
+    for (t, track) in dup_remotes {
+        put_remote_like_in(
+            tx,
+            &RemoteLike {
+                remote: t.id.clone(),
+                track_id: track,
+                pulled: false,
+                seen_at,
+            },
+        )?;
+    }
+    Ok(())
+}
+
 /// The reasons of a track (aliased `track`) of its own to be a library
 /// track: a file (a local source, or no stream source and not a song only
 /// seen in a history), or what [`picked_reason!`] says.
@@ -1506,6 +2045,11 @@ impl Library {
     /// initial pull after logging into a streaming account so newly imported
     /// older remote likes are placed chronologically below any tracks the user
     /// already liked locally rather than jumping above them.
+    ///
+    /// When `historical` is `true`, `liked` is expected newest-first (matching
+    /// the service's own listing); when `false`, `liked` is processed in the
+    /// order given (oldest-first so later entries receive higher timestamps).
+    /// Prefer [`Self::take_remote_likes_sync`] for full position-aware sync.
     pub fn take_remote_likes_ordered(
         &self,
         liked: &[StreamTrack],
@@ -1514,69 +2058,360 @@ impl Library {
         seen_at: UnixMs,
         historical: bool,
     ) -> Result<(Vec<TrackId>, Vec<TrackId>)> {
+        let items: Vec<RemoteLikeItem> = if historical {
+            liked.iter().cloned().map(RemoteLikeItem::Add).collect()
+        } else {
+            liked.iter().rev().cloned().map(RemoteLikeItem::Add).collect()
+        };
+        self.take_remote_likes_sync(&items, songs, gone, seen_at, historical)
+    }
+
+    /// Position-aware remote likes sync in one transaction.
+    ///
+    /// `items` is ALWAYS **newest-first** (matching `StreamService::liked` and
+    /// `LikedHead::tracks`), carrying both unknown additions
+    /// ([`RemoteLikeItem::Add`]) and previously seen anchors
+    /// ([`RemoteLikeItem::Known`]):
+    /// * On an initial pull (`historical = true`), all new likes are placed
+    ///   chronologically below existing local likes in newest-first order, and
+    ///   explicit local tombstones are never resurrected.
+    /// * On subsequent pulls (`historical = false`), tracks strictly above the
+    ///   first known anchor are genuinely newly liked and land at the top of
+    ///   «Любимые» (unless already liked locally or matching an already-liked
+    ///   local recording twin). Tracks appearing *below* any known anchor
+    ///   (backfilled pages, re-appeared unavailable tracks, relinked video IDs)
+    ///   are placed strictly below their known anchor(s) and never jump to the
+    ///   top.
+    /// * Tracks in `gone` lose their `remote_like` row and are unliked only
+    ///   when `pulled` is true and no other `remote_like` (e.g. a relinked
+    ///   video ID on the same service or a like on another service) still
+    ///   references the track.
+    pub fn take_remote_likes_sync(
+        &self,
+        items: &[RemoteLikeItem],
+        songs: &std::collections::HashMap<String, StreamTrack>,
+        gone: &[RemoteLike],
+        seen_at: UnixMs,
+        historical: bool,
+    ) -> Result<(Vec<TrackId>, Vec<TrackId>)> {
         let device = self.device_id();
         self.write(|tx| {
-            let existing_min: Option<i64> = if historical {
-                tx.query_row(
-                    "SELECT MIN(updated_at) FROM likes WHERE target_kind = 'track' AND deleted = 0",
-                    [],
-                    |r| r.get(0),
-                )?
-            } else {
-                None
-            };
-            let mut hist_ts = existing_min.map(|m| (m - 1).max(1));
-            let mut new = Vec::new();
-            for t in liked {
-                let song = songs.get(&t.id.id).filter(|s| s.id.service == t.id.service);
-                let Ok(track) = upsert_stream_track_in(self, tx, song.unwrap_or(t), None) else {
-                    continue;
+            let existing_min: Option<i64> = tx.query_row(
+                "SELECT MIN(updated_at) FROM likes WHERE target_kind = 'track' AND deleted = 0",
+                [],
+                |r| r.get(0),
+            )?;
+            let first_seen_idx = items
+                .iter()
+                .position(|it| matches!(it, RemoteLikeItem::Known(_)));
+            let mut anchor_ts: Vec<Option<i64>> = Vec::with_capacity(items.len());
+            for it in items {
+                let ts = match it {
+                    RemoteLikeItem::Known(Some(tid)) => live_anchor_ts_in(tx, *tid)?,
+                    _ => None,
                 };
-                if song.is_some() {
-                    set_external(tx, t.id.service, EntityKind::Track, &t.id.id, &track.to_string())?;
-                }
-                let here = crate::playlists::is_liked_in(tx, nikgob_core::model::LikeTarget::Track(track))?;
-                if !here {
-                    // Inherit any twin recording's existing timestamp first; on
-                    // an initial historical pull into a library that already has
-                    // local likes, keep imported remote likes strictly older than
-                    // existing local likes, descending so newest remote likes stay
-                    // ahead of older ones.
-                    let twin_ts = crate::recordings::earliest_twin_like_in(tx, &track.to_string())?;
-                    let ts = if let Some(t0) = twin_ts {
-                        t0
-                    } else if let Some(h) = hist_ts.as_mut() {
-                        let out = *h;
-                        *h = (*h - 1).max(1);
-                        out
-                    } else {
-                        self.tick()
-                    };
-                    crate::playlists::set_like_in(tx, nikgob_core::model::LikeTarget::Track(track), false, ts, &device)?;
-                    new.push(track);
-                }
-                put_remote_like_in(
-                    tx,
-                    &RemoteLike {
-                        remote: t.id.clone(),
-                        track_id: track,
-                        pulled: !here,
-                        seen_at,
-                    },
-                )?;
+                anchor_ts.push(ts);
             }
+
+            let mut new = Vec::new();
+            if historical {
+                let all_adds: Vec<(usize, &StreamTrack)> = items
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, it)| match it {
+                        RemoteLikeItem::Add(t) => Some((i, t)),
+                        RemoteLikeItem::Known(_) => None,
+                    })
+                    .collect();
+                if !all_adds.is_empty() {
+                    apply_anchored_entries_in(
+                        self,
+                        tx,
+                        &all_adds,
+                        songs,
+                        existing_min,
+                        None,
+                        seen_at,
+                        &device,
+                        &mut anchor_ts,
+                        &mut new,
+                    )?;
+                }
+            } else {
+                let mut idx = 0;
+                while idx < items.len() {
+                    if !matches!(items[idx], RemoteLikeItem::Add(_)) {
+                        idx += 1;
+                        continue;
+                    }
+                    let run_start = idx;
+                    while idx < items.len() && matches!(items[idx], RemoteLikeItem::Add(_)) {
+                        idx += 1;
+                    }
+                    let run_end = idx;
+                    let is_top_run = first_seen_idx.is_none_or(|first_known| run_end <= first_known);
+                    if is_top_run {
+                        let mut resolved: Vec<(&StreamTrack, TrackId, bool)> = Vec::new();
+                        // Upsert oldest-first so `t.seq DESC` preserves newest-first
+                        // order if two top-run additions ever tie on timestamp.
+                        for it in items[run_start..run_end].iter().rev() {
+                            let RemoteLikeItem::Add(t) = it else { continue };
+                            let song = songs.get(&t.id.id).filter(|s| s.id.service == t.id.service);
+                            let Ok(track) = upsert_stream_track_in(self, tx, song.unwrap_or(t), None) else {
+                                continue;
+                            };
+                            if song.is_some() {
+                                set_external(
+                                    tx,
+                                    t.id.service,
+                                    EntityKind::Track,
+                                    &t.id.id,
+                                    &track.to_string(),
+                                )?;
+                            }
+                            let mut here = crate::playlists::is_liked_in(
+                                tx,
+                                nikgob_core::model::LikeTarget::Track(track),
+                            )?;
+                            if !here {
+                                let _ = crate::recordings::link_recording_for_liked_track_in(
+                                    tx,
+                                    &track.to_string(),
+                                )?;
+                                here = crate::playlists::is_liked_in(
+                                    tx,
+                                    nikgob_core::model::LikeTarget::Track(track),
+                                )?;
+                            }
+                            resolved.push((t, track, here));
+                        }
+                        // Already oldest-first so `self.tick()` gives the newest
+                        // like at index 0 the highest timestamp.
+                        for (t, track, already_here) in resolved {
+                            let here = already_here
+                                || crate::playlists::is_liked_in(
+                                    tx,
+                                    nikgob_core::model::LikeTarget::Track(track),
+                                )?;
+                            let mut pulled = !here;
+                            if !here {
+                                let twin_ts =
+                                    crate::recordings::earliest_twin_like_in(tx, &track.to_string())?;
+                                let gone_state = match track_like_row_full_in(tx, track)? {
+                                    Some((tomb_at, true, updated_by)) => Some((
+                                        tomb_at,
+                                        read_remote_gone_state_in(tx, track, tomb_at, &updated_by)?,
+                                    )),
+                                    _ => None,
+                                };
+                                if matches!(gone_state, Some((_, RemoteGoneState::Overridden))) {
+                                    // An explicit local or Mesh unlike overwrote our
+                                    // transient `remote_gone`: do not resurrect, and
+                                    // keep the marker until a genuine live like clears
+                                    // it in `set_like_in` so any other remote ID or
+                                    // linked twin returning in this or a later pull
+                                    // also sees `Overridden`.
+                                    pulled = false;
+                                } else {
+                                    let gone_restore = match gone_state {
+                                        Some((tomb_at, RemoteGoneState::Matches)) => {
+                                            Some(tomb_at.saturating_add(1))
+                                        }
+                                        _ => None,
+                                    };
+                                    let min_lww =
+                                        gone_state.map(|(tomb_at, _)| tomb_at.saturating_add(1));
+                                    let mut ts = match (twin_ts, gone_restore) {
+                                        (Some(t0), Some(g)) => t0.max(g),
+                                        (Some(t0), None) => t0,
+                                        (None, Some(g)) => g,
+                                        (None, None) => self.tick(),
+                                    };
+                                    if let Some(m) = min_lww {
+                                        ts = ts.max(m);
+                                    }
+                                    crate::playlists::set_like_in(
+                                        tx,
+                                        nikgob_core::model::LikeTarget::Track(track),
+                                        false,
+                                        ts,
+                                        &device,
+                                    )?;
+                                    new.push(track);
+                                }
+                            }
+                            put_remote_like_in(
+                                tx,
+                                &RemoteLike {
+                                    remote: t.id.clone(),
+                                    track_id: track,
+                                    pulled,
+                                    seen_at,
+                                },
+                            )?;
+                        }
+                    } else {
+                        let upper = anchor_ts[..run_start]
+                            .iter()
+                            .flatten()
+                            .copied()
+                            .min()
+                            .or(existing_min);
+                        let lower = upper.and_then(|u| {
+                            anchor_ts[run_end..]
+                                .iter()
+                                .flatten()
+                                .copied()
+                                .find(|&l| l < u)
+                        });
+                        let run_entries: Vec<(usize, &StreamTrack)> = (run_start..run_end)
+                            .filter_map(|i| match &items[i] {
+                                RemoteLikeItem::Add(t) => Some((i, t)),
+                                RemoteLikeItem::Known(_) => None,
+                            })
+                            .collect();
+                        apply_anchored_entries_in(
+                            self,
+                            tx,
+                            &run_entries,
+                            songs,
+                            upper,
+                            lower,
+                            seen_at,
+                            &device,
+                            &mut anchor_ts,
+                            &mut new,
+                        )?;
+                    }
+                }
+            }
+
             let mut unliked = Vec::new();
             for k in gone {
+                // Read the live `pulled` bit from SQLite BEFORE deleting so a
+                // `pulled = 1` transferred by an earlier entry in the same
+                // `gone` batch is never lost to a stale input snapshot.
+                let live_pulled: bool = tx
+                    .query_row(
+                        "SELECT pulled FROM remote_like WHERE service = ?1 AND remote_id = ?2",
+                        params![k.remote.service.as_str(), k.remote.id],
+                        |r| r.get(0),
+                    )
+                    .optional()?
+                    .unwrap_or(false);
+                let pulled = k.pulled || live_pulled;
                 tx.execute(
                     "DELETE FROM remote_like WHERE service = ?1 AND remote_id = ?2",
                     params![k.remote.service.as_str(), k.remote.id],
                 )?;
-                if k.pulled && crate::playlists::is_liked_in(tx, nikgob_core::model::LikeTarget::Track(k.track_id))? {
-                    crate::playlists::set_like_in(tx, nikgob_core::model::LikeTarget::Track(k.track_id), true, self.tick(), &device)?;
+                let tid = k.track_id.to_string();
+                let mut group_ids = vec![tid.clone()];
+                group_ids.extend(crate::recordings::twins_in(tx, &tid)?);
+                let mut remaining_ids = Vec::new();
+                for member in &group_ids {
+                    let has_remote: bool = tx.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM remote_like WHERE track_id = ?1)",
+                        [member],
+                        |r| r.get(0),
+                    )?;
+                    if has_remote {
+                        remaining_ids.push(member.as_str());
+                    }
+                }
+                if !remaining_ids.is_empty() {
+                    if pulled {
+                        let same_service_remaining: bool = tx.query_row(
+                            "SELECT EXISTS(SELECT 1 FROM remote_like WHERE service = ?1 AND track_id = ?2)",
+                            params![k.remote.service.as_str(), &tid],
+                            |r| r.get(0),
+                        )?;
+                        if same_service_remaining {
+                            tx.execute(
+                                "UPDATE remote_like SET pulled = 1 WHERE service = ?1 AND track_id = ?2",
+                                params![k.remote.service.as_str(), &tid],
+                            )?;
+                        } else {
+                            for member in remaining_ids {
+                                tx.execute(
+                                    "UPDATE remote_like SET pulled = 1 WHERE track_id = ?1",
+                                    [member],
+                                )?;
+                            }
+                        }
+                    } else {
+                        settle_overridden_remote_gone_in(tx, k.track_id, k.remote.service)?;
+                    }
+                    continue;
+                }
+                if pulled
+                    && let Some((prev_at, false)) = track_like_row_in(tx, k.track_id)?
+                {
+                    // Tombstone strictly above every row in the recording group
+                    // (for LWW userdata merges) without jumping to wall-clock
+                    // `now`, so a transient omission that returns can restore at
+                    // `tombstone_at + 1` in its original chronological spot.
+                    let base_at = max_group_like_ts_in(tx, k.track_id)?.unwrap_or(prev_at);
+                    let tombstone_at = base_at.saturating_add(1);
+                    crate::playlists::set_like_in(
+                        tx,
+                        nikgob_core::model::LikeTarget::Track(k.track_id),
+                        true,
+                        tombstone_at,
+                        &device,
+                    )?;
+                    record_remote_gone_group_in(
+                        tx,
+                        k.track_id,
+                        tombstone_at,
+                        prev_at,
+                        device.as_str(),
+                        k.remote.service,
+                    )?;
                     unliked.push(k.track_id);
+                } else {
+                    settle_overridden_remote_gone_in(tx, k.track_id, k.remote.service)?;
                 }
             }
             Ok((new, unliked))
+        })
+    }
+
+    /// Clears stale `Overridden` `remote_gone` markers originating from
+    /// `service` once a non-partial full pull confirms no `remote_like` or
+    /// pending `unliked_here` remains anywhere in the track's recording group.
+    /// When `service` is the origin and has confirmed full absence on itself
+    /// while another service still holds a pending unlike/like, strips the
+    /// origin lock so the remaining service can clear the marker once it
+    /// settles too. Never touches active `Matches` markers.
+    pub fn sweep_overridden_remote_gone(&self, service: Service) -> Result<()> {
+        let prefix = format!("{}remote_gone.", import::CACHE_PREFIX);
+        let has_any: bool = self.read(|c| {
+            Ok(c.query_row(
+                "SELECT EXISTS(SELECT 1 FROM meta WHERE substr(key, 1, length(?1)) = ?1)",
+                [&prefix],
+                |r| r.get(0),
+            )?)
+        })?;
+        if !has_any {
+            return Ok(());
+        }
+        self.write(|tx| {
+            let keys: Vec<String> = {
+                let mut stmt = tx.prepare_cached(
+                    "SELECT key FROM meta WHERE substr(key, 1, length(?1)) = ?1",
+                )?;
+                let rows = stmt.query_map([&prefix], |r| r.get::<_, String>(0))?;
+                rows.collect::<rusqlite::Result<_>>()?
+            };
+            for key in keys {
+                let raw_tid = &key[prefix.len()..];
+                let Ok(track) = parse::<TrackId>(raw_tid) else {
+                    tx.execute("DELETE FROM meta WHERE key = ?1", [&key])?;
+                    continue;
+                };
+                settle_overridden_remote_gone_in(tx, track, service)?;
+            }
+            Ok(())
         })
     }
 

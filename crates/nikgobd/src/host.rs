@@ -110,6 +110,10 @@ impl Host {
                 // user data goes between devices by the sync.
                 userdata_export: false,
                 initial_network_offline: false,
+                headless_daemon: true,
+                log_dir: Some(paths.data.join("logs")),
+                data_dir: Some(paths.data.clone()),
+                cache_dir: Some(paths.data.join("cache")),
                 ..RuntimeOptions::default()
             },
         );
@@ -199,6 +203,9 @@ fn apply_api(settings: &mut Settings, cfg: &Config) -> bool {
 /// one; `devices` are the outputs there are.
 fn prefs_for(paths: &Paths, cfg: &Config, devices: Vec<String>) -> Prefs {
     let mut p = read_prefs(&paths.prefs);
+    if let Some(au) = cfg.auto_update {
+        p.auto_update = au;
+    }
     p.library_dir = paths.library_dir.clone();
     if p.inbox_dir.as_os_str().is_empty() {
         p.inbox_dir = paths.data.join("Inbox");
@@ -228,6 +235,21 @@ mod tests {
     use std::path::PathBuf;
 
     use super::*;
+
+    #[test]
+    fn automatic_updates_preserve_the_remote_choice_unless_configured() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = Config { data_dir: Some(dir.path().to_owned()), ..Config::default() };
+        let paths = Paths::of(&cfg);
+        for saved in [true, false] {
+            let prefs = Prefs { auto_update: saved, ..Prefs::default() };
+            std::fs::write(&paths.prefs, serde_json::to_vec(&prefs).unwrap()).unwrap();
+            for value in [None, Some(false), Some(true)] {
+                cfg.auto_update = value;
+                assert_eq!(prefs_for(&paths, &cfg, Vec::new()).auto_update, value.unwrap_or(saved));
+            }
+        }
+    }
 
     #[test]
     fn the_config_sets_the_folders_and_the_output_over_the_saved_prefs() {

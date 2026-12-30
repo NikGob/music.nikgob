@@ -34,8 +34,9 @@ use std::f32::consts::TAU;
 
 use egui::{Align, Layout, Pos2, Rect, Sense, Stroke, Ui, UiBuilder, Vec2, pos2, vec2};
 use nikgob_core::i18n;
+use nikgob_core::i18n::mesh::{fmt_peer_version, fmt_version_tag};
 use nikgob_view::{
-    ApiActor, ApiTokenView, Command, MeshKind, MeshNearbyView, MeshNodeView, MeshScope,
+    ApiActor, ApiTokenView, Command, MeshKind, MeshNearbyView, MeshNodeView, MeshPeerUpdateStatus, MeshScope,
     MeshTransfer, MeshView, RemoteHow, Route, ViewState,
 };
 
@@ -156,6 +157,7 @@ struct Dev<'a> {
     kind: MeshKind,
     look: Look,
     node: Option<&'a MeshNodeView>,
+    can_manage_updates: bool,
     playing: Option<DevPlaying>,
     /// The bar's parts and the number under it.
     bar: Option<(f32, f32)>,
@@ -199,6 +201,7 @@ fn devices<'a>(state: &'a ViewState, wall: i64) -> Vec<Dev<'a>> {
         kind: m.this.kind,
         look: mesh_ui::this_look(state),
         node: None,
+        can_manage_updates: false,
         playing: here,
         bar: this_bar,
         number: this_number,
@@ -220,6 +223,7 @@ fn devices<'a>(state: &'a ViewState, wall: i64) -> Vec<Dev<'a>> {
             kind: n.kind,
             look: mesh_ui::node_look(n),
             node: Some(n),
+            can_manage_updates: !m.is_guest(),
             playing,
             bar,
             number,
@@ -1002,7 +1006,7 @@ fn card(ui: &mut Ui, rect: Rect, d: &Dev<'_>, loc: i18n::Locale, selected: bool,
     let inner = rect.shrink(CARD_PAD);
     let mut clip_ui = ui.new_child(UiBuilder::new().max_rect(rect).id_salt(("mesh-map-card-ui", d.id)));
     clip_ui.set_clip_rect(rect.intersect(ui.clip_rect()));
-    // Top: the shape, the name, «Гость».
+    // Measure both marks before giving the device name the remaining space.
     let top = Rect::from_min_size(inner.min, vec2(inner.width(), 36.0));
     let avatar = if hub { 40.0 } else { 36.0 };
     mesh_ui::paint_avatar(&clip_ui, pos2(top.left() + avatar * 0.5, top.center().y), avatar, &format!("map-{}", d.id), d.kind, d.look);
@@ -1012,8 +1016,12 @@ fn card(ui: &mut Ui, rect: Rect, d: &Dev<'_>, loc: i18n::Locale, selected: bool,
     if guest {
         guest_mark(&mut right, loc);
     }
+    let badge = update_badge(d);
+    if let Some((icon, text)) = &badge {
+        update_mark(&mut right, *icon, text);
+    }
     let name_x = top.left() + 48.0;
-    let name_right = if guest { right.min_rect().left() - 8.0 } else { top.right() };
+    let name_right = if guest || badge.is_some() { right.min_rect().left() - 8.0 } else { top.right() };
     let name_w = (name_right - name_x).max(8.0);
     let name_color = if d.look.online { s.on_surface } else { s.on_surface_variant };
     let g = mesh_ui::text_line(clip_ui.painter(), &d.name, TypeRole::TitleMedium, name_color, name_w);
@@ -1057,18 +1065,61 @@ fn card(ui: &mut Ui, rect: Rect, d: &Dev<'_>, loc: i18n::Locale, selected: bool,
             ctx.request_repaint_after(std::time::Duration::from_millis(500));
         }
     }
-    // Bottom: the storage bar and its number, the whole width (the profile
-    // is the passport's).
+    // The installed version shares a baseline with storage. Warnings get the whole line.
     let bottom = Rect::from_min_max(pos2(inner.left(), inner.bottom() - 28.0), inner.max);
     if let Some((music, masters)) = d.bar {
         mesh_ui::paint_bar(&clip_ui, Rect::from_min_size(bottom.min, vec2(bottom.width(), 6.0)), music, masters);
     }
+    let mut number_width = bottom.width();
+    if let Some(raw) = d.node.and_then(|n| n.version.as_deref()) {
+        let version = fmt_version_tag(raw);
+        let ver_g = mesh_ui::text_line(clip_ui.painter(), &version, TypeRole::LabelSmall, s.on_surface_variant, bottom.width());
+        let remaining = bottom.width() - ver_g.size().x - 8.0;
+        if !version.is_empty() && !ver_g.elided && d.number.as_ref().is_none_or(|(_, error)| !error && remaining >= 64.0) {
+            number_width = remaining;
+            clip_ui.painter().galley(bottom.max - ver_g.size(), ver_g, s.on_surface_variant);
+        }
+    }
     if let Some((text, error)) = &d.number {
         let color = if *error { s.error } else { s.on_surface_variant };
-        let g = mesh_ui::text_line(clip_ui.painter(), text, TypeRole::LabelSmall, color, bottom.width());
+        let g = mesh_ui::text_line(clip_ui.painter(), text, TypeRole::LabelSmall, color, number_width);
         clip_ui.painter().galley(pos2(bottom.left(), bottom.bottom() - g.size().y), g, color);
     }
     response
+}
+
+fn update_badge(d: &Dev<'_>) -> Option<(Icon, String)> {
+    use MeshPeerUpdateStatus::*;
+    let n = d.node.filter(|n| d.can_manage_updates && n.online)?;
+    let update = mesh_ui::peer_updater(n)?;
+    match &update.status {
+        Available { version } => Some((Icon::Download, fmt_version_tag(version))),
+        Downloading { percent, .. } => Some((Icon::Download, percent.map_or_else(|| "…".into(), |p| format!("{}%", p.min(100))))),
+        Deferred { version } => Some((Icon::HourglassEmpty, fmt_version_tag(version))),
+        Installing { .. } => Some((Icon::Sync, "…".into())),
+        Error { .. } => Some((Icon::Error, String::new())),
+        Idle | UpToDate | Checking | Unknown => None,
+    }
+}
+
+fn update_mark(ui: &mut Ui, icon: Icon, text: &str) {
+    let s = Theme::get(ui.ctx()).scheme;
+    let (fill, ink) = match icon {
+        Icon::HourglassEmpty => (s.secondary_container, s.on_secondary_container),
+        Icon::Error => (s.error_container, s.on_error_container),
+        _ => (s.primary_container, s.on_primary_container),
+    };
+    // Leave room for the avatar and name even with a long prerelease tag.
+    let room = ui.available_width() - 48.0 - 8.0 - 32.0 - 28.0;
+    let label = (!text.is_empty() && room >= 12.0).then(|| mesh_ui::text_line(ui.painter(), text, TypeRole::LabelSmall, ink, room));
+    let width = 24.0 + label.as_ref().map_or(0.0, |g| g.size().x + 4.0);
+    let (rect, _) = ui.allocate_exact_size(vec2(width, 20.0), Sense::hover());
+    ui.painter().rect_filled(rect, 10.0, fill);
+    let center = rect.left_center() + vec2(12.0, 0.0);
+    icon.widget(false, ink, 12.0).paint_at(ui, Rect::from_center_size(center, Vec2::splat(12.0)));
+    if let Some(g) = label {
+        ui.painter().galley(center + vec2(10.0, -g.size().y * 0.5), g, ink);
+    }
 }
 
 /// «Гость» on a guest's card: a small tonal mark.
@@ -1452,41 +1503,50 @@ fn passport_body(ui: &mut Ui, state: &ViewState, d: &Dev<'_>, salt: &str, mem: &
     }
     ui.add_space(12.0);
     let node = d.node.unwrap_or(&m.this);
-    let version = node.version.as_deref().or_else(|| d.node.is_none().then_some(env!("CARGO_PKG_VERSION")));
-    let addr = node.addr.as_deref();
-    match (version, addr) {
-        (Some(v), Some(a)) if ui.available_width() >= 280.0 => {
+    let raw_version = node.version.as_deref().or_else(|| d.node.is_none().then_some(env!("CARGO_PKG_VERSION")));
+    let target = d.node.and_then(|n| mesh_ui::peer_update_target(n, d.can_manage_updates));
+    let version = fmt_peer_version(raw_version, target);
+    let addr = node.addr.as_deref().filter(|a| !a.is_empty());
+    let version_fact = |ui: &mut Ui| {
+        fact(ui, t.version, |ui| {
+            ui.add(egui::Label::new(TypeRole::BodyLarge.style().rich(&version, s.on_surface)).wrap());
+        });
+    };
+    if !version.is_empty() {
+        let ver_w = crate::typography::layout(ui.painter(), TypeRole::BodyLarge.style().job(&version, s.on_surface)).size().x.ceil();
+        let col_w = ver_w.clamp(88.0, 152.0);
+        if let Some(a) = addr && ui.available_width() >= col_w + 132.0 {
             ui.horizontal_top(|ui| {
                 ui.spacing_mut().item_spacing.x = 12.0;
                 ui.vertical(|ui| {
-                    ui.set_width(88.0);
-                    fact_text(ui, t.version, v);
+                    ui.set_width(col_w);
+                    version_fact(ui);
                 });
                 ui.vertical(|ui| fact_text(ui, t.address, a));
             });
-        }
-        _ => {
-            if let Some(v) = version {
-                fact_text(ui, t.version, v);
-                if addr.is_some() {
-                    ui.add_space(12.0);
-                }
-            }
+        } else {
+            version_fact(ui);
             if let Some(a) = addr {
+                ui.add_space(12.0);
                 fact_text(ui, t.address, a);
             }
         }
-    };
+    } else if let Some(a) = addr {
+        fact_text(ui, t.address, a);
+    }
     if let Some(n) = d.node
         && !n.online
         && let Some(at) = n.last_seen_ms
     {
-        if version.is_some() || addr.is_some() {
+        if !version.is_empty() || addr.is_some() {
             ui.add_space(12.0);
         }
         fact_text(ui, t.last_seen, &i18n::settings_tabs::ago_in(loc, wall_ms(), at));
     }
     if let Some(n) = d.node {
+        if d.can_manage_updates {
+            mesh_ui::peer_update(ui, n, loc, mem, out);
+        }
         ui.add_space(14.0);
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = vec2(12.0, 8.0);
@@ -1602,7 +1662,7 @@ fn profile_word(p: nikgob_view::MeshProfile) -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use nikgob_view::MeshStorage;
+    use nikgob_view::{MeshPeerUpdate, MeshStorage};
 
     use super::*;
 
@@ -2024,6 +2084,284 @@ mod tests {
             MeshNodeView { id: "tv".into(), name: "LG webOS".into(), kind: MeshKind::Tv, online: true, ..Default::default() },
         ];
         state
+    }
+
+    fn update_state(status: MeshPeerUpdateStatus) -> ViewState {
+        let mut state = card_state();
+        state.prefs.language = i18n::LangPref::Ru;
+        state.mesh.nodes.truncate(1);
+        let pi = &mut state.mesh.nodes[0];
+        pi.version = Some("0.2.4".into());
+        pi.addr = Some("192.168.1.2".into());
+        pi.update = Some(MeshPeerUpdate { can_update: true, auto_update: false, status });
+        state
+    }
+
+    fn update_hub() -> Hub {
+        let mut hub = Hub::new(1400.0);
+        hub.pages.mesh.map.select("pi".into());
+        hub
+    }
+
+    #[test]
+    fn version_fact_fits_beside_the_address_or_stacks_above_it() {
+        let ctx = Hub::new(320.0).ctx;
+        for (status, version) in [
+            (MeshPeerUpdateStatus::Idle, "v0.2.4"),
+            (MeshPeerUpdateStatus::Available { version: "v0.2.9".into() }, "v0.2.4 → v0.2.9"),
+        ] {
+            let state = update_state(status);
+            let devs = devices(&state, 0);
+            for width in [320.0, 216.0] {
+                let input = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 800.0))),
+                    ..Default::default()
+                };
+                let shapes = ctx.run_ui(input, |ui| {
+                    passport(ui, &state, &devs[1], &mut MeshUi::default(), &mut vec![]);
+                }).shapes;
+                let value = shapes.iter().find_map(|s| match &s.shape {
+                    egui::Shape::Text(txt) if txt.galley.text() == version => {
+                        assert!(!txt.galley.elided);
+                        assert_eq!(txt.galley.rows.len(), 1);
+                        Some(txt.galley.rect.translate(txt.pos.to_vec2()))
+                    }
+                    _ => None,
+                }).unwrap();
+                let address = text_rect(&shapes, "192.168.1.2").unwrap();
+                if width == 320.0 {
+                    assert!(value.right() + 11.5 <= address.left());
+                    assert!((value.top() - address.top()).abs() < 1.0);
+                } else {
+                    assert!(value.bottom() < address.top());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn card_reserves_room_for_both_marks_and_prioritizes_storage_warnings() {
+        let mut state = update_state(MeshPeerUpdateStatus::Downloading { version: "0.2.9".into(), percent: Some(200) });
+        state.mesh.nodes[0].scope = MeshScope::Guest;
+        state.mesh.nodes[0].storage = Some(MeshStorage { used: 10 << 30, free: 90 << 30 });
+        let loc = state.prefs.resolved_locale();
+        let ctx = Hub::new(CARD_W).ctx;
+        let draw = |state: &ViewState, width| {
+            let devs = devices(state, 0);
+            let rect = Rect::from_min_size(Pos2::ZERO, vec2(width, CARD_SHORT));
+            let input = egui::RawInput { screen_rect: Some(rect), ..Default::default() };
+            ctx.run_ui(input, |ui| {
+                card(ui, rect, &devs[1], loc, false, false, false);
+            }).shapes
+        };
+        let shapes = draw(&state, CARD_W);
+        let title = text_rect(&shapes, &state.mesh.nodes[0].name).unwrap();
+        let progress = text_rect(&shapes, "100%").unwrap();
+        let guest = text_rect(&shapes, i18n::mesh_in(loc).guest).unwrap();
+        assert!(title.right() < progress.left() - 20.0 && progress.right() < guest.left());
+        let installed = text_rect(&shapes, "v0.2.4").unwrap();
+        let storage = text_rect(&shapes, &nikgob_view::size_in(loc, 10 << 30)).unwrap();
+        assert!(storage.right() + 7.5 <= installed.left());
+        assert_eq!(storage.bottom(), installed.bottom());
+        state.mesh.nodes[0].scope = MeshScope::Owner;
+        state.mesh.nodes[0].update = None;
+        assert!(text_rect(&draw(&state, 124.0), "v0.2.4").is_none());
+        state.mesh.nodes[0].storage.as_mut().unwrap().free = 1 << 30;
+        let warning = mesh_ui::storage_line_in(loc, &state.mesh.nodes[0]).unwrap().0;
+        let shapes = draw(&state, CARD_W);
+        assert!(text_rect(&shapes, "v0.2.4").is_none());
+        assert!(text_rect(&shapes, &warning).is_some());
+    }
+
+    #[test]
+    fn peer_update_badges_and_passport_actions_follow_the_live_status() {
+        use MeshPeerUpdateStatus::*;
+        let mut hub = update_hub();
+        for language in [i18n::LangPref::Ru, i18n::LangPref::En] {
+            let mut state = update_state(Idle);
+            state.prefs.language = language;
+            let loc = state.prefs.resolved_locale();
+            let t = i18n::mesh_in(loc);
+            let u = i18n::update_in(loc);
+            let check = || (u.check_now_btn, Command::MeshCheckPeerUpdate("pi".into()));
+            let install = |label| (label, Command::MeshInstallPeerUpdate("pi".into()));
+            let version = || "0.2.9".to_owned();
+            for (status, badge, summary, action) in [
+                (Idle, None, None, Some(check())),
+                (Unknown, None, None, Some(check())),
+                (UpToDate, None, Some(u.up_to_date.to_owned()), Some(check())),
+                (Checking, None, Some(u.checking.to_owned()), None),
+                (
+                    Available { version: version() },
+                    Some((Icon::Download, "v0.2.9")),
+                    Some(format!("{} · v0.2.9", t.peer_update_available)),
+                    Some(install(u.download_btn)),
+                ),
+                (
+                    Downloading { version: version(), percent: Some(42) },
+                    Some((Icon::Download, "42%")),
+                    Some(i18n::mesh::fmt_peer_downloading_in(loc, Some(42))),
+                    None,
+                ),
+                (
+                    Downloading { version: version(), percent: None },
+                    Some((Icon::Download, "…")),
+                    Some(i18n::mesh::fmt_peer_downloading_in(loc, None)),
+                    None,
+                ),
+                (
+                    Deferred { version: version() },
+                    Some((Icon::HourglassEmpty, "v0.2.9")),
+                    Some(format!("{} · v0.2.9", t.peer_update_deferred)),
+                    Some(install(t.peer_update_install_now)),
+                ),
+                (
+                    Installing { version: version() },
+                    Some((Icon::Sync, "…")),
+                    Some(format!("{} · v0.2.9", t.peer_update_restarting)),
+                    None,
+                ),
+                (
+                    Error { message: "  E1  ".into() },
+                    Some((Icon::Error, "")),
+                    Some("E1".into()),
+                    Some((u.retry_btn, Command::MeshCheckPeerUpdate("pi".into()))),
+                ),
+            ] {
+                state.mesh.nodes[0].update.as_mut().unwrap().status = status;
+                let shapes = hub.settled(&state);
+                let devs = devices(&state, 0);
+                assert_eq!(update_badge(&devs[1]), badge.map(|(icon, text)| (icon, text.to_owned())));
+                if let Some((_, text)) = badge && !text.is_empty() {
+                    let pill = text_rect(&shapes, text).expect("card badge");
+                    assert!(pill.right() < hub.width - PANE_W);
+                    assert!(pill.bottom() < text_rect(&shapes, "v0.2.4").unwrap().top());
+                }
+                let target = badge.is_some_and(|(icon, _)| icon != Icon::Error);
+                assert_eq!(text_rect(&shapes, "v0.2.4 → v0.2.9").is_some(), target);
+                for label in [t.peer_update_section, t.peer_auto_update, t.peer_auto_update_note] {
+                    assert!(text_rect(&shapes, label).is_some(), "{label}");
+                }
+                if let Some(summary) = summary {
+                    assert!(text_rect(&shapes, &summary).is_some(), "{summary}");
+                }
+                // In English the heading and the install button both read “Update”.
+                let heading = text_rect(&shapes, t.peer_update_section).unwrap();
+                let mut actions = shapes.iter().filter_map(|s| match &s.shape {
+                    egui::Shape::Text(txt) if txt.pos.y >= heading.bottom()
+                        && [u.check_now_btn, u.download_btn, t.peer_update_install_now, u.retry_btn].contains(&txt.galley.text()) =>
+                    {
+                        assert!(!txt.galley.elided);
+                        Some((txt.galley.text(), txt.galley.rect.translate(txt.pos.to_vec2()).center()))
+                    }
+                    _ => None,
+                });
+                if let Some((label, cmd)) = action {
+                    let (actual, pos) = actions.next().expect("passport update button");
+                    assert_eq!(actual, label);
+                    hub.out.clear();
+                    hub.click(&state, pos);
+                    assert_eq!(hub.out, [cmd]);
+                }
+                assert!(actions.next().is_none(), "unexpected update action");
+            }
+        }
+    }
+
+    #[test]
+    fn dismissing_an_error_restores_check_and_a_new_error_is_visible() {
+        use MeshPeerUpdateStatus::*;
+        let mut hub = update_hub();
+        let mut state = update_state(Error { message: "  ".into() });
+        let u = i18n::update_in(state.prefs.resolved_locale());
+        let shapes = hub.settled(&state);
+        let error = text_rect(&shapes, u.failed_prefix).unwrap();
+        let close = hub.ctx.interactive_rects_last_pass().into_iter().find(|r| {
+            r.left() > error.right() && (r.center().y - error.center().y).abs() < 12.0 && r.width() <= 48.0
+        }).expect("error dismiss button");
+        hub.click(&state, close.center());
+        assert!(hub.out.is_empty());
+        let shapes = hub.settled(&state);
+        assert!(text_rect(&shapes, u.failed_prefix).is_none());
+        assert!(text_rect(&shapes, u.retry_btn).is_none());
+        hub.click(&state, text_rect(&shapes, u.check_now_btn).unwrap().center());
+        assert_eq!(hub.out, [Command::MeshCheckPeerUpdate("pi".into())]);
+        assert!(text_rect(&hub.settled(&state), u.retry_btn).is_some());
+        hub.click(&state, close.center());
+        state.mesh.nodes[0].update.as_mut().unwrap().status = Error { message: "E2".into() };
+        assert!(text_rect(&hub.settled(&state), "E2").is_some());
+    }
+
+    #[test]
+    fn auto_update_is_optimistic_for_an_owner_without_the_ring_key_and_disabled_offline() {
+        let mut state = update_state(MeshPeerUpdateStatus::Idle);
+        assert!(!state.mesh.ring_holder);
+        let mut hub = update_hub();
+        let loc = state.prefs.resolved_locale();
+        let t = i18n::mesh_in(loc);
+        let shapes = hub.settled(&state);
+        let title = text_rect(&shapes, t.peer_auto_update).unwrap();
+        let switch = hub.ctx.interactive_rects_last_pass().into_iter().find(|r| {
+            r.left() > title.right() && r.width() == crate::components::switch::TRACK_WIDTH && r.contains(pos2(r.center().x, title.bottom()))
+        }).expect("auto-update switch");
+        let offset = switch.center() - title.min;
+        for enabled in [true, false] {
+            hub.out.clear();
+            hub.click(&state, switch.center());
+            assert_eq!(hub.out, [Command::MeshSetPeerAutoUpdate { node_id: "pi".into(), enabled }]);
+        }
+        state.mesh.nodes[0].online = false;
+        let shapes = hub.settled(&state);
+        assert!(text_rect(&shapes, t.peer_update_offline).is_some());
+        assert!(text_rect(&shapes, i18n::update_in(loc).check_now_btn).is_none());
+        hub.out.clear();
+        hub.click(&state, text_rect(&shapes, t.peer_auto_update).unwrap().min + offset);
+        assert!(hub.out.is_empty());
+    }
+
+    #[test]
+    fn unsupported_daemons_and_guest_viewers_have_no_remote_actions() {
+        let mut hub = update_hub();
+        let mut state = update_state(MeshPeerUpdateStatus::Available { version: "0.2.9".into() });
+        let loc = state.prefs.resolved_locale();
+        let t = i18n::mesh_in(loc);
+        let u = i18n::update_in(loc);
+        let quiet = |hub: &mut Hub, state: &ViewState, legacy| {
+            let shapes = hub.settled(state);
+            assert_eq!(update_badge(&devices(state, 0)[1]), None);
+            for label in [t.peer_update_section, t.peer_auto_update, u.download_btn, u.check_now_btn, "v0.2.4 → v0.2.9"] {
+                assert!(text_rect(&shapes, label).is_none(), "{label}");
+            }
+            assert_eq!(text_rect(&shapes, t.peer_legacy_update_note).is_some(), legacy);
+            shapes
+        };
+        state.mesh.my_scope = MeshScope::Guest;
+        let guest = quiet(&mut hub, &state, false);
+        assert!(text_rect(&guest, "v0.2.9").is_none());
+        state.mesh.nodes[0].update = None;
+        quiet(&mut hub, &state, false);
+        state.mesh.my_scope = MeshScope::Owner;
+        let legacy = quiet(&mut hub, &state, true);
+        assert!(text_rect(&legacy, "v0.2.4").is_some());
+        state.mesh.nodes[0].version = Some("0.2.9-rc.1".into());
+        quiet(&mut hub, &state, true);
+        state.mesh.nodes[0].update = Some(MeshPeerUpdate::default());
+        quiet(&mut hub, &state, false);
+        state.mesh.nodes[0].version = Some("v0.2.9".into());
+        quiet(&mut hub, &state, false);
+        // Non-daemon peers never surface daemon update controls even if can_update is set.
+        state.mesh.nodes[0].version = Some("0.2.4".into());
+        state.mesh.nodes[0].update = Some(MeshPeerUpdate {
+            can_update: true,
+            auto_update: true,
+            status: MeshPeerUpdateStatus::Available { version: "0.2.9".into() },
+        });
+        for kind in [MeshKind::Pc, MeshKind::Phone, MeshKind::Tv] {
+            state.mesh.nodes[0].kind = kind;
+            let shapes = quiet(&mut hub, &state, false);
+            assert!(text_rect(&shapes, "v0.2.4").is_some(), "{kind:?}");
+            assert!(text_rect(&shapes, "v0.2.9").is_none(), "{kind:?}");
+        }
     }
 
     #[test]

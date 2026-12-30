@@ -1,5 +1,5 @@
-//! Настройки: one page, seven tabs — Музыка ·
-//! Тексты · Вид · Сервисы · Загрузки · Межсеть · Система — and one switch, Просто ·
+//! Настройки: one page, eight tabs — Музыка ·
+//! Текст · Вид · Сервисы · Загрузки · Mesh-сеть · Хранилище · Система — and one switch, Просто ·
 //! Подробно (kept in the prefs). «Подробно» shows the same tabs, groups and
 //! rows in the same order, with the rest of the rows between them; a row
 //! never moves when the mode changes.
@@ -73,8 +73,6 @@ pub(crate) struct Memory {
     held: bool,
     /// The mode just picked, until the prefs bring it back.
     deep_sent: Option<bool>,
-    /// Local disclosure in Simple mode.
-    storage_open: bool,
     /// Suppress repeated cleanup requests until the runtime publishes a new snapshot.
     storage_pending: Option<(f64, u64)>,
     /// The page's changes the runtime has not shown yet.
@@ -236,6 +234,10 @@ pub(super) fn page(
     }
 
     let full = ui.max_rect();
+    // Measure the tab strip in the same locale as the rows, including pending edits.
+    let shown = with_pending(&mut pages.settings_memory, &state.prefs, anim::now(&ctx));
+    rows::set_locale(&ctx, shown.resolved_locale());
+    let mut p: Prefs = shown.clone();
     ui.add_space(8.0);
     let picked_mode = header(ui, deep);
     if let Some(d) = picked_mode {
@@ -294,12 +296,8 @@ pub(super) fn page(
     if let Some(y) = restore {
         area = area.vertical_scroll_offset(y);
     }
-    // The page's own changes the runtime has not shown yet stay on it.
-    let shown = with_pending(&mut pages.settings_memory, &state.prefs, anim::now(&ctx));
-    rows::set_locale(&ctx, shown.resolved_locale());
     let beside = at.stage.is_some_and(|s| s.left() >= at.rows.right());
     rows::set_column_right(&ctx, if beside { at.rows.left() + at.content_w } else { f32::INFINITY });
-    let mut p: Prefs = shown.clone();
     let before = p.clone();
     let o = area.show(&mut rui, |ui| {
         ui.spacing_mut().item_spacing.y = 8.0;
@@ -311,6 +309,7 @@ pub(super) fn page(
             settings_help::TAB_SERVICES => services::show(ui, state, &mut p, pages, out),
             settings_help::TAB_DOWNLOADS => downloads::show(ui, state, &mut p, pages, out),
             settings_help::TAB_NET => net::show(ui, state, pages, out),
+            settings_help::TAB_STORAGE => storage::show(ui, state, &mut p, pages, out),
             _ => system::show(ui, state, &mut p, pages, out),
         }
         // Beside the stage the ⓘ cards have no sample of their own.
@@ -592,10 +591,10 @@ fn header(ui: &mut Ui, deep: bool) -> Option<bool> {
     pick.map(|n| n == 1)
 }
 
-/// The seven tabs: horizontal touch chips on phone, a connected group on wide
+/// The eight tabs: horizontal touch chips on phone, a connected group on wide
 /// windows, or a menu chip on narrow desktop windows.
 fn tabs(ui: &mut Ui, tab: usize) -> Option<usize> {
-    let labels = i18n::settings::tabs();
+    let labels = i18n::settings::tabs_in(rows::current_locale(ui.ctx()));
     if crate::is_phone(ui.ctx()) {
         let mut picked = None;
         crate::horizontal_scroll(ui, "set-tabs-phone")
@@ -612,7 +611,7 @@ fn tabs(ui: &mut Ui, tab: usize) -> Option<usize> {
             });
         return picked;
     }
-    if ui.available_width() < 660.0 {
+    if ui.available_width() < super::connected_width(ui, &labels) {
         let options: Vec<(String, bool)> = labels.iter().enumerate().map(|(i, t)| ((*t).to_owned(), i == tab)).collect();
         return rows::dropdown(ui, "set-tab-menu", labels[tab], &options);
     }
@@ -754,6 +753,97 @@ mod tests {
         rows
     }
 
+    #[test]
+    fn localized_tabs_fit_and_switch_to_storage_and_system() {
+        use egui::{Event, PointerButton, Pos2, RawInput};
+        use settings_help::{TAB_MUSIC, TAB_STORAGE, TAB_SYSTEM};
+
+        for loc in [i18n::Locale::Ru, i18n::Locale::En] {
+            let labels = i18n::settings::tabs_in(loc);
+            assert_eq!(labels.len(), 8);
+            for width in [480.0, 660.0, 760.0, 900.0, 1280.0] {
+                let ctx = context();
+                let mut time = 0.0;
+                let mut frame = |tab: usize, events: Vec<Event>| {
+                    time += 0.2;
+                    let mut menu = None;
+                    let mut picked = None;
+                    let mut wide = false;
+                    let input = RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width + 80.0, 720.0))),
+                        time: Some(time),
+                        events,
+                        ..Default::default()
+                    };
+                    let mut output = ctx.run_ui(input, |ui| {
+                        ui.set_width(width);
+                        ui.add_space(12.0);
+                        rows::set_locale(ui.ctx(), loc);
+                        wide = width >= super::super::connected_width(ui, &labels);
+                        if let Some(i) = tabs(ui, tab) {
+                            picked = Some(i);
+                        }
+                        menu = crate::components::Menu::item_rects(ui.ctx(), ("set-tab-menu", "menu"));
+                    });
+                    output.textures_delta.clear();
+                    let mut strip = Vec::new();
+                    for shape in &output.shapes {
+                        if let egui::Shape::Text(t) = &shape.shape
+                            && let Some(i) = labels.iter().position(|&label| label == t.galley.text())
+                        {
+                            let rect = t.galley.rect.translate(t.pos.to_vec2());
+                            assert!(rect.is_finite() && rect.left() >= -1.0 && rect.right() <= width + 1.0);
+                            assert!(shape.clip_rect.expand(1.0).contains_rect(rect));
+                            if rect.center().y < 52.0 {
+                                strip.push((i, rect));
+                            }
+                        }
+                    }
+                    (wide, strip, menu, picked)
+                };
+                let click = |pos, pressed| vec![
+                    Event::PointerMoved(pos),
+                    Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE },
+                ];
+                let mut current = TAB_MUSIC;
+                for target in [TAB_STORAGE, TAB_SYSTEM] {
+                    // Settle the dropdown's exit before measuring the next selection.
+                    for _ in 0..5 {
+                        frame(current, vec![]);
+                    }
+                    let (wide, strip, menu, _) = frame(current, vec![]);
+                    assert!(menu.is_none());
+                    assert_eq!(strip.len(), if wide { labels.len() } else { 1 }, "{loc:?} {width}");
+                    assert!(strip.windows(2).all(|pair| pair[0].1.right() < pair[1].1.left()));
+                    for r in ctx.interactive_rects_last_pass() {
+                        assert!(r.is_finite() && r.left() >= -1.0 && r.right() <= width + 1.0);
+                    }
+                    let at = if wide {
+                        assert_eq!(strip[target].0, target);
+                        strip[target].1.center()
+                    } else {
+                        assert_eq!(strip[0].0, current);
+                        let anchor = strip[0].1.center();
+                        frame(current, click(anchor, true));
+                        frame(current, click(anchor, false));
+                        for _ in 0..5 {
+                            frame(current, vec![]);
+                        }
+                        let items = frame(current, vec![]).2.expect("open tab menu");
+                        assert_eq!(items.len(), labels.len());
+                        assert!(items.iter().all(|r| r.is_positive() && r.right() <= width + 1.0));
+                        items[target].center()
+                    };
+                    frame(current, vec![Event::PointerMoved(at)]);
+                    frame(current, click(at, true));
+                    let picked = frame(current, click(at, false)).3;
+                    assert_eq!(picked, Some(target), "{loc:?} {width}");
+                    current = target;
+                }
+            }
+        }
+    }
+
     /// «Подробно» draws the rows of «Просто» in the same order with the
     /// others between them, «Просто» draws only its own, and a developer
     /// row shows only in «Подробно» of an own build.
@@ -764,7 +854,12 @@ mod tests {
         for tab in 0..TABS.len() {
             let simple: Vec<Id> = drawn(&ctx, &state, tab, false, 1280.0).into_iter().map(|r| r.id).collect();
             let deep: Vec<Id> = drawn(&ctx, &state, tab, true, 1280.0).into_iter().map(|r| r.id).collect();
-            assert!(!simple.is_empty() && deep.len() > simple.len(), "tab {tab}: {} / {}", simple.len(), deep.len());
+            assert!(!simple.is_empty(), "tab {tab}");
+            if tab == settings_help::TAB_STORAGE {
+                assert!(deep.len() >= simple.len());
+            } else {
+                assert!(deep.len() > simple.len(), "tab {tab}: {} / {}", simple.len(), deep.len());
+            }
             for id in &simple {
                 assert_eq!(id.level(), Level::Simple, "{id:?} in «Просто»");
                 assert_eq!(id.tab(), tab, "{id:?}");

@@ -32,6 +32,8 @@ use utoipa::openapi::security::{ApiKey, ApiKeyValue, Http, HttpAuthScheme, Secur
         crate::mesh::status,
         crate::mesh::set_pins,
         crate::mesh::set_scope,
+        crate::system::update_status,
+        crate::system::update_action,
         crate::connect::snapshot,
         crate::connect::load,
         crate::routes::queue,
@@ -175,6 +177,8 @@ use utoipa::openapi::security::{ApiKey, ApiKeyValue, Http, HttpAuthScheme, Secur
         crate::mesh::MeshScopeAnswer,
         crate::mesh::SpeedBody,
         crate::mesh::SpeedAnswer,
+        crate::system::SystemUpdateAnswer,
+        crate::system::SystemUpdateBody,
     )),
     modifiers(&Security),
     tags(
@@ -187,6 +191,7 @@ use utoipa::openapi::security::{ApiKey, ApiKeyValue, Http, HttpAuthScheme, Secur
         (name = "stats", description = "Listening stats and library analytics"),
         (name = "discover", description = "Service search, discography, the Share link"),
         (name = "downloads", description = "Downloads and the Confirm queue"),
+        (name = "system", description = "Device updates for the owner with full access"),
     )
 )]
 pub struct ApiDoc;
@@ -319,9 +324,14 @@ mod tests {
             "/v1/mesh",
             "/v1/mesh/pins",
             "/v1/mesh/scope",
+            "/v1/system/update",
         ] {
             assert!(paths.contains_key(p), "{p}");
         }
+        assert!(doc["paths"]["/v1/system/update"]["get"].is_object());
+        assert!(doc["paths"]["/v1/system/update"]["post"].is_object());
+        assert!(doc["components"]["schemas"]["SystemUpdateAnswer"].is_object());
+        assert!(doc["components"]["schemas"]["SystemUpdateBody"].is_object());
         assert!(!paths.contains_key("/v1/player/remote"), "between the devices only");
         assert!(doc["components"]["schemas"]["PlayerSnapshot"].is_object());
         assert!(doc["paths"]["/v1/playlists"]["post"].is_object());

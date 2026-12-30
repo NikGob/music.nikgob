@@ -282,16 +282,21 @@ fn trim_cache_dir(dir: &std::path::Path, limit_bytes: u64) {
 /// The account type the session reports, waiting a little for the product
 /// attributes Spotify sends right after connecting.
 pub async fn premium(session: &Session) -> Option<bool> {
-    for _ in 0..50 {
+    premium_within(session, Duration::from_secs(5)).await
+}
+
+/// Like [`premium`], bounded to `wait`.
+pub async fn premium_within(session: &Session, wait: Duration) -> Option<bool> {
+    let deadline = tokio::time::Instant::now() + wait;
+    loop {
         if let Some(kind) = session.get_user_attribute("type") {
             return Some(kind == "premium");
         }
-        if session.is_invalid() {
+        if session.is_invalid() || tokio::time::Instant::now() >= deadline {
             return None;
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    None
 }
 
 fn base62(uri: &SpotifyUri) -> Option<String> {

@@ -490,6 +490,19 @@ pub(crate) fn link_in(c: &Connection, a: &str, b: &str, how: &str, at: i64, devi
 /// a real local file) matching strict metadata rules. Returns how many links
 /// were added.
 pub(crate) fn link_recording_for_track_in(tx: &Connection, track: &str) -> Result<usize> {
+    link_recording_for_track_inner(tx, track, false)
+}
+
+/// Like [`link_recording_for_track_in`], treating `track` as eligible for
+/// automatic recording linking before its new like flips `in_library` to 1.
+/// This ensures a newly pulled stream track (e.g. a YouTube single edition)
+/// links to an already-liked local album file immediately and inherits its
+/// original like timestamp instead of flashing at the top of «Любимые».
+pub(crate) fn link_recording_for_liked_track_in(tx: &Connection, track: &str) -> Result<usize> {
+    link_recording_for_track_inner(tx, track, true)
+}
+
+fn link_recording_for_track_inner(tx: &Connection, track: &str, assume_eligible: bool) -> Result<usize> {
     let me: Option<MetaTrack> = tx
         .prepare_cached(&format!(
             "SELECT {META_TRACK_COLS} FROM track t
@@ -501,7 +514,7 @@ pub(crate) fn link_recording_for_track_in(tx: &Connection, track: &str) -> Resul
         .query_row([track], meta_track_from_row)
         .optional()?;
     let Some(me) = me else { return Ok(0) };
-    if !me.real_local && !me.eligible {
+    if !me.real_local && !me.eligible && !assume_eligible {
         return Ok(0);
     }
     let other_guard = if me.real_local {
@@ -605,6 +618,20 @@ pub(crate) fn earliest_twin_like_in(c: &Connection, track: &str) -> Result<Optio
         }
     }
     Ok(min_at)
+}
+
+/// Whether any twin recording of `track` has a tombstoned (explicitly unliked)
+/// row in `likes`.
+pub(crate) fn has_tombstoned_twin_in(c: &Connection, track: &str) -> Result<bool> {
+    let mut stmt = c.prepare_cached(
+        "SELECT EXISTS(SELECT 1 FROM likes WHERE target_kind = 'track' AND target_id = ?1 AND deleted != 0)",
+    )?;
+    for t in twins_in(c, track)? {
+        if stmt.query_row([&t], |r| r.get::<_, bool>(0))? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// A like (or, `deleted`, an unlike) of `track` goes to the other tracks of

@@ -152,6 +152,7 @@ impl ViewStamp {
         mesh.this.transfer.map(|t| (t.done, t.total, t.paused, t.speed)).hash(&mut h);
         mesh.this.copy.map(|c| (c.done, c.goal)).hash(&mut h);
         st.api.pending_token_ids.hash(&mut h);
+        st.update.peer_update().hash(&mut h);
         for t in st
             .api
             .tokens

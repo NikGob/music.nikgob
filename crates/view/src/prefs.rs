@@ -669,6 +669,9 @@ pub struct Prefs {
     pub search_history: Vec<String>,
     /// Explicit offline mode: skip all network requests and play downloaded/cached tracks only.
     pub offline_mode: bool,
+    /// Automatically install daemon updates when playback is idle.
+    #[serde(default)]
+    pub auto_update: bool,
     #[serde(default)]
     pub low_bandwidth: bool,
     #[serde(default = "default_true")]
@@ -927,6 +930,7 @@ impl Default for Prefs {
             mobile_search_in_bar: true,
             search_history: Vec::new(),
             offline_mode: false,
+            auto_update: false,
             low_bandwidth: false,
             net_bg_recs: true,
             net_bg_enrichment: true,

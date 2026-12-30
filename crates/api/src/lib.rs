@@ -35,6 +35,7 @@ mod state;
 mod stats;
 mod stems;
 mod sync;
+mod system;
 pub mod tokens;
 
 use std::sync::Arc;
@@ -737,6 +738,7 @@ fn v1_router(sh: Arc<Shared>, closing: Closing) -> Router {
         .route("/v1/mesh", get(mesh::status))
         .route("/v1/mesh/pins", post(mesh::set_pins))
         .route("/v1/mesh/scope", put(mesh::set_scope))
+        .route("/v1/system/update", get(system::update_status).post(system::update_action))
         .route("/v1/queue", get(routes::queue).post(routes::queue_add).delete(routes::queue_clear))
         .route("/v1/queue/move", post(routes::queue_move))
         .route("/v1/queue/{entry}", delete(routes::queue_remove))

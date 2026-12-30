@@ -18,10 +18,10 @@ use super::super::PageState;
 #[cfg(target_os = "android")]
 use crate::no_rfd as rfd;
 use super::super::settings_help::{self, SettingId as Id};
-use super::rows::{self, Note, Num, dimmed, group, item, row, row_note, segments, switch};
+use super::rows::{self, Note, dimmed, group, item, row, row_note, segments, switch};
 use crate::{
     Icon, Theme, TypeRole,
-    components::{Button, Card, Dialog, DialogAction, IconButton, LoadingIndicator, Size, Style, Switch, TextField},
+    components::{Button, Card, Dialog, DialogAction, LoadingIndicator, Size, Style, Switch, TextField},
 };
 
 /// Where the user's own Spotify app is made and what it must allow.
@@ -59,46 +59,7 @@ pub(super) fn show(ui: &mut Ui, state: &ViewState, p: &mut Prefs, pages: &mut Pa
     imports(ui, p, out);
 
     group(ui, st.g_streaming);
-    stream_cache(ui, state, p, pages);
-}
-
-/// Shared stream cache limit, current disk usage and a link to Storage.
-fn stream_cache(ui: &mut Ui, state: &ViewState, p: &mut Prefs, pages: &mut PageState) {
-    let st = i18n::settings_tabs();
-    let loc = rows::current_locale(ui.ctx());
-    let used = state.stream_cache_bytes;
-    let usage = if used > 0 {
-        let sz = nikgob_view::size_in(loc, used);
-        match loc {
-            i18n::Locale::Ru => format!("Занято: {sz}"),
-            i18n::Locale::En => format!("Used: {sz}"),
-        }
-    } else {
-        match loc {
-            i18n::Locale::Ru => "Пусто".to_owned(),
-            i18n::Locale::En => "Empty".to_owned(),
-        }
-    };
-    let limit = p.stream_cache_mb.min(4000) as f32;
-    let open = IconButton::new(Icon::ArrowForward)
-        .tooltip(i18n::storage_in(loc).tip_open_streams_in_storage)
-        .id_salt("stream-cache-storage");
-    let target = crate::tokens::spacing::TARGET;
-    if let Some(v) = rows::slider_note_with(
-        ui,
-        Id::StreamCache,
-        Some(Note::Value(&usage)),
-        limit,
-        Num::new(0.0, 4000.0, 100.0, 0, st.suffix_mb),
-        target + 8.0,
-        |ui| {
-            if ui.add_sized([target, target], open).clicked() {
-                super::storage::open_category(pages, Id::StreamCache);
-            }
-        },
-    ) {
-        p.stream_cache_mb = v as u32;
-    }
+    super::storage::cache_jump_card(ui, state, p, pages, Id::StreamCache);
 }
 
 /// An account as its row's value: who is signed in, or why it cannot be
@@ -221,18 +182,25 @@ fn spotify(ui: &mut Ui, state: &ViewState, p: &mut Prefs, pages: &mut PageState,
     });
 }
 
-/// «Spotify Soloist»: the one step of its setup that applies; a progress
-/// indicator while it downloads or starts, and only what went wrong in
-/// words.
+/// «Spotify Soloist»: the current setup step and any way to recover from it.
 fn soloist_row(ui: &mut Ui, st: &SoloistStatus, can: bool, pages: &mut PageState) {
     let t = i18n::settings_tabs();
     let note = match &st.phase {
         SoloistPhase::NeedsKey if st.has_key => Some(Note::Error(t.key_rejected)),
+        SoloistPhase::Pairing => Some(Note::Blocker(t.solo_waiting_pair)),
+        SoloistPhase::Ready => Some(Note::Value(t.connected)),
         SoloistPhase::Failed(why) => Some(Note::Error(why.as_str())),
         _ => None,
     };
     row_note(ui, Id::SpotifySoloist, note, |ui| {
-        let button = |ui: &mut Ui, label: &str, style: Style, salt: &str| ui.add(Button::new(label).style(style).enabled(can).id_salt(salt)).clicked();
+        let button = |ui: &mut Ui, label: &str, style: Style, salt: &str| {
+            ui.add(Button::new(label).style(style).size(Size::S).enabled(can).id_salt(salt)).clicked()
+        };
+        let retry = |pages: &mut PageState| {
+            pages.soloist_action = Some(SoloistAction::Retry);
+            pages.soloist_flow = true;
+            pages.soloist_pair_since = None;
+        };
         match &st.phase {
             SoloistPhase::Downloading { done, total } => match total {
                 Some(t) if *t > 0 => {
@@ -255,10 +223,26 @@ fn soloist_row(ui: &mut Ui, st: &SoloistStatus, can: bool, pages: &mut PageState
                     pages.soloist_dialog = SoloistDialog::Key;
                 }
             }
-            SoloistPhase::Pairing => {
-                if button(ui, t.connect, Style::Tonal, "solo-pair") {
-                    pages.soloist_dialog = SoloistDialog::Pair;
-                }
+            SoloistPhase::Pairing | SoloistPhase::Failed(_) => {
+                let layout = egui::Layout::left_to_right(egui::Align::Center).with_main_wrap(true);
+                ui.allocate_ui_with_layout(vec2(rows::column_room(ui), Size::S.height()), layout, |ui| {
+                    ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
+                    if st.phase == SoloistPhase::Pairing {
+                        if button(ui, t.connect, Style::Tonal, "solo-pair") {
+                            pages.soloist_dialog = SoloistDialog::Pair;
+                        }
+                        if button(ui, t.reconnect, Style::Text, "solo-reconnect") {
+                            retry(pages);
+                        }
+                    } else {
+                        if button(ui, i18n::common().retry, Style::Tonal, "solo-retry") {
+                            retry(pages);
+                        }
+                        if st.has_key && button(ui, t.solo_change_key, Style::Text, "solo-change-key") {
+                            pages.soloist_dialog = SoloistDialog::Key;
+                        }
+                    }
+                });
             }
             SoloistPhase::Ready => {
                 if button(ui, t.turn_off, Style::Outlined, "solo-off") {
@@ -271,13 +255,30 @@ fn soloist_row(ui: &mut Ui, st: &SoloistStatus, can: bool, pages: &mut PageState
                     pages.soloist_dialog = SoloistDialog::Pair;
                 }
             }
-            SoloistPhase::Failed(_) => {
-                if button(ui, i18n::common().retry, Style::Tonal, "solo-retry") {
-                    pages.soloist_action = Some(SoloistAction::Retry);
-                }
-            }
         }
     });
+}
+
+/// Whether a recently submitted key was rejected fast enough that the UI never
+/// saw an intermediate `Starting` frame (`NeedsKey -> NeedsKey`).
+fn key_rejected_since_submit(submitted: Option<u64>, phase: &SoloistPhase, key_rejections: u64) -> bool {
+    submitted.is_some_and(|n| *phase == SoloistPhase::NeedsKey && key_rejections > n)
+}
+
+impl SoloistDialog {
+    /// Done and Retry can leave the old phase on screen until the runtime
+    /// responds. Only a new request for the key, a newly incremented key
+    /// rejection, or a new failure should reopen.
+    fn advance(self, phase: &SoloistPhase, flow: bool, phase_changed: bool, key_reopen: bool) -> Self {
+        match (self, phase) {
+            (Self::None, SoloistPhase::NeedsKey) if flow && (phase_changed || key_reopen) => Self::Key,
+            (Self::None, SoloistPhase::Pairing) if flow => Self::Pair,
+            (Self::None, SoloistPhase::Failed(_)) if flow && phase_changed => Self::Pair,
+            (Self::Pair, SoloistPhase::NeedsKey) => Self::Key,
+            (Self::Pair, SoloistPhase::Ready) => Self::None,
+            _ => self,
+        }
+    }
 }
 
 /// The setup's dialogs: the download asked first (also once by itself after
@@ -286,28 +287,30 @@ fn soloist_row(ui: &mut Ui, st: &SoloistStatus, can: bool, pages: &mut PageState
 fn soloist_dialogs(ui: &mut Ui, st: &SoloistStatus, pages: &mut PageState, out: &mut Vec<Command>) {
     let t = i18n::settings_tabs();
     let c = i18n::common();
+    let phase_changed = pages.soloist_last_phase.as_ref() != Some(&st.phase);
+    if st.phase == SoloistPhase::Pairing && pages.soloist_action != Some(SoloistAction::Retry) {
+        pages.soloist_pair_since.get_or_insert_with(std::time::Instant::now);
+    } else {
+        pages.soloist_pair_since = None;
+    }
+    if !pages.soloist_flow || st.phase != SoloistPhase::NeedsKey {
+        pages.soloist_key_submitted = None;
+    }
     if let Some(a) = pages.soloist_action.take() {
         out.push(Command::Soloist(a));
     }
     let ctx = ui.ctx().clone();
-    let s = Theme::get(&ctx).scheme;
-    // The step after: open its dialog when the one before finished.
-    if pages.soloist_dialog == SoloistDialog::None && pages.soloist_flow {
-        pages.soloist_dialog = match st.phase {
-            SoloistPhase::NeedsKey => SoloistDialog::Key,
-            SoloistPhase::Pairing => SoloistDialog::Pair,
-            _ => SoloistDialog::None,
-        };
+    let key_reopen = key_rejected_since_submit(pages.soloist_key_submitted, &st.phase, st.key_rejections);
+    if key_reopen {
+        pages.soloist_key_submitted = None;
+    }
+    pages.soloist_dialog = pages.soloist_dialog.advance(&st.phase, pages.soloist_flow, phase_changed, key_reopen);
+    if st.ready() {
+        pages.soloist_flow = false;
     }
     if st.offer && !pages.soloist_offered && st.phase == SoloistPhase::Absent {
         pages.soloist_offered = true;
         pages.soloist_dialog = SoloistDialog::Download;
-    }
-    if st.ready() {
-        pages.soloist_flow = false;
-        if pages.soloist_dialog == SoloistDialog::Pair {
-            pages.soloist_dialog = SoloistDialog::None;
-        }
     }
     let mut open = true;
     match pages.soloist_dialog {
@@ -337,72 +340,154 @@ fn soloist_dialogs(ui: &mut Ui, st: &SoloistStatus, pages: &mut PageState, out: 
         }
         SoloistDialog::Key => {
             let typed = pages.soloist_key.trim().to_owned();
+            let valid = (8..=4096).contains(&typed.len()) && typed.bytes().all(|b| b.is_ascii_graphic());
             let refused = st.has_key && st.phase == SoloistPhase::NeedsKey;
             let r = Dialog::new("solo-key-dialog", t.solo_key_title)
                 .max_width(480.0)
                 .action(t.not_now)
-                .action_with(DialogAction::new(c.done).enabled(typed.len() >= 8))
+                .action_with(DialogAction::new(c.done).enabled(valid))
                 .show_with(&ctx, &mut open, |ui| {
-                    ui.add_space(12.0);
-                    numbered(ui, 1, 20.0, |ui| {
-                        ui.label(TypeRole::BodyMedium.style().rich_para(t.solo_login_premium, s.on_surface));
-                    });
-                    numbered(ui, 2, 20.0, |ui| {
-                        ui.label(TypeRole::BodyMedium.style().rich_para(t.solo_create_key, s.on_surface));
-                        ui.add_space(4.0);
-                        if ui
-                            .add(Button::new(t.solo_open_key_page).icon(Icon::OpenInNew).style(Style::Tonal).id_salt("solo-key-page"))
-                            .clicked()
-                        {
-                            open_url(SOLOIST_KEY_PAGE);
-                        }
-                    });
-                    numbered(ui, 3, 20.0, |ui| {
-                        ui.label(TypeRole::BodyMedium.style().rich_para(t.solo_paste_here, s.on_surface));
-                        ui.add_space(4.0);
-                        let mut field = TextField::new(&mut pages.soloist_key, t.key_label).password(true);
-                        if refused {
-                            field = field.error(t.key_rejected);
-                        }
-                        field.width(ui.available_width().min(380.0)).id_salt("solo-key-field").show(ui);
-                    });
+                    soloist_steps(ui, false, |ui| soloist_key_steps(ui, &mut pages.soloist_key, refused));
                 });
-            if r.action == Some(1) && typed.len() >= 8 {
+            if r.action == Some(1) && valid {
                 out.push(Command::Soloist(SoloistAction::SetKey(typed)));
                 pages.soloist_key.clear();
                 pages.soloist_flow = true;
+                pages.soloist_key_submitted = Some(st.key_rejections);
             } else if r.action.is_some() || r.dismissed || !open {
                 pages.soloist_key.clear();
                 pages.soloist_flow = false;
+                pages.soloist_key_submitted = None;
             }
             if r.action.is_some() || r.dismissed || !open {
                 pages.soloist_dialog = SoloistDialog::None;
             }
         }
         SoloistDialog::Pair => {
-            let name = st.device_name.clone();
-            let r = Dialog::new("solo-pair-dialog", t.solo_pair_title)
-                .max_width(480.0)
-                .action(c.close)
-                .show_with(&ctx, &mut open, |ui| {
-                    ui.add_space(12.0);
-                    numbered(ui, 1, 20.0, |ui| {
-                        ui.label(TypeRole::BodyMedium.style().rich_para(t.solo_pair_step1, s.on_surface));
-                    });
-                    numbered(ui, 2, 20.0, |ui| {
-                        ui.label(TypeRole::BodyMedium.style().rich_para(i18n::settings_tabs::fmt_pick_device_in(i18n::locale(), &name), s.on_surface));
-                    });
-                    // It closes by itself once Spotify chose it; only a failure
-                    // has something to say.
-                    if let SoloistPhase::Failed(why) = &st.phase {
-                        ui.label(TypeRole::BodyMedium.style().rich_para(why, s.error));
-                    }
-                });
-            if r.action.is_some() || r.dismissed || !open {
-                pages.soloist_dialog = SoloistDialog::None;
-                pages.soloist_flow = false;
+            let retry = if matches!(st.phase, SoloistPhase::Failed(_)) { c.retry } else { t.reconnect };
+            let labels = [c.close, t.solo_change_key, retry];
+            // Dialog's footer is one unwrapped row. Keep its 24 dp margins
+            // inside and outside the card, and stack only when needed.
+            let width = (ctx.content_rect().width() - 48.0).clamp(crate::components::dialog::MIN_WIDTH, 480.0);
+            let actions_w = labels.iter().map(|&label| Button::new(label).natural_width(ui)).sum::<f32>() + 16.0;
+            let stacked = actions_w > width - 48.0;
+            let mut dialog = Dialog::new("solo-pair-dialog", t.solo_pair_title).max_width(480.0);
+            if !stacked {
+                dialog = dialog.action(c.close).action(t.solo_change_key).action(retry);
             }
+            let mut stacked_action = None;
+            let r = dialog.show_with(&ctx, &mut open, |ui| {
+                soloist_steps(ui, stacked, |ui| {
+                    soloist_pair_steps(ui, st, pages.soloist_pair_since);
+                    if !stacked {
+                        return;
+                    }
+                    ui.add_space(24.0);
+                    ui.with_layout(egui::Layout::top_down(egui::Align::Max), |ui| {
+                        ui.spacing_mut().item_spacing.y = 8.0;
+                        for (i, label) in labels.into_iter().enumerate().rev() {
+                            let b = Button::new(label).style(Style::Text).size(Size::S).id_salt(("solo-pair-action", i));
+                            if ui.add(b).clicked() {
+                                stacked_action = Some(i);
+                            }
+                        }
+                    });
+                });
+            });
+            soloist_pair_action(pages, out, r.action.or(stacked_action), r.dismissed || !open);
         }
+    }
+    pages.soloist_last_phase = Some(st.phase.clone());
+}
+
+/// Dialog clears open for every action, including Retry and Change key.
+fn soloist_pair_action(pages: &mut PageState, out: &mut Vec<Command>, action: Option<usize>, closed: bool) {
+    match action {
+        Some(1) => {
+            pages.soloist_dialog = SoloistDialog::Key;
+            pages.soloist_flow = true;
+        }
+        Some(2) => {
+            out.push(Command::Soloist(SoloistAction::Retry));
+            pages.soloist_flow = true;
+            pages.soloist_pair_since = None;
+        }
+        _ if action == Some(0) || closed => {
+            pages.soloist_dialog = SoloistDialog::None;
+            pages.soloist_flow = false;
+        }
+        _ => {}
+    }
+}
+
+/// On narrow screens the stacked actions scroll with the steps. Otherwise
+/// the dialog reserves its own footer below the scroll area.
+fn soloist_steps(ui: &mut Ui, stacked: bool, add: impl FnOnce(&mut Ui)) {
+    ui.add_space(12.0);
+    let footer = if stacked { 0.0 } else { 24.0 + Size::S.height() };
+    let room = ui.ctx().content_rect().height() - crate::ime_bottom(ui.ctx()) - ui.min_rect().height();
+    // Give up the outer margins first when the keyboard leaves little room.
+    let available = (room - 48.0 - footer).max(1.0);
+    let body_h = (available - 32.0).max(60.0).min(available);
+    egui::ScrollArea::vertical()
+        .id_salt("solo-steps")
+        .min_scrolled_height(body_h)
+        .max_height(body_h)
+        .auto_shrink([false, true])
+        .show(ui, add);
+}
+
+fn soloist_key_steps(ui: &mut Ui, key: &mut String, refused: bool) {
+    let s = Theme::get(ui.ctx()).scheme;
+    let t = i18n::settings_tabs();
+    step(ui, 1, t.solo_login_premium);
+    numbered(ui, 2, 20.0, |ui| {
+        ui.label(TypeRole::BodyMedium.style().rich_para(t.solo_create_key, s.on_surface));
+        ui.add_space(4.0);
+        let mut link = Button::new(t.solo_open_key_page).style(Style::Tonal).id_salt("solo-key-page");
+        let spare = ui.available_width() - link.natural_width(ui);
+        if spare >= Size::S.button_icon() + Size::S.gap() {
+            link = link.icon(Icon::OpenInNew);
+        } else if spare < 0.0 {
+            link = link.width_delta(spare.max(-16.0));
+        }
+        if ui.add(link).clicked() {
+            open_url(SOLOIST_KEY_PAGE);
+        }
+    });
+    numbered(ui, 3, 20.0, |ui| {
+        ui.label(TypeRole::BodyMedium.style().rich_para(t.solo_paste_here, s.on_surface));
+        ui.add_space(4.0);
+        let mut field = TextField::new(key, t.key_label).password(true);
+        if refused {
+            field = field.error(t.key_rejected);
+        }
+        let edit = field.width(ui.available_width().min(380.0)).id_salt("solo-key-field").show(ui);
+        if edit.response.has_focus() && crate::ime_bottom(ui.ctx()) > 0.0 {
+            ui.scroll_to_rect(edit.rect, None);
+        }
+    });
+}
+
+fn soloist_pair_steps(ui: &mut Ui, st: &SoloistStatus, since: Option<std::time::Instant>) {
+    let s = Theme::get(ui.ctx()).scheme;
+    let t = i18n::settings_tabs();
+    step(ui, 1, t.solo_pair_step1);
+    step(ui, 2, &i18n::settings_tabs::fmt_pick_device_in(i18n::locale(), &st.device_name));
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        if let SoloistPhase::Failed(why) = &st.phase {
+            Icon::Error.widget(false, s.error, 18.0).ui(ui);
+            ui.add(egui::Label::new(TypeRole::BodyMedium.style().rich_para(why, s.error)).wrap());
+        } else {
+            ui.add(LoadingIndicator::new().size(20.0));
+            ui.add(egui::Label::new(TypeRole::BodyMedium.style().rich_para(t.solo_pair_waiting, s.on_surface_variant)).wrap());
+            ui.ctx().request_repaint_after(std::time::Duration::from_secs(1));
+        }
+    });
+    if since.is_some_and(|start| start.elapsed() >= std::time::Duration::from_secs(25)) {
+        ui.add_space(8.0);
+        ui.add(egui::Label::new(TypeRole::BodySmall.style().rich_para(t.solo_pair_slow_hint, s.on_surface_variant)).wrap());
     }
 }
 
@@ -1150,5 +1235,83 @@ pub(super) fn copy_button(ui: &mut Ui, salt: impl std::hash::Hash + std::fmt::De
     if ui.add(b).clicked() {
         ui.ctx().copy_text(text.to_owned());
         ui.ctx().data_mut(|d| d.insert_temp(key, now));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn soloist_setup_advances_without_reopening_a_submitted_step() {
+        use SoloistDialog::{Key, None, Pair};
+        use SoloistPhase::{Failed, NeedsKey, Pairing, Ready};
+
+        assert_eq!(None.advance(&NeedsKey, true, true, false), Key);
+        assert_eq!(None.advance(&NeedsKey, true, false, false), None);
+        assert_eq!(None.advance(&NeedsKey, true, false, true), Key);
+        assert_eq!(None.advance(&NeedsKey, false, false, true), None);
+        assert_eq!(None.advance(&Pairing, true, false, false), Pair);
+        assert_eq!(None.advance(&Pairing, false, true, false), None);
+        assert_eq!(Pair.advance(&NeedsKey, false, false, false), Key);
+        assert_eq!(Pair.advance(&Ready, true, true, false), None);
+        assert_eq!(Key.advance(&Pairing, true, true, false), Key);
+
+        let failed = Failed("offline".into());
+        assert_eq!(None.advance(&failed, true, true, false), Pair);
+        assert_eq!(None.advance(&failed, true, false, false), None);
+        assert_eq!(None.advance(&failed, false, true, false), None);
+    }
+
+    #[test]
+    fn fast_key_rejection_between_frames_reopens_key_dialog() {
+        use SoloistDialog::{Key, None};
+        use SoloistPhase::{NeedsKey, Starting};
+
+        // Unchanged rejection count while still NeedsKey (same frame or slow acceptance): never reopens.
+        assert!(!key_rejected_since_submit(Some(0), &NeedsKey, 0));
+        assert!(!key_rejected_since_submit(Some(1), &NeedsKey, 1));
+        assert_eq!(None.advance(&NeedsKey, true, false, false), None);
+
+        // Backend rejected the submitted key before UI rendered an intermediate Starting frame.
+        let reopen_first = key_rejected_since_submit(Some(0), &NeedsKey, 1);
+        assert!(reopen_first);
+        assert_eq!(None.advance(&NeedsKey, true, false, reopen_first), Key);
+
+        let reopen_repeat = key_rejected_since_submit(Some(1), &NeedsKey, 2);
+        assert!(reopen_repeat);
+        assert_eq!(None.advance(&NeedsKey, true, false, reopen_repeat), Key);
+
+        // Not in NeedsKey or no pending submit: never triggers key_reopen.
+        assert!(!key_rejected_since_submit(Some(0), &Starting, 1));
+        assert!(!key_rejected_since_submit(Option::None, &NeedsKey, 2));
+    }
+
+    #[test]
+    fn soloist_pair_actions_take_precedence_over_dialog_auto_close() {
+        let mut pages = PageState {
+            soloist_dialog: SoloistDialog::Pair,
+            soloist_pair_since: Some(std::time::Instant::now()),
+            ..Default::default()
+        };
+        let mut out = Vec::new();
+        soloist_pair_action(&mut pages, &mut out, Some(2), true);
+        assert_eq!(out, [Command::Soloist(SoloistAction::Retry)]);
+        assert_eq!(pages.soloist_dialog, SoloistDialog::Pair);
+        assert!(pages.soloist_flow);
+        assert!(pages.soloist_pair_since.is_none());
+
+        soloist_pair_action(&mut pages, &mut out, Some(1), true);
+        assert_eq!(pages.soloist_dialog, SoloistDialog::Key);
+        assert!(pages.soloist_flow);
+
+        for (action, closed) in [(Some(0), false), (None, true)] {
+            pages.soloist_dialog = SoloistDialog::Pair;
+            pages.soloist_flow = true;
+            soloist_pair_action(&mut pages, &mut out, action, closed);
+            assert_eq!(pages.soloist_dialog, SoloistDialog::None);
+            assert!(!pages.soloist_flow);
+        }
+        assert_eq!(out.len(), 1);
     }
 }

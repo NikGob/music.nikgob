@@ -5,6 +5,7 @@
 //! Soloist runs only while Spotify is switched on ([`Soloist::set_wanted`]),
 //! it is set up (a build and the user's key) and not switched off. A run
 //! that fails is started again after 2, 10 and 30 s, then waits for «Повторить».
+//! Authentication failures wait for the user straight away.
 //! An expired build is replaced by a fresh download once (Spotify publishes
 //! builds well before they expire); a renewal in the last 30 days is
 //! downloaded in the background and applied by the supervisor once nothing
@@ -92,6 +93,10 @@ enum Run {
 enum RunFailure {
     /// The build expired and there is no new one.
     BuildExpired,
+    /// Soloist could not sign in.
+    AuthFailed,
+    /// The user did not pair the device in time.
+    AuthTimedOut,
     /// The child stopped.
     Stopped,
 }
@@ -102,6 +107,8 @@ impl RunFailure {
         let s = i18n_backend::backend_in(loc);
         match self {
             Self::BuildExpired => s.soloist_build_expired.to_owned(),
+            Self::AuthFailed => s.soloist_auth_failed.to_owned(),
+            Self::AuthTimedOut => s.soloist_auth_timed_out.to_owned(),
             Self::Stopped => s.soloist_stopped.to_owned(),
         }
     }
@@ -133,6 +140,7 @@ struct State {
     key: Option<String>,
     key_loaded: bool,
     key_refused: bool,
+    key_rejections: u64,
     wanted: bool,
     downloading: Option<(u64, Option<u64>)>,
     download_error: Option<DownloadError>,
@@ -150,6 +158,70 @@ struct State {
     closing: bool,
 }
 
+impl State {
+    /// Keep the supervisor from launching the replacement until the old
+    /// child has finished clearing its API files and command channel.
+    fn enable(&mut self, restart: bool) {
+        self.saved.enabled = true;
+        self.failures = 0;
+        if restart && let Some(stop) = self.stop.take() {
+            let _ = stop.send(true);
+            self.run = Run::Starting;
+        } else if matches!(self.run, Run::Failed { .. }) {
+            self.run = Run::Idle;
+        }
+    }
+    /// Applies a finished daemon outcome to `self`, returning `true` when an
+    /// expired build should be freshly downloaded.
+    fn finish_run(&mut self, outcome: Outcome, builds: &std::path::Path) -> bool {
+        // A stop or replacement requested during teardown takes priority
+        // over a late refusal of the previous key.
+        let outcome = if self.stop.take().is_some() { outcome } else { Outcome::Stopped };
+        self.running_since = None;
+        // A staged renewal stays staged: it goes in before the next start.
+        match outcome {
+            Outcome::Stopped => {
+                self.run = Run::Idle;
+                false
+            }
+            Outcome::BadKey => {
+                self.key_refused = true;
+                self.key_rejections = self.key_rejections.saturating_add(1);
+                self.run = Run::Idle;
+                false
+            }
+            Outcome::AuthFailed => {
+                log::warn!("soloist: authentication failed");
+                self.run = Run::Failed { why: RunFailure::AuthFailed, retry_at: None };
+                false
+            }
+            Outcome::AuthTimedOut => {
+                log::warn!("soloist: authentication timed out waiting to pair");
+                self.run = Run::Failed { why: RunFailure::AuthTimedOut, retry_at: None };
+                false
+            }
+            Outcome::Expired if !self.expired_retry_done => {
+                self.expired_retry_done = true;
+                self.run = Run::Idle;
+                self.build = None;
+                install::remove_pointer(builds, CURRENT);
+                true
+            }
+            Outcome::Expired => {
+                self.run = Run::Failed { why: RunFailure::BuildExpired, retry_at: None };
+                false
+            }
+            Outcome::Failed(why) => {
+                log::warn!("soloist: {why}");
+                let retry_at = BACKOFF.get(self.failures).map(|d| Instant::now() + *d);
+                self.failures += 1;
+                self.run = Run::Failed { why: RunFailure::Stopped, retry_at };
+                false
+            }
+        }
+    }
+}
+
 pub struct Soloist {
     me: Weak<Soloist>,
     rt: Handle,
@@ -160,6 +232,11 @@ pub struct Soloist {
     wake: Notify,
     live: Shared,
     commands: Mutex<Option<mpsc::UnboundedSender<Command>>>,
+    /// Our repeat and shuffle settings were sent for this sign-in.
+    auth_applied: std::sync::atomic::AtomicBool,
+    /// A change to the user's volume since launch still needs to reach Soloist.
+    #[cfg(not(windows))]
+    volume_pending: std::sync::atomic::AtomicBool,
     /// Soloist's process, its capture and its session level.
     router: Arc<Router>,
     /// Bumped by every change, for the settings to notice.
@@ -226,6 +303,7 @@ impl Soloist {
                 key: None,
                 key_loaded: false,
                 key_refused: false,
+                key_rejections: 0,
                 wanted: false,
                 downloading: None,
                 download_error: None,
@@ -241,6 +319,9 @@ impl Soloist {
             wake: Notify::new(),
             live: Shared::default(),
             commands: Mutex::new(None),
+            auth_applied: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(not(windows))]
+            volume_pending: std::sync::atomic::AtomicBool::new(false),
             router: Router::new("soloist", Sessions::Own, {
                 // The capture should hear something while Soloist plays.
                 let me = me.clone();
@@ -308,7 +389,7 @@ impl Soloist {
             match &st.run {
                 Run::Failed { why, .. } => SoloistPhase::Failed(why.text_in(loc)),
                 Run::Running if live.connected && live.logged_in => SoloistPhase::Ready,
-                Run::Running if live.connected => SoloistPhase::Pairing,
+                Run::Running if live.connected && live.auth_seen => SoloistPhase::Pairing,
                 _ => SoloistPhase::Starting,
             }
         };
@@ -318,6 +399,7 @@ impl Soloist {
             size: st.size,
             expires_at: st.build.as_ref().map(Build::expires),
             has_key: st.key.is_some(),
+            key_rejections: st.key_rejections,
             offer: !st.saved.offer_answered && st.build.is_none() && st.downloading.is_none(),
         }
     }
@@ -357,16 +439,13 @@ impl Soloist {
             SoloistAction::SetKey(key) => {
                 let key = key.trim().to_owned();
                 if key.is_empty() || key.len() > 4096 || !key.bytes().all(|b| b.is_ascii_graphic()) {
+                    log::warn!("soloist: ignoring invalid key input");
                     return;
                 }
+                st.enable(true);
                 st.key = Some(key.clone());
                 st.key_loaded = true;
                 st.key_refused = false;
-                st.saved.enabled = true;
-                st.failures = 0;
-                if matches!(st.run, Run::Failed { .. }) {
-                    st.run = Run::Idle;
-                }
                 let saved = st.saved.clone();
                 drop(st);
                 self.save(&saved);
@@ -379,14 +458,10 @@ impl Soloist {
                 }
             }
             SoloistAction::Enable | SoloistAction::Retry => {
-                st.saved.enabled = true;
-                st.failures = 0;
+                st.enable(matches!(action, SoloistAction::Retry));
                 // A download that failed is tried again (it was asked for).
                 let download = st.download_error.take().is_some() && st.build.is_none() && st.downloading.is_none();
                 st.expired_retry_done = false;
-                if matches!(st.run, Run::Failed { .. }) {
-                    st.run = Run::Idle;
-                }
                 let saved = st.saved.clone();
                 drop(st);
                 self.save(&saved);
@@ -581,6 +656,8 @@ impl Soloist {
     }
 
     fn launch(&self, build: &Build, key: String) -> Launch {
+        #[cfg(not(windows))]
+        self.volume_pending.store(false, Ordering::Release);
         let volume = self.router.volume();
         Launch {
             exe: build.exe(&self.builds()),
@@ -608,11 +685,8 @@ impl Soloist {
             commands: Box::new({
                 let me = self.clone();
                 move |tx| {
-                    let up = tx.is_some();
+                    me.auth_applied.store(false, Ordering::Release);
                     *lock(&me.commands) = tx;
-                    if up {
-                        me.after_connect();
-                    }
                 }
             }),
             changed: Arc::new(move || me.on_live_change()),
@@ -626,41 +700,7 @@ impl Soloist {
         }
         self.changed();
         let outcome = daemon::run(&launch, &self.live, &hooks, stop).await;
-        let refresh = {
-            let mut st = lock(&self.state);
-            st.stop = None;
-            st.running_since = None;
-            // A staged renewal stays staged: it goes in before the next start.
-            match outcome {
-                Outcome::Stopped => {
-                    st.run = Run::Idle;
-                    false
-                }
-                Outcome::BadKey => {
-                    st.key_refused = true;
-                    st.run = Run::Idle;
-                    false
-                }
-                Outcome::Expired if !st.expired_retry_done => {
-                    st.expired_retry_done = true;
-                    st.run = Run::Idle;
-                    st.build = None;
-                    install::remove_pointer(&self.builds(), CURRENT);
-                    true
-                }
-                Outcome::Expired => {
-                    st.run = Run::Failed { why: RunFailure::BuildExpired, retry_at: None };
-                    false
-                }
-                Outcome::Failed(why) => {
-                    log::warn!("soloist: {why}");
-                    let retry_at = BACKOFF.get(st.failures).map(|d| Instant::now() + *d);
-                    st.failures += 1;
-                    st.run = Run::Failed { why: RunFailure::Stopped, retry_at };
-                    false
-                }
-            }
-        };
+        let refresh = lock(&self.state).finish_run(outcome, &self.builds());
         if refresh {
             log::info!("soloist: build {} expired, downloading a fresh one", build.version);
             self.clone().download_now().await;
@@ -756,23 +796,32 @@ impl Soloist {
         self.router.set_process(pid);
     }
 
-    fn after_connect(&self) {
+    fn after_auth(&self) {
         // Our queue decides what follows: Soloist must not repeat or
         // shuffle on its own.
         self.send(Command::SetRepeatTrack(false));
         self.send(Command::SetRepeatContext(false));
         self.send(Command::SetShuffle(false));
+        #[cfg(not(windows))]
+        self.apply_pending_volume();
     }
 
     fn on_live_change(&self) {
-        let (logged_in, volume) = {
+        let (connected, logged_in, volume) = {
             let l = client::lock(&self.live);
-            (l.logged_in, l.volume)
+            (l.connected, l.logged_in, l.volume)
         };
-        // Windows: the level is set on its audio session; Soloist's own
-        // stays at 100 so the session's is the only one.
-        if cfg!(windows) && logged_in && volume.is_some_and(|v| v < 100) && !self.volume_reset_recently() {
-            self.send(Command::SetVolume(100));
+        if connected && logged_in {
+            if !self.auth_applied.swap(true, Ordering::AcqRel) {
+                self.after_auth();
+            }
+            // Windows: the level is set on its audio session; Soloist's own
+            // stays at 100 so the session's is the only one.
+            if cfg!(windows) && volume.is_some_and(|v| v < 100) && !self.volume_reset_recently() {
+                self.send(Command::SetVolume(100));
+            }
+        } else {
+            self.auth_applied.store(false, Ordering::Release);
         }
         self.changed();
     }
@@ -828,7 +877,20 @@ impl Soloist {
     /// session through the engine's cubic curve (Windows), or Soloist's own
     /// volume.
     pub fn set_volume(&self, v: f32) {
-        if self.router.set_volume(v) && !cfg!(windows) {
+        #[cfg(windows)]
+        self.router.set_volume(v);
+        #[cfg(not(windows))]
+        if self.router.set_volume(v) {
+            self.volume_pending.store(true, Ordering::Release);
+            if client::lock(&self.live).logged_in {
+                self.apply_pending_volume();
+            }
+        }
+    }
+
+    #[cfg(not(windows))]
+    fn apply_pending_volume(&self) {
+        if self.volume_pending.swap(false, Ordering::AcqRel) {
             self.send(Command::SetVolume((self.router.volume() * 100.0).round() as u8));
         }
     }
@@ -974,6 +1036,181 @@ fn capitalised(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nikgob_core::i18n::Locale;
+
+    struct NoKeys;
+
+    impl KeyStore for NoKeys {
+        fn load(&self) -> BoxFuture<'_, Option<String>> {
+            Box::pin(async { None })
+        }
+
+        fn save(&self, _: String) -> BoxFuture<'_, Result<(), String>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn clear(&self) {}
+    }
+
+    fn manager(dir: &tempfile::TempDir) -> Arc<Soloist> {
+        Soloist::new(
+            Config {
+                root: dir.path().to_owned(),
+                device_name: "test".into(),
+                user_agent: "nikgob-test".into(),
+            },
+            Arc::new(NoKeys),
+            Handle::current(),
+        )
+    }
+
+    #[tokio::test]
+    async fn playback_options_are_applied_once_per_connected_sign_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let me = manager(&dir);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        *lock(&me.commands) = Some(tx);
+        let change = |connected, logged_in| {
+            {
+                let mut live = client::lock(&me.live);
+                live.connected = connected;
+                live.auth_seen = connected;
+                live.logged_in = logged_in;
+            }
+            me.on_live_change();
+        };
+        change(true, false);
+        change(false, true);
+        assert!(rx.is_empty());
+        for _ in 0..2 {
+            change(true, true);
+            change(true, true);
+            assert_eq!(rx.try_recv().unwrap(), Command::SetRepeatTrack(false));
+            assert_eq!(rx.try_recv().unwrap(), Command::SetRepeatContext(false));
+            assert_eq!(rx.try_recv().unwrap(), Command::SetShuffle(false));
+            assert!(rx.is_empty());
+            change(false, false);
+            assert!(!me.auth_applied.load(Ordering::Acquire));
+        }
+    }
+
+    #[test]
+    fn auth_failure_text_uses_the_requested_locale() {
+        for loc in [Locale::Ru, Locale::En] {
+            let s = i18n_backend::backend_in(loc);
+            assert_eq!(RunFailure::AuthFailed.text_in(loc), s.soloist_auth_failed);
+            assert_eq!(RunFailure::AuthTimedOut.text_in(loc), s.soloist_auth_timed_out);
+        }
+    }
+
+    #[test]
+    fn auth_failures_wait_for_user_while_transient_failures_retry_with_backoff() {
+        let dir = tempfile::tempdir().unwrap();
+        let make_state = || {
+            let (stop, _rx) = watch::channel(false);
+            State {
+                saved: Saved { enabled: true, offer_answered: true },
+                build: None,
+                key: Some("valid-key".into()),
+                key_loaded: true,
+                key_refused: false,
+                key_rejections: 0,
+                wanted: true,
+                downloading: None,
+                download_error: None,
+                size: None,
+                run: Run::Running,
+                failures: 0,
+                running_since: Some(Instant::now()),
+                restart_when_idle: false,
+                stop: Some(stop),
+                expired_retry_done: false,
+                closing: false,
+            }
+        };
+
+        // Transient failure schedules automatic backoff retry.
+        let mut transient = make_state();
+        assert!(!transient.finish_run(Outcome::Failed("network unreachable".into()), dir.path()));
+        assert!(matches!(
+            transient.run,
+            Run::Failed { why: RunFailure::Stopped, retry_at: Some(_) }
+        ));
+        assert_eq!(transient.failures, 1);
+
+        // Confirmed auth failure / timeout halts automatic retries and awaits user action.
+        for (outcome, expected) in [
+            (Outcome::AuthFailed, RunFailure::AuthFailed),
+            (Outcome::AuthTimedOut, RunFailure::AuthTimedOut),
+        ] {
+            let mut st = make_state();
+            assert!(!st.finish_run(outcome, dir.path()));
+            assert_eq!(st.run, Run::Failed { why: expected, retry_at: None });
+            assert!(!st.key_refused);
+        }
+
+        // BadKey marks key_refused and bumps key_rejections.
+        let mut rejected = make_state();
+        assert!(!rejected.finish_run(Outcome::BadKey, dir.path()));
+        assert!(rejected.key_refused);
+        assert_eq!(rejected.key_rejections, 1);
+        assert_eq!(rejected.run, Run::Idle);
+
+        // Late BadKey after a replacement key already took `stop` must not mark the new key refused.
+        let mut replaced = make_state();
+        replaced.stop = None;
+        assert!(!replaced.finish_run(Outcome::BadKey, dir.path()));
+        assert!(!replaced.key_refused);
+        assert_eq!(replaced.key_rejections, 0);
+        assert_eq!(replaced.run, Run::Idle);
+    }
+
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn volume_changed_while_pairing_is_applied_after_sign_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let me = manager(&dir);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        *lock(&me.commands) = Some(tx);
+        client::lock(&me.live).connected = true;
+        me.set_volume(0.5);
+        me.set_volume(0.0);
+        assert!(rx.is_empty());
+        client::lock(&me.live).logged_in = true;
+        me.on_live_change();
+        me.on_live_change();
+        assert_eq!(rx.len(), 4);
+        for _ in 0..3 {
+            assert!(!matches!(rx.try_recv().unwrap(), Command::SetVolume(_)));
+        }
+        assert_eq!(rx.try_recv().unwrap(), Command::SetVolume(0));
+    }
+
+    #[tokio::test]
+    async fn changing_the_key_or_retrying_stops_the_current_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let me = manager(&dir);
+        for (run, action) in [
+            (Run::Running, SoloistAction::SetKey("replacement-key".into())),
+            (Run::Starting, SoloistAction::Retry),
+        ] {
+            let (stop, stopped) = watch::channel(false);
+            {
+                let mut st = lock(&me.state);
+                st.run = run;
+                st.stop = Some(stop);
+            }
+            me.act(SoloistAction::SetKey("invalid input".into()));
+            me.act(SoloistAction::Enable);
+            assert!(!*stopped.borrow());
+            me.act(action);
+            assert!(*stopped.borrow());
+            let st = lock(&me.state);
+            assert!(st.stop.is_none());
+            assert_eq!(st.run, Run::Starting);
+            assert_eq!(st.key.as_deref(), Some("replacement-key"));
+        }
+    }
 
     #[test]
     fn an_active_device_that_stays_quiet_is_let_go() {

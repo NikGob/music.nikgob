@@ -93,6 +93,10 @@ pub struct SettingsTabsStrings {
     pub key_label: &'static str,
     pub solo_pair_title: &'static str,
     pub solo_pair_step1: &'static str,
+    pub solo_waiting_pair: &'static str,
+    pub solo_change_key: &'static str,
+    pub solo_pair_waiting: &'static str,
+    pub solo_pair_slow_hint: &'static str,
     pub open_dashboard: &'static str,
     pub create_app: &'static str,
     pub mark_apis: &'static str,
@@ -302,6 +306,10 @@ pub static RU: SettingsTabsStrings = SettingsTabsStrings {
     key_label: "Ключ",
     solo_pair_title: "Подключить Soloist",
     solo_pair_step1: "Открой Spotify на телефоне или компьютере в этой же сети",
+    solo_waiting_pair: "Ждёт выбора в приложении Spotify",
+    solo_change_key: "Изменить ключ",
+    solo_pair_waiting: "Ожидаем подключения из приложения Spotify…",
+    solo_pair_slow_hint: "Устройство не появляется? Проверь, что оба устройства в одной сети, VPN не блокирует локальную сеть и ключ Soloist действителен.",
     open_dashboard: "Открыть Spotify for Developers",
     create_app: "Создай приложение (Create app), Redirect URI:",
     mark_apis: "Отметь Web API и Web Playback SDK, сохрани.",
@@ -508,6 +516,10 @@ pub static EN: SettingsTabsStrings = SettingsTabsStrings {
     key_label: "Key",
     solo_pair_title: "Connect Soloist",
     solo_pair_step1: "Open Spotify on a phone or computer on the same network.",
+    solo_waiting_pair: "Waiting to be chosen in Spotify",
+    solo_change_key: "Change key",
+    solo_pair_waiting: "Waiting for connection from the Spotify app…",
+    solo_pair_slow_hint: "Device not showing up? Check that both devices are on the same network, VPN isn't blocking local discovery, and your Soloist key is valid.",
     open_dashboard: "Open Spotify for Developers",
     create_app: "Select “Create app” and set the Redirect URI:",
     mark_apis: "Enable Web API and Web Playback SDK, then save.",
@@ -851,6 +863,20 @@ mod tests {
         assert_eq!(decimal_point_in(Locale::En), '.');
         assert_eq!(RU.connected, "Подключён");
         assert_eq!(EN.connected, "Connected");
+        assert_eq!(RU.solo_waiting_pair, "Ждёт выбора в приложении Spotify");
+        assert_eq!(EN.solo_waiting_pair, "Waiting to be chosen in Spotify");
+        assert_eq!(RU.solo_change_key, "Изменить ключ");
+        assert_eq!(EN.solo_change_key, "Change key");
+        assert_eq!(RU.solo_pair_waiting, "Ожидаем подключения из приложения Spotify…");
+        assert_eq!(EN.solo_pair_waiting, "Waiting for connection from the Spotify app…");
+        assert_eq!(
+            RU.solo_pair_slow_hint,
+            "Устройство не появляется? Проверь, что оба устройства в одной сети, VPN не блокирует локальную сеть и ключ Soloist действителен."
+        );
+        assert_eq!(
+            EN.solo_pair_slow_hint,
+            "Device not showing up? Check that both devices are on the same network, VPN isn't blocking local discovery, and your Soloist key is valid."
+        );
         assert_eq!(RU.remove_keys, "Убрать ключ и секрет");
         assert_eq!(EN.remove_keys, "Remove key & secret");
         assert_eq!(RU.lfm_signin, "Войти в Last.fm");

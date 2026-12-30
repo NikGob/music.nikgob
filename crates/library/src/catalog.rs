@@ -655,11 +655,12 @@ pub(crate) fn merge_track_in(tx: &Connection, from: TrackId, into: TrackId, devi
             .optional()?;
         // Preserve the earliest historical timestamp when both are live so
         // merging editions never bumps an older song up in «Любимые»; when
-        // reviving a tombstoned like on `into`, stamp strictly newer than both
-        // rows so LWW merges preserve the revival.
+        // reviving a tombstoned like on `into`, stamp strictly newer than the
+        // tombstone without jumping to `now` so historical YouTube/clip merges
+        // never bump an older song to the top of «Любимые».
         let keep_at = match into_like {
             Some((to_at, false)) => to_at.min(from_at),
-            Some((to_at, true)) => now.max(from_at).max(to_at.saturating_add(1)),
+            Some((to_at, true)) => from_at.max(to_at.saturating_add(1)),
             None => from_at,
         };
         tx.execute(
@@ -827,7 +828,7 @@ pub(crate) fn carry_release_like_in(
     match to_row {
         Some((_, false)) => {}
         Some((to_at, true)) => {
-            let keep_at = now.max(from_at).max(to_at.saturating_add(1));
+            let keep_at = from_at.max(to_at.saturating_add(1));
             tx.execute(
                 "UPDATE likes SET deleted = 0, updated_at = ?2, updated_by = ?3
                   WHERE target_kind = 'release' AND target_id = ?1",
@@ -835,7 +836,7 @@ pub(crate) fn carry_release_like_in(
             )?;
         }
         None => {
-            let keep_at = now.max(from_at);
+            let keep_at = from_at;
             tx.execute(
                 "INSERT INTO likes(target_kind, target_id, updated_at, updated_by, deleted)
                  VALUES ('release', ?1, ?2, ?3, 0)",

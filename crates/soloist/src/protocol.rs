@@ -182,6 +182,11 @@ pub enum Command {
 }
 
 impl Command {
+    /// Only the auth state can be requested before Soloist signs in.
+    pub fn requires_auth(&self) -> bool {
+        !matches!(self, Self::GetAuthState)
+    }
+
     /// Soloist answers it with `command_result` or `error` (the two
     /// requests for state answer with the state itself).
     pub fn answered(&self) -> bool {
@@ -279,6 +284,14 @@ mod tests {
             Some(Event::PlaybackChanged(Status::Paused))
         );
         assert!(Command::Play(None).answered() && !Command::GetState.answered());
+    }
+
+    #[test]
+    fn only_the_auth_state_is_available_before_login() {
+        assert!(!Command::GetAuthState.requires_auth());
+        assert!(Command::GetState.requires_auth());
+        assert!(Command::Play(None).requires_auth());
+        assert!(Command::SetShuffle(false).requires_auth());
     }
 
     #[test]

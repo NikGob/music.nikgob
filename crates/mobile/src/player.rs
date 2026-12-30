@@ -193,6 +193,7 @@ fn spring(state: &ViewState) -> nikgob_motion::Spring {
 /// a press only narrows it (4 → 2), so this is as low as it reaches, at
 /// either end of the track.
 const SEEK_HANDLE: f32 = 44.0;
+const SEEK_PAD: egui::Vec2 = vec2(10.0, 8.0);
 /// Air under that bar before the times, and under the times before the transport.
 const SEEK_AIR: f32 = 4.0;
 const SEEK_GAP: f32 = 16.0;
@@ -324,7 +325,7 @@ fn full_layout(
         pos2(area.left() + 14.0, lyrics_min_y),
         pos2(area.right() - 14.0, (lyr_meta.top() - 12.0).max(lyrics_min_y + 48.0)),
     );
-    let seek_exclude = Rect::from_min_size(progress.min, vec2(progress.width(), SEEK_HANDLE)).expand2(vec2(10.0, 8.0));
+    let seek_exclude = Rect::from_min_size(progress.min, vec2(progress.width(), SEEK_HANDLE)).expand2(SEEK_PAD);
     FullLayout {
         header,
         meta,
@@ -1185,9 +1186,18 @@ impl Player {
         let f = p.fraction_now();
         let seek = Rect::from_min_size(progress.min, vec2(progress.width(), SEEK_HANDLE));
         let mut sui = ui.new_child(UiBuilder::new().max_rect(seek).id_salt("phone-np-seek"));
+        sui.set_clip_rect(seek.expand2(SEEK_PAD).intersect(ui.clip_rect()));
         let wave = playing && !theme.reduced_motion && state.prefs.progress_wave;
-        let so = Slider::new("phone-np-seek", f).width(progress.width()).wavy(wave).show(&mut sui);
         let dur = p.duration.unwrap_or_default();
+        let mut slider = Slider::new("phone-np-seek", f)
+            .width(progress.width())
+            .wavy(wave)
+            .touch_overhang(SEEK_PAD.x)
+            .touch_vertical_padding(SEEK_PAD.y);
+        if !dur.is_zero() {
+            slider = slider.value_label(move |v| text::duration(dur.mul_f32(v.clamp(0.0, 1.0))));
+        }
+        let so = slider.show(&mut sui);
         if let Some(v) = so.committed
             && !dur.is_zero()
         {
@@ -1864,7 +1874,7 @@ pub fn play_button(ui: &mut Ui, rect: Rect, id: Id, playing: bool, buffering: bo
     let theme = Theme::get(&ctx);
     let s = theme.scheme;
     let resp = ui.interact(rect, id, Sense::click());
-    let pressed = resp.is_pointer_button_down_on();
+    let pressed = resp.is_pointer_button_down_on() && nikgob_md3e::drag_axis(&ctx) == nikgob_md3e::DragAxis::Undecided;
     let target = if pressed { square * 0.7 } else if playing { square } else { round };
     let r = anim::f32(&ctx, id.with("r"), target, theme.motion.fast_spatial).max(0.0);
     let radii = Radii::all(r.min(rect.height() * 0.5));

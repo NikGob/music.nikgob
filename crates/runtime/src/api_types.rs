@@ -251,6 +251,8 @@ pub trait Service: Send {
 /// What the runtime does besides playing, chosen by its host.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RuntimeOptions {
+    /// Select the headless daemon release and allow unattended installation.
+    pub headless_daemon: bool,
     /// The heavy passes over the music in the background: the sound
     /// analysis (bliss, the neural sound model, the previews of new songs),
     /// the lyrics alignment, the spectrum check of the files (fake
@@ -297,6 +299,7 @@ impl Default for RuntimeOptions {
     fn default() -> Self {
         Self {
             background_compute: true,
+            headless_daemon: false,
             userdata_export: true,
             initial_network_offline: false,
             initial_network_metered: false,

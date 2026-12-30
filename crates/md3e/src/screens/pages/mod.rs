@@ -407,7 +407,7 @@ pub struct PageState {
     storage_target: Option<SettingId>,
     /// The whole group of [`Self::focus_setting`] is shown, not the row.
     pub focus_group: bool,
-    /// Settings tab: [`settings_help::TABS`] (0 «Музыка» … 6 «Система»).
+    /// Settings tab: [`settings_help::TABS`] (0 «Музыка» … 7 «Система»).
     settings_tab: usize,
     /// «Просто · Подробно» held for this session whatever the prefs say
     /// (the settings sweep, tests); `None`: `Prefs::settings_deep`.
@@ -519,6 +519,12 @@ pub struct PageState {
     soloist_flow: bool,
     soloist_offered: bool,
     soloist_action: Option<nikgob_view::SoloistAction>,
+    /// The last phase seen by the setup dialogs, the start of this pairing attempt,
+    /// and the `key_rejections` count recorded when `SetKey` was submitted so fast
+    /// `NeedsKey -> SetKey -> NeedsKey` rejections reopen the key dialog without timers.
+    soloist_last_phase: Option<nikgob_view::SoloistPhase>,
+    soloist_pair_since: Option<std::time::Instant>,
+    soloist_key_submitted: Option<u64>,
     /// «Межсеть»: the token dialog, what is typed into «Порт», the tokens'
     /// last uses seen (their rows pulse on a new one).
     net: settings::NetState,

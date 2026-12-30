@@ -235,7 +235,36 @@ pub fn compact_wide_w(grid_w: f32, _n: usize) -> f32 {
 #[derive(Clone, Copy, Debug, Default)]
 struct CompactPull {
     origin: egui::Pos2,
+    started: f64,
     sideways: Option<bool>,
+}
+
+#[derive(Clone, Copy)]
+struct RowSpring {
+    from: f32,
+    velocity: f32,
+    target: f32,
+    start: f64,
+    spring: crate::Spring,
+}
+
+impl RowSpring {
+    fn at(value: f32, now: f64, spring: crate::Spring) -> Self {
+        Self { from: value, velocity: 0.0, target: value, start: now, spring }
+    }
+
+    fn solved(self, now: f64) -> (f32, f32) {
+        let (dx, v) = self.spring.solve(self.from - self.target, self.velocity, (now - self.start) as f32);
+        (self.target + dx, v)
+    }
+
+    fn hold(&mut self, value: f32, now: f64) {
+        *self = Self::at(value, now, self.spring);
+    }
+
+    fn release(&mut self, from: f32, velocity: f32, target: f32, spring: crate::Spring, now: f64) {
+        *self = Self { from, velocity, target, start: now, spring };
+    }
 }
 
 /// Edge-to-edge horizontal scrolling shelf for phone widths (`< COMPACT_BELOW`).
@@ -271,15 +300,21 @@ fn compact_row(
     let repitched = live && scroll.repitch(pitch, max);
     scroll.clamp(max);
     let now = anim::now(&ctx);
-    let spring_id = id.with("x");
-    let seen = anim::peek_f32(&ctx, spring_id).unwrap_or(scroll.offset);
-    let mut by_hand = false;
-    let (pressed, down, origin, at) = ctx.input(|i| (
+    let spring = Theme::get(&ctx).motion.default_spatial.without_bounce();
+    let motion_id = id.with("motion");
+    let mut motion = ctx.data(|d| d.get_temp::<RowSpring>(motion_id))
+        .unwrap_or_else(|| RowSpring::at(scroll.offset, now, spring));
+    let (seen, speed) = motion.solved(now);
+    let mut by_hand = None;
+    let mut suppress_clicks = false;
+    let (pressed, down, origin, at, latest) = ctx.input(|i| (
         i.pointer.primary_pressed(),
         i.pointer.primary_down(),
         i.pointer.press_origin(),
         i.pointer.interact_pos(),
+        i.pointer.latest_pos(),
     ));
+    let cur = at.or(latest);
     let occluded = origin.is_some_and(|p| crate::is_pointer_occluded(&ctx, p))
         || at.is_some_and(|p| crate::is_pointer_occluded(&ctx, p));
     let hovered = live && visible_y && !occluded && ui.rect_contains_pointer(view.intersect(clip));
@@ -303,7 +338,7 @@ fn compact_row(
                 scroll.step(turn.cards as i64, pitch, max);
             }
             if turn.parts != 0.0 && scroll.parts(turn.parts, turn.smallest, pitch, max, now, seen) {
-                by_hand = true;
+                by_hand = Some(scroll.offset);
             }
             if turn.points != 0.0 {
                 if !scroll.loose() {
@@ -311,7 +346,7 @@ fn compact_row(
                 }
                 scroll.end_turn();
                 scroll.glide(turn.points, max, now);
-                by_hand = true;
+                by_hand = Some(scroll.offset);
             }
         }
         let locked = crate::drag_axis(&ctx);
@@ -319,70 +354,83 @@ fn compact_row(
             || crate::is_control_drag(&ctx)
             || occluded
             || (!crate::is_phone(&ctx) && ctx.dragged_id().is_some());
-        if pressed && hovered && !drag_blocked && let Some(p) = at {
-            pull = Some(CompactPull { origin: p, sideways: None });
+        if pressed && hovered && !drag_blocked && let Some(p) = origin.or(cur) {
+            pull = Some(CompactPull { origin: p, started: now, sideways: None });
         }
-        if down {
-            if drag_blocked {
-                if pull.is_some() {
-                    scroll.release(pitch, max, 0, now);
-                    pull = None;
-                }
-            } else if let (Some(mut st), Some(p)) = (pull, at) {
+        if let Some(mut st) = pull {
+            if !drag_blocked && st.sideways.is_none() && let Some(p) = cur {
                 let d = p - st.origin;
-                if st.sideways.is_none() {
-                    if locked == crate::DragAxis::Vertical {
-                        st.sideways = Some(false);
-                    } else if locked == crate::DragAxis::Horizontal
-                        || (d.x.abs() >= 6.0 && d.x.abs() > d.y.abs() * 1.15)
-                    {
+                let axis = if locked == crate::DragAxis::Undecided { crate::drag_direction(d, row::DRAG_FROM) } else { locked };
+                match axis {
+                    crate::DragAxis::Vertical => st.sideways = Some(false),
+                    crate::DragAxis::Horizontal => {
                         st.sideways = Some(true);
                         scroll.take_from(seen, max);
-                        scroll.end_turn();
-                        scroll.press(st.origin.x);
-                    } else if d.y.abs() >= 6.0 && d.y.abs() >= d.x.abs() * 0.87 {
-                        st.sideways = Some(false);
+                        // Interpolate when the finger crossed slop, even if the
+                        // first movement and the lift arrived in the same frame.
+                        let fraction = row::DRAG_FROM / d.x.abs().max(row::DRAG_FROM);
+                        let engage = st.origin.x + d.x * fraction;
+                        scroll.begin_touch_drag(engage, st.started + (now - st.started) * f64::from(fraction));
+                    }
+                    crate::DragAxis::Undecided => {}
+                }
+            }
+            if st.sideways == Some(true) {
+                suppress_clicks = true;
+                if drag_blocked {
+                    scroll.release(pitch, max, 0, now);
+                } else {
+                    let visual = cur.map_or(seen, |p| scroll.drag_rubber(p.x, max, now));
+                    if down {
+                        by_hand = Some(visual);
+                    } else {
+                        let v = scroll.release_touch(visual, pitch, max, fling_cards, fling_cards <= 3, now);
+                        motion.release(visual, v, scroll.offset, spring, now);
                     }
                 }
-                if st.sideways == Some(true) {
+                if down && !drag_blocked {
                     crate::set_drag_axis(&ctx, crate::DragAxis::Horizontal);
-                    if scroll.drag(p.x, max, now) {
-                        by_hand = true;
-                    }
+                } else if !down || (!crate::is_phone(&ctx) && !crate::is_control_drag(&ctx)) {
+                    crate::reset_drag_axis(&ctx);
                 }
-                pull = Some(st);
             }
-        } else {
-            if pull.is_some_and(|st| st.sideways == Some(true)) {
-                let fling_s = if fling_cards > 3 { 0.44 } else { 0.32 };
-                scroll.release_with_fling(pitch, max, fling_cards, fling_s, now);
-            } else {
-                scroll.release(pitch, max, 0, now);
-            }
-            // A swipe that let go of the row (or of a row that never took
-            // it) leaves no axis locked: a narrow desktop window would keep
-            // treating every drag as a horizontal one forever.
-            crate::reset_drag_axis(&ctx);
-            pull = None;
+            pull = (down && !drag_blocked).then_some(st);
         }
-        if !by_hand && scroll.loose() && !scroll.settle(now, pitch, max) {
+        if by_hand.is_none() && scroll.loose() && !scroll.settle(now, pitch, max) {
             ctx.request_repaint_after(std::time::Duration::from_secs_f64(0.05));
         }
     } else {
+        if scroll.dragging() {
+            scroll.release(pitch, max, 0, now);
+        }
         pull = None;
     }
     let shown = if !live {
         0.0
-    } else if by_hand || repitched {
-        anim::snap_f32(&ctx, spring_id, scroll.offset);
-        scroll.offset
     } else {
-        anim::f32(&ctx, spring_id, scroll.offset, Theme::get(&ctx).motion.default_spatial).clamp(0.0, max)
+        if let Some(visual) = by_hand {
+            motion.hold(visual, now);
+        } else if repitched || max <= 0.0 {
+            motion.hold(scroll.offset, now);
+        } else if motion.target != scroll.offset {
+            motion.release(seen, speed, scroll.offset, spring, now);
+        }
+        let (x, v) = motion.solved(now);
+        if (x - motion.target).abs() < 0.01 && v.abs() < 0.05 {
+            motion.hold(motion.target, now);
+            motion.target
+        } else {
+            ctx.request_repaint();
+            x
+        }
     };
     if live && !repitched {
         crate::report_scroll_delta(&ctx, shown - seen);
     }
     let shown = row::on_pixel(shown, ctx.pixels_per_point());
+    if suppress_clicks {
+        crate::set_card_click_suppressed(&ctx);
+    }
     if visible_y {
         let mut child = ui.new_child(UiBuilder::new().max_rect(clip).id_salt(("home-compact-phone-ui", name)));
         child.set_clip_rect(clip);
@@ -402,9 +450,53 @@ fn compact_row(
         ctx.data_mut(|d| {
             d.insert_temp(id, scroll);
             d.insert_temp(pull_id, pull);
+            d.insert_temp(motion_id, motion);
         });
     }
     live && scroll.wants_more(n, max, grid.width)
+}
+
+#[cfg(test)]
+#[test]
+fn compact_song_swipe_hands_off_lift_velocity_without_clicking_or_scrolling_the_page() {
+    use crate::touch_test::{button, context, frame};
+    use egui::Event::PointerMoved;
+
+    let ctx = context();
+    // Deliberately let egui classify a short swipe as a click.
+    ctx.options_mut(|o| o.input_options.max_click_dist = 80.0);
+    let grid = Grid::new(16.0, 360.0);
+    let id = Id::new(("home-compact-phone", "touch")).with("motion");
+    let step = |events| frame(&ctx, events, |ui| {
+        let mut clicked = false;
+        let so = crate::vertical_scroll(ui, "page", false, true).show(ui, |ui| {
+            let top = ui.cursor().top() + 120.0;
+            compact_row(ui, grid, top, "touch", grid.width, 72.0, GUTTER, 4, 3, true, |ui, i, cell| {
+                let result = cards::song_row(ui, cell, "Song", "Artist", None, false, None, i);
+                clicked |= result.clicked;
+            });
+            ui.add_space(2400.0);
+        });
+        assert_eq!(so.state.offset.y, 0.0);
+        let motion = ctx.data(|d| d.get_temp::<RowSpring>(id)).unwrap();
+        (motion, clicked, motion.solved(anim::now(&ctx)).0)
+    });
+    step(vec![]);
+    step(vec![]);
+    let start = pos2(220.0, 160.0);
+    step(button(start, true));
+    assert!(step(button(start, false)).1);
+    step(vec![]);
+    step(button(start, true));
+    let (motion, clicked, x) = step(button(start - vec2(36.0, 15.0), false));
+    assert!(!clicked);
+    assert!((x - 28.0).abs() < 0.01);
+    assert!(motion.velocity > 1000.0);
+    assert_eq!(motion.target, grid.width + GUTTER);
+    assert!(step(vec![]).2 > x);
+    step(button(start, true));
+    step(vec![PointerMoved(start - vec2(35.0, 26.0))]);
+    assert!(!step(button(start - vec2(45.0, 30.0), false)).1);
 }
 
 /// The rows a list of `n` items takes, `per_line` to a row.
@@ -1616,7 +1708,8 @@ fn playlist_again_row(
         (open, play)
     });
     let suppress = crate::suppress_hover(ui.ctx());
-    let pressed = targets.as_ref().is_some_and(|(o, p)| o.is_pointer_button_down_on() || p.is_pointer_button_down_on());
+    let pressed = crate::drag_axis(ui.ctx()) == crate::DragAxis::Undecided
+        && targets.as_ref().is_some_and(|(o, p)| o.is_pointer_button_down_on() || p.is_pointer_button_down_on());
     let squish = anim::f32(ui.ctx(), id.with("squish"), if pressed { 0.98 } else { 1.0 }, theme.motion.fast_spatial);
     let focus = targets.as_ref().is_some_and(|(o, p)| o.has_focus() || p.has_focus());
     let hover = !suppress && targets.as_ref().is_some_and(|(o, p)| o.contains_pointer() || p.contains_pointer() || focus);
@@ -1688,6 +1781,9 @@ fn playlist_again_row(
         }
         ui.painter().galley(pos2(left, y + th), sub_galley, s.on_surface_variant);
     });
+    if crate::is_card_click_suppressed(ui.ctx()) {
+        return None;
+    }
     let (open, play) = targets?;
     let play_clicked = play.clicked() && !play.double_clicked();
     let resp = open.union(play);
@@ -2046,7 +2142,7 @@ fn new_music(ui: &mut Ui, grid: Grid, n: usize, live: bool, state: &ViewState, p
         };
         let near = if compact {
             let col_w = compact_wide_w(grid.width, columns);
-            compact_row(ui, grid, top, "new", col_w, body, COMPACT_WIDE_GAP, columns, 3, live, |ui, column, cell| {
+            compact_row(ui, grid, top, "new", col_w, body, GUTTER, columns, 3, live, |ui, column, cell| {
                 draw_col(ui, column, cell, column);
             })
         } else {
@@ -2248,7 +2344,7 @@ fn feed_tracks_shelf(
         };
         if compact {
             let col_w = compact_wide_w(grid.width, columns);
-            compact_row(ui, grid, top, shelf_id, col_w, body, COMPACT_WIDE_GAP, columns, 3, live, |ui, column, cell| {
+            compact_row(ui, grid, top, shelf_id, col_w, body, GUTTER, columns, 3, live, |ui, column, cell| {
                 draw_col(ui, column, cell);
             });
         } else {

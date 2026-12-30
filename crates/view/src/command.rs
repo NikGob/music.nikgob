@@ -738,6 +738,14 @@ pub enum Command {
     MeshSetProfile { node_id: String, profile: MeshProfile },
     /// «Свой» or «Гость» (the ring holder signs it anew).
     MeshSetScope { node_id: String, scope: MeshScope },
+    /// Ask a paired peer to check for updates (Owner only).
+    MeshCheckPeerUpdate(String),
+    /// Install on a paired peer even during playback (Owner only).
+    MeshInstallPeerUpdate(String),
+    /// Toggle automatic updates on a paired peer (Owner only).
+    MeshSetPeerAutoUpdate { node_id: String, enabled: bool },
+    /// Reply from the peer's /v1/system/update endpoint.
+    MeshPeerUpdateResult { node_id: String, update: Option<MeshPeerUpdate>, error: Option<String> },
     /// From the mesh service: what is live now.
     MeshUpdate(Box<MeshSnapshot>),
     /// «Отменить» of a forget.
@@ -836,6 +844,10 @@ pub enum Command {
     // GitHub Releases auto-updater
     /// Checks GitHub Releases for a newer version (`manual`: bypasses ETag cache and toasts result).
     CheckForUpdates { manual: bool },
+    /// Persist the local automatic update switch.
+    SetAutoUpdate(bool),
+    /// Check, download and install immediately, even during playback.
+    InstallUpdateNow,
     /// Downloads (or opens external release page for) the currently offered update.
     StartUpdateDownload,
     /// Applies a downloaded update (Windows self-replace / Android APK installer / release page).

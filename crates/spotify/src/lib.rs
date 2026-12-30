@@ -2128,12 +2128,17 @@ impl Spotify {
                 }
             }
             .map_err(|e| StreamError::Network(e.to_string()))?;
-            if let Some(false) = session.get_user_attribute("type").map(|t| t == "premium") {
+            let session_premium = session.get_user_attribute("type").map(|t| t == "premium");
+            if session_premium == Some(false) {
                 self.set_session_premium(false);
                 return Err(StreamError::PremiumRequired);
             }
+            if session_premium == Some(true) {
+                self.set_session_premium(true);
+            }
+            let effective_premium = session_premium.or(premium);
             lock(&self.cache_size).opened = Some(Instant::now());
-            match audio::open(&session, &id, premium).await {
+            match audio::open(&session, &id, effective_premium).await {
                 Ok(opened) => {
                     self.note_key(true);
                     if let Some(me) = self.arc() {
@@ -2441,6 +2446,9 @@ impl StreamService for Spotify {
             let st = lock(&self.state);
             if st.playback.is_none() || st.premium() == Some(false) {
                 return Err(StreamError::PremiumRequired);
+            }
+            if st.keys_refused() && !self.soloist_ready() {
+                return Err(StreamError::Unavailable);
             }
         }
         let me = self.arc().ok_or(StreamError::Unavailable)?;

@@ -1303,6 +1303,10 @@ pub struct SoloistStatus {
     pub expires_at: Option<u64>,
     /// A key is saved.
     pub has_key: bool,
+    /// Monotonic count of rejected API keys this run (lets the UI detect fast
+    /// `NeedsKey -> SetKey -> NeedsKey` rejections without timers).
+    #[serde(default)]
+    pub key_rejections: u64,
     /// Offer the setup once (first sign-in with Premium, not answered yet).
     pub offer: bool,
 }

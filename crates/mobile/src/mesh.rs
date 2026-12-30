@@ -1,27 +1,35 @@
 //! Native phone Mesh destination. Cards follow the live view, including when a
 //! selected peer changes its name, starts playing, or leaves the network.
 
+use std::collections::HashMap;
+use std::time::Duration;
+
 use egui::{Color32, Context, Id, Rect, Response, Sense, Stroke, Ui, UiBuilder, pos2, vec2};
-use nikgob_core::i18n::mesh::{fmt_forget_in, fmt_forget_text_in, fmt_free_in, fmt_low_space_in};
-use nikgob_core::i18n::{Locale, common_in, mesh_in, mobile_in};
+use nikgob_core::i18n::mesh::{
+    fmt_forget_in, fmt_forget_text_in, fmt_free_in, fmt_low_space_in, fmt_peer_downloading_in,
+    fmt_peer_version, fmt_version_tag,
+};
+use nikgob_core::i18n::{self, Locale, common_in, mesh_in, mobile_in, update_in};
 use nikgob_md3e::components::paint::{self, Radii};
 use nikgob_md3e::components::{
-    BottomSheet, Button, Dialog, DialogAction, Divider, IconButton, Size, Style, Switch, TextField,
-    anim, button::Colors, dialog::DESTRUCTIVE_COOLDOWN_S, wavy_progress,
+    BottomSheet, Button, Dialog, DialogAction, Divider, IconButton, LoadingIndicator, Size, Style,
+    Switch, TextField, anim, button::Colors, dialog::DESTRUCTIVE_COOLDOWN_S, wavy_progress,
     wavy_progress_indeterminate,
 };
 use nikgob_md3e::screens::{phone, tv_pair_dialog};
 use nikgob_md3e::{Icon, Theme, TypeRole, TypeStyle};
 use nikgob_view::{
-    ApiActor, ApiTokenView, Command, FAVORITES_CAP_DEFAULT, LIKED_PLAYLIST, MeshForgetAsk, MeshKind, MeshNodeView,
-    MeshPlaying, MeshProfile, MeshScope, MeshTransfer, MeshView, RemoteHow, Status, ViewState,
-    free_in, size_in,
+    ApiActor, ApiTokenView, Command, FAVORITES_CAP_DEFAULT, LIKED_PLAYLIST, MeshForgetAsk, MeshKind,
+    MeshNodeView, MeshPeerUpdate, MeshPeerUpdateStatus, MeshPlaying, MeshProfile, MeshScope,
+    MeshTransfer, MeshView, RemoteHow, Status, ViewState, free_in, size_in,
 };
 
 use crate::pair::{self, JoinMeCopy, JoinMePlateOpts};
 use crate::parts::{self, PageOut};
-use crate::settings::{self, settings_text, words};
+use crate::settings::{self, settings_text};
 use crate::{PageFrame, detail, tv_pair};
+
+const SENT_S: f64 = 3.0;
 
 #[derive(Default)]
 pub struct MeshPage {
@@ -29,6 +37,8 @@ pub struct MeshPage {
     // Keep the content during the sheet's closing animation.
     peer_id: Option<String>,
     rename: Option<String>,
+    dismissed_update_errors: HashMap<String, String>,
+    auto_update_sent: Vec<(String, bool, f64)>,
     settings_open: bool,
     name: String,
     leave_confirm: bool,
@@ -80,13 +90,7 @@ fn profile_selector(
     let all = [MeshProfile::Full, library, favorites, audio];
     let options = &all[usize::from(phone)..];
     if phone && node.profile == MeshProfile::Full {
-        note(
-            ui,
-            words(loc)(
-                "Выбери профиль для телефона",
-                "Choose a phone storage profile",
-            ),
-        );
+        note(ui, mesh_in(loc).choose_phone_profile);
         ui.add_space(8.0);
     }
     let labels = all.map(|profile| profile_label(profile, loc));
@@ -121,34 +125,30 @@ fn profile_selector(
 }
 
 fn transfer_line(transfer: MeshTransfer, loc: Locale) -> String {
-    let t = words(loc);
+    let m = mesh_in(loc);
     let done = size_in(loc, transfer.done);
     let amount = if transfer.total > 0 {
         format!(
             "{done} {} {}",
-            mesh_in(loc).size_of,
+            m.size_of,
             size_in(loc, transfer.total)
         )
     } else {
         done
     };
     if transfer.paused {
-        format!("{} · {amount}", t("Пауза", "Paused"))
+        format!("{} · {amount}", m.transfer_paused)
     } else if transfer.speed > 0 {
-        format!(
-            "{amount} · {}/{}",
-            size_in(loc, transfer.speed),
-            t("с", "s")
-        )
+        format!("{amount} · {}", i18n::status::fmt_rate_in(loc, &size_in(loc, transfer.speed)))
     } else {
         amount
     }
 }
 
 fn this_mesh_subtitle(mesh: &MeshView, loc: Locale) -> String {
-    let t = words(loc);
+    let m = mesh_in(loc);
     if !mesh.paired {
-        return t("Не связано с другими устройствами", "Not paired yet").to_owned();
+        return m.not_paired_yet.to_owned();
     }
     if let Some(transfer) = mesh.this.transfer {
         return transfer_line(transfer, loc);
@@ -156,16 +156,16 @@ fn this_mesh_subtitle(mesh: &MeshView, loc: Locale) -> String {
     if let Some(copy) = mesh.this.copy.filter(|c| c.goal > 0) {
         let goal = size_in(loc, copy.goal);
         if copy.done >= copy.goal {
-            return format!("{} · {goal}", t("Синхронизировано", "Synced"));
+            return format!("{} · {goal}", m.synced);
         }
         return format!(
             "{} {} {} {goal}",
-            t("Скопировано", "Copied"),
+            i18n::settings_tabs_in(loc).copied,
             size_in(loc, copy.done),
-            mesh_in(loc).size_of
+            m.size_of
         );
     }
-    t("Подключено к Mesh", "Connected to Mesh").to_owned()
+    m.connected_to_mesh.to_owned()
 }
 
 fn guest_tvs(state: &ViewState) -> impl Iterator<Item = &ApiTokenView> {
@@ -177,33 +177,30 @@ fn guest_tvs(state: &ViewState) -> impl Iterator<Item = &ApiTokenView> {
 }
 
 pub(crate) fn mesh_subtitle(state: &ViewState, loc: Locale) -> String {
-    let t = words(loc);
+    let m = mesh_in(loc);
     let mesh = &state.mesh;
     let mut status = if !mesh.enabled {
-        t("Mesh выключена", "Mesh off").to_owned()
+        m.summary_off.to_owned()
     } else if mesh.error.is_some() {
-        t("Ошибка Mesh", "Mesh error").to_owned()
+        m.summary_error.to_owned()
     } else if !mesh.running {
-        t("Запуск Mesh", "Starting Mesh").to_owned()
+        m.summary_starting.to_owned()
     } else if !mesh.paired {
-        t("Нет связанных устройств", "No paired devices").to_owned()
+        m.no_paired_devices.to_owned()
     } else if mesh.awaiting_ring_key {
-        mesh_in(loc).awaiting_ring_key_title.to_owned()
+        m.awaiting_ring_key_title.to_owned()
     } else if mesh.this.transfer.is_some() || mesh.this.copy.is_some_and(|c| c.done < c.goal) {
         this_mesh_subtitle(mesh, loc)
     } else {
         let online = mesh.nodes.iter().filter(|node| node.online).count();
         let total = mesh.nodes.len();
         let profile = profile_label(mesh.this.profile, loc);
-        match loc {
-            Locale::Ru => format!("В сети {online} из {total} · {profile}"),
-            Locale::En => format!("{online} of {total} online · {profile}"),
-        }
+        i18n::mesh::fmt_peer_summary_in(loc, total, online, profile)
     };
     if !mesh.enabled || !mesh.paired {
         let count = guest_tvs(state).count();
         if count > 0 {
-            status.push_str(&format!(" · {} · {count}", t("Гостевые ТВ", "Guest TVs")));
+            status.push_str(&format!(" · {} · {count}", m.guest_tvs));
         }
     }
     status
@@ -242,19 +239,64 @@ fn low_space(node: &MeshNodeView) -> bool {
     node.profile.stores() && node.storage.is_some_and(|disk| disk.free < 2 << 30)
 }
 
-fn peer_subtitle(node: &MeshNodeView, loc: Locale) -> (String, bool) {
+/// Parses `major.minor.patch[-prerelease][+build]`. The trailing `bool` is
+/// `true` for a final release and `false` for a prerelease so `0.2.9-rc.1 < 0.2.9`.
+fn parse_semver(raw: &str) -> Option<((u32, u32, u32), bool)> {
+    let raw = raw.trim();
+    let mut parts = raw.strip_prefix('v').unwrap_or(raw).splitn(3, '.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next()?.parse().ok()?;
+    let tail = parts.next()?;
+    let before_build = tail.split('+').next()?;
+    let (patch_str, prerelease) = match before_build.split_once('-') {
+        Some((p, pre)) if !pre.is_empty() => (p, true),
+        Some(_) => return None,
+        None => (before_build, false),
+    };
+    let patch = patch_str.parse().ok()?;
+    Some(((major, minor, patch), !prerelease))
+}
+
+fn peer_updater(node: &MeshNodeView) -> Option<&MeshPeerUpdate> {
+    matches!(node.kind, MeshKind::Pi | MeshKind::Server)
+        .then_some(node.update.as_ref())
+        .flatten()
+        .filter(|update| update.can_update)
+}
+
+fn peer_update_target(node: &MeshNodeView, can_manage: bool) -> Option<&str> {
+    use MeshPeerUpdateStatus::*;
+    if !can_manage {
+        return None;
+    }
+    match &peer_updater(node)?.status {
+        Available { version }
+        | Downloading { version, .. }
+        | Deferred { version }
+        | Installing { version } => Some(version.as_str()),
+        Idle | Unknown | Checking | UpToDate | Error { .. } => None,
+    }
+}
+
+fn is_legacy_daemon(node: &MeshNodeView) -> bool {
+    if !matches!(node.kind, MeshKind::Pi | MeshKind::Server) || node.update.is_some() {
+        return false;
+    }
+    match node.version.as_deref() {
+        Some(raw) => parse_semver(raw).is_some_and(|v| v < ((0, 2, 9), true)),
+        None => node.online,
+    }
+}
+
+fn peer_subtitle(node: &MeshNodeView, loc: Locale, can_manage: bool) -> (String, bool) {
     if let Some(track) = node.playing.as_ref().filter(|_| node.online) {
         return (track_line(track, loc), false);
     }
     if let Some(transfer) = node.transfer {
         return (transfer_line(transfer, loc), false);
     }
-    let t = words(loc);
-    let status = if node.online {
-        t("В сети", "Online")
-    } else {
-        t("Не в сети", "Offline")
-    };
+    let m = mesh_in(loc);
+    let status = if node.online { m.online } else { m.offline };
     let mut sub = format!("{status} · {}", profile_label(node.profile, loc));
     if let Some(disk) = node.storage.filter(|_| node.profile.stores()) {
         sub.push_str(" · ");
@@ -262,6 +304,13 @@ fn peer_subtitle(node: &MeshNodeView, loc: Locale) -> (String, bool) {
             sub.push_str(&fmt_low_space_in(loc, &free_in(loc, disk.free)));
         } else {
             sub.push_str(&size_in(loc, disk.used));
+        }
+    }
+    if let Some(current) = node.version.as_deref().filter(|v| !v.trim().is_empty()) {
+        let version = fmt_peer_version(Some(current), peer_update_target(node, can_manage));
+        if !version.is_empty() {
+            sub.push_str(" · ");
+            sub.push_str(&version);
         }
     }
     (sub, low_space(node))
@@ -313,6 +362,40 @@ fn heading(ui: &mut Ui, value: &str) {
         TypeRole::TitleSmall.emphasized(),
         Theme::get(ui.ctx()).scheme.primary,
     );
+}
+
+fn update_progress(ui: &mut Ui, id: &str, percent: Option<u8>) {
+    let width = ui.available_width();
+    if let Some(percent) = percent {
+        let fraction = f32::from(percent.min(100)) / 100.0;
+        wavy_progress(ui, ("mesh-update", id), fraction, width);
+    } else {
+        wavy_progress_indeterminate(ui, width);
+    }
+}
+
+fn update_summary(ui: &mut Ui, loc: Locale, id: &str, status: &MeshPeerUpdateStatus) {
+    use MeshPeerUpdateStatus::*;
+    let m = mesh_in(loc);
+    let s = Theme::get(ui.ctx()).scheme;
+    let progress;
+    let (text, ink) = match status {
+        Available { .. } => (m.peer_update_available, s.primary),
+        Downloading { percent, .. } => {
+            progress = fmt_peer_downloading_in(loc, *percent);
+            (progress.as_str(), s.primary)
+        }
+        Deferred { .. } => (m.peer_update_deferred, s.on_surface_variant),
+        Installing { .. } => (m.peer_update_restarting, s.primary),
+        Error { .. } => (update_in(loc).failed_prefix, s.error),
+        Idle | Unknown | Checking | UpToDate => return,
+    };
+    ui.add_space(8.0);
+    label(ui, text, TypeRole::BodyMedium.style(), ink);
+    if let Downloading { percent, .. } = status {
+        ui.add_space(8.0);
+        update_progress(ui, id, *percent);
+    }
 }
 
 fn section(ui: &mut Ui, value: &str) {
@@ -486,12 +569,12 @@ fn add_device(ui: &mut Ui, loc: Locale) -> Response {
 }
 
 fn guest_tv(ui: &mut Ui, loc: Locale, tv: &ApiTokenView, out: &mut Vec<Command>) -> Response {
-    let sub = words(loc)("Гостевой доступ", "Guest access");
+    let sub = mesh_in(loc).guest_access;
     let row = DeviceRow::new(&tv.id, &tv.name, sub, MeshKind::Tv).show(ui, loc, 40.0, 52.0);
     let disconnect = IconButton::new(Icon::Close)
         .size(Size::S)
         .style(Style::Standard)
-        .tooltip(words(loc)("Отключить телевизор", "Disconnect TV"))
+        .tooltip(mesh_in(loc).disconnect_tv)
         .id_salt(("mesh-tv-revoke", tv.id.as_str()));
     let response = parts::put(ui, square(row), disconnect);
     if response.clicked() {
@@ -502,7 +585,7 @@ fn guest_tv(ui: &mut Ui, loc: Locale, tv: &ApiTokenView, out: &mut Vec<Command>)
 
 fn pins(ui: &mut Ui, loc: Locale, state: &ViewState, out: &mut Vec<Command>) {
     let node = &state.mesh.this;
-    let title = words(loc)("Избранное на устройстве", "Favorites on this device");
+    let title = mesh_in(loc).favorites_on_device;
     settings::group(ui, title, |group| {
         let mut toggle = |id, name: &str, on| {
             if group.switch(("mesh-pin", id), name, "", on, true).is_some() {
@@ -525,6 +608,15 @@ fn pins(ui: &mut Ui, loc: Locale, state: &ViewState, out: &mut Vec<Command>) {
 }
 
 impl MeshPage {
+    fn update_status<'a>(&self, id: &str, update: &'a MeshPeerUpdate) -> &'a MeshPeerUpdateStatus {
+        if let MeshPeerUpdateStatus::Error { message } = &update.status
+            && self.dismissed_update_errors.get(id) == Some(message)
+        {
+            return &MeshPeerUpdateStatus::Idle;
+        }
+        &update.status
+    }
+
     pub fn show(
         &mut self,
         ui: &mut Ui,
@@ -534,7 +626,6 @@ impl MeshPage {
     ) -> PageOut {
         let mut page = PageOut::default();
         let loc = state.prefs.resolved_locale();
-        let t = words(loc);
         let m = mesh_in(loc);
         let mesh = &state.mesh;
         let s = Theme::get(ui.ctx()).scheme;
@@ -544,7 +635,7 @@ impl MeshPage {
         );
         let title = settings_text(
             ui,
-            "Mesh",
+            i18n::nav_in(loc).mesh,
             TypeRole::TitleLarge.emphasized(),
             s.on_surface,
             head.width() - 72.0,
@@ -601,7 +692,7 @@ impl MeshPage {
                         );
                     });
                 }
-                section(ui, t("Это устройство", "This device"));
+                section(ui, m.this_device);
                 card(ui, s.surface_container, 0, 1, |ui| {
                     self.this_device(ui, loc, state, out, &mut page);
                 });
@@ -612,12 +703,13 @@ impl MeshPage {
                     pins(ui, loc, state, out);
                 }
                 if mesh.paired && !mesh.nodes.is_empty() {
-                    section(ui, t("Устройства в сети", "Devices in network"));
+                    section(ui, m.network_devices);
+                    let can_manage = !mesh.is_guest();
                     let mut nodes: Vec<_> = mesh.nodes.iter().collect();
                     nodes.sort_by_key(|n| !n.online);
                     for (i, node) in nodes.into_iter().enumerate() {
                         let rect = card(ui, s.surface_container, i, mesh.nodes.len(), |ui| {
-                            let (sub, warning) = peer_subtitle(node, loc);
+                            let (sub, warning) = peer_subtitle(node, loc, can_manage);
                             let mut peer = DeviceRow::peer(node, &sub);
                             peer.warning = warning;
                             let row = peer.show(ui, loc, 40.0, 32.0);
@@ -628,6 +720,10 @@ impl MeshPage {
                             Icon::ChevronRight
                                 .widget(false, s.on_surface_variant, 24.0)
                                 .paint_at(ui, icon);
+                            if can_manage && node.online && let Some(update) = peer_updater(node) {
+                                let status = self.update_status(&node.id, update);
+                                update_summary(ui, loc, &node.id, status);
+                            }
                         });
                         let id = Id::new(("mesh-peer", node.id.as_str()));
                         let tap = ui.interact(rect, id, Sense::click());
@@ -689,7 +785,7 @@ impl MeshPage {
             // TV access belongs to the API and can still be revoked with Mesh off.
             let count = guest_tvs(state).count();
             if count > 0 {
-                section(ui, t("Гостевые ТВ", "Guest TVs"));
+                section(ui, m.guest_tvs);
                 for (i, tv) in guest_tvs(state).enumerate() {
                     card(ui, s.surface_container, i, count, |ui| {
                         guest_tv(ui, loc, tv, out);
@@ -820,31 +916,52 @@ fn toggle_row(
     value: bool,
     enabled: bool,
 ) -> Option<bool> {
+    toggle_row_with_note(ui, id, text, "", value, enabled)
+}
+
+fn toggle_row_with_note(
+    ui: &mut Ui,
+    id: impl egui::AsId,
+    title: &str,
+    subtitle: &str,
+    value: bool,
+    enabled: bool,
+) -> Option<bool> {
+    let id = Id::new(id);
     let s = Theme::get(ui.ctx()).scheme;
     let ink = if enabled {
         s.on_surface
     } else {
         s.on_surface_variant
     };
-    let g = settings_text(
-        ui,
-        text,
-        TypeRole::BodyLarge.style(),
-        ink,
-        ui.available_width() - 68.0,
-    );
-    let rect = slot(ui, (g.size().y + 12.0).max(48.0));
+    let width = ui.available_width() - 68.0;
+    let g = settings_text(ui, title, TypeRole::BodyLarge.style(), ink, width);
+    let sub = (!subtitle.is_empty()).then(|| {
+        settings_text(
+            ui,
+            subtitle,
+            TypeRole::BodySmall.style(),
+            s.on_surface_variant,
+            width,
+        )
+    });
+    let height = g.size().y + sub.as_ref().map_or(0.0, |sub| 2.0 + sub.size().y);
+    let rect = slot(ui, (height + 12.0).max(48.0));
     let hit = ui.interact(
         rect,
-        Id::new(id),
+        id,
         if enabled {
             Sense::click()
         } else {
             Sense::hover()
         },
     );
-    ui.painter()
-        .galley(rect.left_center() - vec2(0.0, g.size().y * 0.5), g, ink);
+    let at = rect.left_center() - vec2(0.0, height * 0.5);
+    let sub_at = at + vec2(0.0, g.size().y + 2.0);
+    ui.painter().galley(at, g, ink);
+    if let Some(sub) = sub {
+        ui.painter().galley(sub_at, sub, s.on_surface_variant);
+    }
     let mut next = value;
     let sw = Rect::from_center_size(rect.right_center() - vec2(26.0, 0.0), vec2(52.0, 32.0));
     parts::put(
@@ -852,7 +969,7 @@ fn toggle_row(
         sw,
         Switch::new(&mut next)
             .enabled(enabled)
-            .label(text)
+            .label(title)
             .id_salt(id),
     );
     (enabled && (next != value || hit.clicked())).then_some(!value)
@@ -895,6 +1012,17 @@ fn name_editor(
     false
 }
 
+fn tonal_card(ui: &mut Ui, content: impl FnOnce(&mut Ui)) {
+    egui::Frame::NONE
+        .fill(Theme::get(ui.ctx()).scheme.surface_container_high)
+        .corner_radius(16)
+        .inner_margin(12)
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            content(ui);
+        });
+}
+
 fn listen(
     ui: &mut Ui,
     state: &ViewState,
@@ -906,19 +1034,14 @@ fn listen(
     if let Some(track) = node.playing.as_ref().filter(|_| node.online) {
         let s = Theme::get(ui.ctx()).scheme;
         ui.add_space(12.0);
-        egui::Frame::NONE
-            .fill(s.surface_container_high)
-            .corner_radius(16)
-            .inner_margin(12)
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                label(
-                    ui,
-                    &track_line(track, loc),
-                    TypeRole::BodyMedium.style(),
-                    s.on_surface,
-                );
-            });
+        tonal_card(ui, |ui| {
+            label(
+                ui,
+                &track_line(track, loc),
+                TypeRole::BodyMedium.style(),
+                s.on_surface,
+            );
+        });
     }
     let target = state.target.as_ref().filter(|t| t.node_id == node.id);
     let session = node.online && node.playing.is_some();
@@ -974,7 +1097,7 @@ fn listen(
     }
 }
 
-fn storage(ui: &mut Ui, node: &MeshNodeView, loc: Locale, out: &mut Vec<Command>) {
+fn storage(ui: &mut Ui, node: &MeshNodeView, loc: Locale, can_manage: bool, out: &mut Vec<Command>) {
     let m = mesh_in(loc);
     heading(ui, m.stores);
     ui.add_space(8.0);
@@ -1001,14 +1124,193 @@ fn storage(ui: &mut Ui, node: &MeshNodeView, loc: Locale, out: &mut Vec<Command>
             ink,
         );
     }
-    for (key, value) in [
-        (m.version, node.version.as_deref()),
-        (m.address, node.addr.as_deref()),
-    ] {
-        if let Some(value) = value.filter(|v| !v.is_empty()) {
-            ui.add_space(6.0);
-            note(ui, &format!("{key} · {value}"));
+    let version = fmt_peer_version(node.version.as_deref(), peer_update_target(node, can_manage));
+    if !version.is_empty() {
+        ui.add_space(6.0);
+        note(ui, &format!("{} · {version}", m.version));
+    }
+    if let Some(addr) = node.addr.as_deref().filter(|v| !v.is_empty()) {
+        ui.add_space(6.0);
+        note(ui, &format!("{} · {addr}", m.address));
+    }
+}
+
+fn update_with_version(text: &str, version: &str) -> String {
+    let tag = fmt_version_tag(version);
+    if tag.is_empty() {
+        text.to_owned()
+    } else {
+        format!("{text} · {tag}")
+    }
+}
+
+fn update_busy(ui: &mut Ui, text: &str) {
+    let ink = Theme::get(ui.ctx()).scheme.on_surface;
+    let g = settings_text(ui, text, TypeRole::BodyMedium.style(), ink, ui.available_width() - 28.0);
+    let row = slot(ui, g.size().y.max(20.0));
+    let icon = Rect::from_center_size(row.left_center() + vec2(10.0, 0.0), vec2(20.0, 20.0));
+    parts::put(ui, icon, LoadingIndicator::new().size(20.0));
+    ui.painter().galley(row.left_center() + vec2(28.0, -g.size().y * 0.5), g, ink);
+}
+
+fn update_error(ui: &mut Ui, loc: Locale, id: &str, message: &str) -> bool {
+    let ink = Theme::get(ui.ctx()).scheme.error;
+    let text = match message.trim() {
+        "" => update_in(loc).failed_prefix,
+        trimmed => trimmed,
+    };
+    let g = settings_text(ui, text, TypeRole::BodyMedium.style(), ink, ui.available_width() - 48.0);
+    let row = slot(ui, g.size().y.max(48.0));
+    ui.painter().galley(row.left_center() - vec2(0.0, g.size().y * 0.5), g, ink);
+    let close = IconButton::new(Icon::Close)
+        .size(Size::S)
+        .tooltip(common_in(loc).close)
+        .id_salt(("mesh-update-dismiss", id, message));
+    parts::put(ui, square(row), close).clicked()
+}
+
+impl MeshPage {
+    fn update_controls(
+        &mut self,
+        ui: &mut Ui,
+        loc: Locale,
+        id: &str,
+        update: &MeshPeerUpdate,
+        out: &mut Vec<Command>,
+    ) {
+        use MeshPeerUpdateStatus::*;
+        let m = mesh_in(loc);
+        let u = update_in(loc);
+        let ink = Theme::get(ui.ctx()).scheme.on_surface;
+        let status = self.update_status(id, update);
+        match status {
+            Checking => update_busy(ui, u.checking),
+            Installing { version } => {
+                update_busy(ui, &update_with_version(m.peer_update_restarting, version));
+            }
+            Downloading { version, percent } => {
+                let progress = fmt_peer_downloading_in(loc, *percent);
+                label(
+                    ui,
+                    &update_with_version(&progress, version),
+                    TypeRole::BodyMedium.style(),
+                    ink,
+                );
+                ui.add_space(10.0);
+                update_progress(ui, id, *percent);
+            }
+            Available { version } | Deferred { version } => {
+                let (text, role, action, style) = if matches!(status, Available { .. }) {
+                    (
+                        m.peer_update_available,
+                        TypeRole::TitleSmall.emphasized(),
+                        u.download_btn,
+                        Style::Filled,
+                    )
+                } else {
+                    (
+                        m.peer_update_deferred,
+                        TypeRole::BodyMedium.style(),
+                        m.peer_update_install_now,
+                        Style::Tonal,
+                    )
+                };
+                label(ui, &update_with_version(text, version), role, ink);
+                ui.add_space(10.0);
+                let button = Button::new(action)
+                    .icon(Icon::Download)
+                    .style(style)
+                    .id_salt(("mesh-update-install", id, version, action));
+                if full_button(ui, button) {
+                    out.push(Command::MeshInstallPeerUpdate(id.to_owned()));
+                }
+            }
+            Idle | Unknown | UpToDate | Error { .. } => {
+                let (action, style) = if let Error { message } = status {
+                    if update_error(ui, loc, id, message) {
+                        self.dismissed_update_errors
+                            .insert(id.to_owned(), message.clone());
+                        ui.ctx().request_repaint();
+                    }
+                    ui.add_space(10.0);
+                    (u.retry_btn, Style::Tonal)
+                } else {
+                    if matches!(status, UpToDate) {
+                        note(ui, u.up_to_date);
+                        ui.add_space(10.0);
+                    }
+                    (u.check_now_btn, Style::Outlined)
+                };
+                let button = Button::new(action)
+                    .icon(Icon::Refresh)
+                    .style(style)
+                    .id_salt(("mesh-update-check", id, action));
+                if full_button(ui, button) {
+                    self.dismissed_update_errors.remove(id);
+                    out.push(Command::MeshCheckPeerUpdate(id.to_owned()));
+                }
+            }
         }
+    }
+
+    fn peer_update(&mut self, ui: &mut Ui, loc: Locale, node: &MeshNodeView, out: &mut Vec<Command>) {
+        let m = mesh_in(loc);
+        let Some(update) = peer_updater(node) else {
+            if is_legacy_daemon(node) {
+                ui.add(Divider::new().margin(12.0));
+                tonal_card(ui, |ui| note(ui, m.peer_legacy_update_note));
+            }
+            return;
+        };
+        ui.add(Divider::new().margin(12.0));
+        heading(ui, m.peer_update_section);
+        ui.add_space(8.0);
+        tonal_card(ui, |ui| {
+            if node.online {
+                self.update_controls(ui, loc, &node.id, update, out);
+            } else {
+                note(ui, m.peer_update_offline);
+            }
+        });
+        ui.add_space(8.0);
+        let now = anim::now(ui.ctx());
+        let pending = self.auto_update_sent.iter().find(|(id, ..)| id == &node.id);
+        let value = pending.map_or(update.auto_update, |(_, enabled, at)| {
+            let remaining = (SENT_S - (now - at)).max(0.0);
+            ui.ctx().request_repaint_after(Duration::from_secs_f64(remaining));
+            *enabled
+        });
+        if let Some(enabled) = toggle_row_with_note(
+            ui,
+            ("mesh-auto-update", node.id.as_str()),
+            m.peer_auto_update,
+            m.peer_auto_update_note,
+            value,
+            node.online,
+        ) {
+            self.auto_update_sent.retain(|(id, ..)| id != &node.id);
+            self.auto_update_sent.push((node.id.clone(), enabled, now));
+            out.push(Command::MeshSetPeerAutoUpdate {
+                node_id: node.id.clone(),
+                enabled,
+            });
+            ui.ctx().request_repaint();
+        }
+    }
+
+    // Observe transitions even while the passport is closed or another peer is selected.
+    fn reconcile_updates(&mut self, mesh: &MeshView, now: f64) {
+        self.dismissed_update_errors.retain(|id, dismissed| {
+            matches!(
+                mesh.node(id).and_then(peer_updater).map(|update| &update.status),
+                Some(MeshPeerUpdateStatus::Error { message }) if message == dismissed.as_str()
+            )
+        });
+        self.auto_update_sent.retain(|(id, enabled, at)| {
+            now - at < SENT_S
+                && mesh.node(id).and_then(peer_updater)
+                    .is_some_and(|u| u.auto_update != *enabled)
+        });
     }
 }
 
@@ -1083,6 +1385,7 @@ impl MeshPage {
 
     pub fn show_overlays(&mut self, ctx: &Context, state: &ViewState, out: &mut Vec<Command>) {
         let mesh = &state.mesh;
+        self.reconcile_updates(mesh, anim::now(ctx));
         if !mesh.paired || !mesh.ring_holder {
             self.rotate_confirm = false;
         }
@@ -1172,7 +1475,11 @@ impl MeshPage {
         }
         listen(ui, state, node, loc, out);
         ui.add(Divider::new().margin(16.0));
-        storage(ui, node, loc, out);
+        let can_manage = !state.mesh.is_guest();
+        storage(ui, node, loc, can_manage, out);
+        if can_manage {
+            self.peer_update(ui, loc, node, out);
+        }
         ui.add(Divider::new().margin(12.0));
         if let Some(guest) = toggle_row(
             ui,
@@ -1193,7 +1500,7 @@ impl MeshPage {
         if let Some(on) = toggle_row(
             ui,
             "mesh-sync",
-            words(loc)("Синхронизация", "Sync"),
+            i18n::activity_in(loc).sync_label,
             !node.sync.off,
             true,
         ) {
@@ -1383,6 +1690,19 @@ mod tests {
         }
     }
 
+    fn updatable_peer(status: MeshPeerUpdateStatus) -> MeshNodeView {
+        MeshNodeView {
+            version: Some("0.2.4".into()),
+            playing: None,
+            update: Some(MeshPeerUpdate {
+                can_update: true,
+                auto_update: false,
+                status,
+            }),
+            ..peer()
+        }
+    }
+
     struct Phone {
         ctx: Context,
         page: MeshPage,
@@ -1426,6 +1746,19 @@ mod tests {
             }
         }
 
+        fn with_update(lang: LangPref, status: MeshPeerUpdateStatus) -> Self {
+            let mut phone = Self::new();
+            phone.state.prefs.language = lang;
+            // Owners can manage updates without holding the ring key.
+            phone.state.mesh.ring_holder = false;
+            phone.state.mesh.nodes.push(updatable_peer(status));
+            phone
+        }
+
+        fn update_mut(&mut self) -> &mut MeshPeerUpdate {
+            self.state.mesh.nodes[0].update.as_mut().unwrap()
+        }
+
         fn draw(&mut self, events: Vec<Event>) {
             self.time += 0.1;
             let rect = Rect::from_min_size(Pos2::ZERO, vec2(360.0, 1200.0));
@@ -1463,13 +1796,81 @@ mod tests {
             }
         }
 
-        fn text(&self, value: &str) -> Option<Pos2> {
-            self.shapes.iter().rev().find_map(|s| match &s.shape {
-                egui::Shape::Text(txt) if txt.galley.text() == value => {
-                    Some(txt.galley.rect.translate(txt.pos.to_vec2()).center())
-                }
+        fn texts(&self) -> impl DoubleEndedIterator<Item = &egui::epaint::TextShape> {
+            self.shapes.iter().filter_map(|s| match &s.shape {
+                egui::Shape::Text(txt) => Some(txt),
                 _ => None,
             })
+        }
+
+        fn text(&self, value: &str) -> Option<Pos2> {
+            self.texts()
+                .rev()
+                .find(|t| t.galley.text() == value)
+                .map(|t| t.galley.rect.translate(t.pos.to_vec2()).center())
+        }
+
+        fn count(&self, value: &str) -> usize {
+            self.texts().filter(|t| t.galley.text() == value).count()
+        }
+
+        fn assert_text_fits(&self) {
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(360.0, 1200.0));
+            for shape in &self.shapes {
+                if let egui::Shape::Text(t) = &shape.shape {
+                    let text = t.galley.text();
+                    let bounds = t.galley.rect.translate(t.pos.to_vec2());
+                    assert!(!t.galley.elided, "elided {text:?}");
+                    let clip = shape.clip_rect.intersect(screen).expand(1.0);
+                    assert!(clip.contains_rect(bounds), "{text:?} {bounds:?} outside {clip:?}");
+                }
+            }
+        }
+
+        fn assert_progress(&self, label: &str, percent: Option<u8>) {
+            let t = self.texts().rev().find(|t| t.galley.text() == label).unwrap();
+            let gap = if self.page.passport_open { 10.0 } else { 8.0 };
+            let y = t.pos.y + t.galley.size().y + gap + 5.0;
+            let band = Rect::from_center_size(pos2(180.0, y), vec2(308.0, 14.0));
+            let mut painted = Rect::NOTHING;
+            let mut stop_dot = false;
+            for shape in &self.shapes {
+                let bounds = shape.shape.visual_bounding_rect();
+                if bounds.is_positive() && band.contains_rect(bounds) {
+                    painted = painted.union(bounds);
+                    stop_dot |= matches!(&shape.shape, egui::Shape::Circle(c) if c.radius == 2.0);
+                }
+            }
+            assert!(painted.width() >= 290.0, "missing full-width progress below {label:?}");
+            assert_eq!(stop_dot, percent.is_some_and(|p| p < 100));
+        }
+
+        fn auto_row(&self) -> Rect {
+            self.ctx
+                .read_response(Id::new(("mesh-auto-update", "pi")))
+                .expect("auto-update row")
+                .rect
+        }
+
+        fn touch_target(&self, pos: Pos2, size: egui::Vec2) -> Rect {
+            self.ctx
+                .interactive_rects_last_pass()
+                .into_iter()
+                .find(|r| r.contains(pos) && (r.size() - size).length() < 1.0)
+                .unwrap_or_else(|| panic!("missing {size:?} touch target at {pos:?}"))
+        }
+
+        fn dismiss_update_error(&mut self, text: &str) {
+            self.settle();
+            let y = self.text(text).expect("passport error").y;
+            // The close button occupies the rightmost 48 dp inside the tonal card.
+            let close = self.touch_target(pos2(360.0 - 16.0 - 12.0 - 24.0, y), vec2(48.0, 48.0));
+            self.tap_at(close.center());
+            assert!(self.commands.is_empty());
+            self.settle();
+            assert!(self.text(text).is_none());
+            let u = update_in(self.state.prefs.resolved_locale());
+            assert!(self.text(u.check_now_btn).is_some());
         }
 
         fn tap_at(&mut self, pos: Pos2) {
@@ -1498,6 +1899,460 @@ mod tests {
             self.tap_at(pos2(332.0, parts::BAR_H * 0.5));
             assert!(self.page.settings_open);
         }
+    }
+
+    #[test]
+    fn legacy_update_note_requires_an_old_or_unidentified_daemon() {
+        assert_eq!(parse_semver("  v0.2.4-rc.3+build.1 "), Some(((0, 2, 4), false)));
+        assert_eq!(parse_semver("0.2.9-rc.1"), Some(((0, 2, 9), false)));
+        assert_eq!(parse_semver("0.2.9+linux-musl"), Some(((0, 2, 9), true)));
+        assert_eq!(parse_semver("12.34.56+build.7"), Some(((12, 34, 56), true)));
+        for invalid in ["", "v", "0.2", "0.x.9", "0.2.3.4", "0.2.9-", "0.2.4294967296"] {
+            assert_eq!(parse_semver(invalid), None);
+        }
+        for kind in MeshKind::ALL {
+            let daemon = matches!(kind, MeshKind::Pi | MeshKind::Server);
+            let mut node = MeshNodeView { kind, ..peer() };
+            assert_eq!(is_legacy_daemon(&node), daemon);
+            node.online = false;
+            assert!(!is_legacy_daemon(&node));
+            for version in ["v0.2.8-beta.1", "0.2.9-rc.1"] {
+                node.version = Some(version.into());
+                node.update = None;
+                assert_eq!(is_legacy_daemon(&node), daemon, "{kind:?} {version}");
+                node.online = true;
+                // A peer publishing Presence.update is already modern even with can_update == false.
+                node.update = Some(MeshPeerUpdate::default());
+                assert!(!is_legacy_daemon(&node), "{kind:?} {version}");
+                node.online = false;
+            }
+            node.online = true;
+            node.version = None;
+            node.update = Some(MeshPeerUpdate::default());
+            assert!(!is_legacy_daemon(&node));
+            node.update = None;
+            for version in ["v0.2.9", "0.2.9+linux", "0.2.10", "0.3.0", "1.0.0", "dev"] {
+                node.version = Some(version.into());
+                assert!(!is_legacy_daemon(&node), "{kind:?} {version}");
+            }
+            node.update = Some(MeshPeerUpdate {
+                can_update: true,
+                status: MeshPeerUpdateStatus::Available { version: "0.2.10".into() },
+                ..Default::default()
+            });
+            assert_eq!(peer_updater(&node).is_some(), daemon, "{kind:?}");
+            assert_eq!(peer_update_target(&node, true), daemon.then_some("0.2.10"));
+        }
+        assert!(!is_legacy_daemon(&updatable_peer(MeshPeerUpdateStatus::Idle)));
+    }
+
+    #[test]
+    fn peer_version_yields_to_playback_and_transfer_in_the_list() {
+        let loc = Locale::En;
+        let mut node = updatable_peer(MeshPeerUpdateStatus::Available { version: "v0.2.9".into() });
+        assert!(peer_subtitle(&node, loc, true).0.ends_with(" · v0.2.4 → v0.2.9"));
+        assert!(peer_subtitle(&node, loc, false).0.ends_with(" · v0.2.4"));
+        node.playing = peer().playing;
+        let transfer = MeshTransfer { done: 1024, ..Default::default() };
+        node.transfer = Some(transfer);
+        assert_eq!(peer_subtitle(&node, loc, true).0, track_line(node.playing.as_ref().unwrap(), loc));
+        node.playing = None;
+        assert_eq!(peer_subtitle(&node, loc, true).0, transfer_line(transfer, loc));
+        node.transfer = None;
+        node.version = None;
+        assert!(!peer_subtitle(&node, loc, true).0.contains("0.2.9"));
+    }
+
+    #[test]
+    fn update_list_and_passport_states_fit_and_dispatch_at_360dp_in_ru_and_en() {
+        use MeshPeerUpdateStatus::*;
+        let error = "  download interrupted after receiving a partial response from the server \
+                     abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz  ";
+        for (lang, loc) in [(LangPref::Ru, Locale::Ru), (LangPref::En, Locale::En)] {
+            let m = mesh_in(loc);
+            let u = update_in(loc);
+            let progress = fmt_peer_downloading_in(loc, Some(42));
+            let unknown = fmt_peer_downloading_in(loc, None);
+            let complete = fmt_peer_downloading_in(loc, Some(100));
+            let version = "0.2.9";
+            let tagged = |text: &str| Some(format!("{text} · v0.2.9"));
+            let download = |percent| Downloading { version: version.into(), percent };
+            let actions = [u.check_now_btn, u.download_btn, m.peer_update_install_now, u.retry_btn];
+            // The compact list and the passport intentionally use different detail levels.
+            for (status, summary, detail, action) in [
+                (Idle, None, None, Some(u.check_now_btn)),
+                (Unknown, None, None, Some(u.check_now_btn)),
+                (Checking, None, Some(u.checking.to_owned()), None),
+                (UpToDate, None, Some(u.up_to_date.to_owned()), Some(u.check_now_btn)),
+                (
+                    Available { version: version.into() },
+                    Some(m.peer_update_available),
+                    tagged(m.peer_update_available),
+                    Some(u.download_btn),
+                ),
+                (download(Some(42)), Some(progress.as_str()), tagged(&progress), None),
+                (download(None), Some(unknown.as_str()), tagged(&unknown), None),
+                (download(Some(255)), Some(complete.as_str()), tagged(&complete), None),
+                (
+                    Deferred { version: version.into() },
+                    Some(m.peer_update_deferred),
+                    tagged(m.peer_update_deferred),
+                    Some(m.peer_update_install_now),
+                ),
+                (
+                    Installing { version: version.into() },
+                    Some(m.peer_update_restarting),
+                    tagged(m.peer_update_restarting),
+                    None,
+                ),
+                (
+                    Error { message: error.into() },
+                    Some(u.failed_prefix),
+                    Some(error.trim().to_owned()),
+                    Some(u.retry_btn),
+                ),
+            ] {
+                let mut phone = Phone::with_update(lang, status.clone());
+                phone.settle();
+                phone.assert_text_fits();
+                let node = &phone.state.mesh.nodes[0];
+                let target = summary.filter(|&s| s != u.failed_prefix).map(|_| version);
+                assert_eq!(peer_update_target(node, true), target, "{status:?}");
+                assert_eq!(peer_update_target(node, false), None);
+                let versions = if target.is_some() { "v0.2.4 → v0.2.9" } else { "v0.2.4" };
+                let card = phone.ctx.read_response(Id::new(("mesh-peer", "pi"))).unwrap().rect;
+                let lines: Vec<_> = phone.texts().filter(|t| card.contains(t.pos)).collect();
+                assert_eq!(lines.len(), 2 + usize::from(summary.is_some()), "{status:?}");
+                assert!(lines[1].galley.text().ends_with(versions), "{status:?}");
+                if let Some(text) = summary {
+                    let s = Theme::get(&phone.ctx).scheme;
+                    let ink = match &status {
+                        Deferred { .. } => s.on_surface_variant,
+                        Error { .. } => s.error,
+                        _ => s.primary,
+                    };
+                    assert_eq!(lines[2].galley.text(), text);
+                    assert_eq!(lines[2].fallback_color, ink);
+                    assert!((lines[2].pos.x - card.left() - 12.0).abs() < 0.5);
+                    if let Downloading { percent, .. } = &status {
+                        phone.assert_progress(text, *percent);
+                    }
+                }
+                for text in actions {
+                    assert_eq!(phone.count(text), 0, "list action {text:?}");
+                }
+                assert_eq!(phone.count(m.peer_auto_update), 0);
+                let at = phone.text(summary.unwrap_or("Living room")).unwrap();
+                assert!(card.contains(at));
+                phone.tap_at(at);
+                assert!(phone.page.passport_open && phone.commands.is_empty());
+                phone.settle();
+                phone.assert_text_fits();
+                assert_eq!(phone.count(&format!("{} · {versions}", m.version)), 1);
+                assert_eq!(phone.count(m.peer_legacy_update_note), 0);
+                assert_eq!(phone.count(m.peer_update_offline), 0);
+                assert_eq!(phone.count(m.peer_auto_update), 1);
+                assert_eq!(phone.count(m.peer_auto_update_note), 1);
+                let row = phone.auto_row();
+                assert!(row.height() >= 48.0 && row.width() >= 327.0);
+                for text in [m.peer_auto_update, m.peer_auto_update_note] {
+                    let t = phone.texts().find(|t| t.galley.text() == text).unwrap();
+                    let bounds = t.galley.rect.translate(t.pos.to_vec2());
+                    assert!(row.contains_rect(bounds) && bounds.right() <= row.right() - 67.5);
+                }
+                if let Some(text) = detail {
+                    assert_eq!(phone.count(&text), 1, "{lang:?} {status:?}");
+                    let t = phone.texts().rev().find(|t| t.galley.text() == text).unwrap();
+                    if let Downloading { percent, .. } = &status {
+                        phone.assert_progress(&text, *percent);
+                    }
+                    if matches!(&status, Error { .. }) {
+                        assert!(t.galley.rows.len() > 1);
+                        assert!(t.pos.x + t.galley.size().x <= row.right() - 12.0 - 48.0 + 0.5);
+                        assert_eq!(t.fallback_color, Theme::get(&phone.ctx).scheme.error);
+                    }
+                }
+                // English uses the same text for the section title and download button.
+                assert_eq!(
+                    phone.count(m.peer_update_section),
+                    1 + usize::from(action == Some(m.peer_update_section))
+                );
+                for text in actions {
+                    let count = usize::from(text == m.peer_update_section)
+                        + usize::from(action == Some(text));
+                    assert_eq!(phone.count(text), count, "{status:?} {text:?}");
+                }
+                if let Some(action) = action {
+                    let button = phone.touch_target(
+                        phone.text(action).unwrap(),
+                        vec2(row.width() - 24.0, Size::M.height()),
+                    );
+                    assert!(button.height() >= 48.0 && button.bottom() < row.top());
+                    phone.tap_at(button.center());
+                    let expected = match status {
+                        Available { .. } | Deferred { .. } => Command::MeshInstallPeerUpdate("pi".into()),
+                        _ => Command::MeshCheckPeerUpdate("pi".into()),
+                    };
+                    assert_eq!(phone.commands, [expected]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn update_error_dismissal_follows_the_peer_and_exact_message_until_check_or_transition() {
+        use MeshPeerUpdateStatus::*;
+        let u = update_in(Locale::En);
+        let error = Error { message: "  Connection lost  ".into() };
+        let mut phone = Phone::with_update(LangPref::En, error.clone());
+        phone.state.mesh.nodes.push(MeshNodeView {
+            id: "server".into(),
+            name: "Studio".into(),
+            kind: MeshKind::Server,
+            ..updatable_peer(error.clone())
+        });
+        phone.tap("Living room");
+        phone.tap(u.retry_btn);
+        assert_eq!(phone.commands, [Command::MeshCheckPeerUpdate("pi".into())]);
+        phone.dismiss_update_error("Connection lost");
+        assert_eq!(phone.count(u.failed_prefix), 1, "the other peer still reports its error");
+        assert!(phone.text(u.retry_btn).is_none());
+        phone.tap(u.check_now_btn);
+        assert_eq!(phone.commands, [Command::MeshCheckPeerUpdate("pi".into())]);
+        phone.settle();
+        assert_eq!(phone.count(u.failed_prefix), 2);
+        assert!(phone.text(u.retry_btn).is_some());
+
+        phone.dismiss_update_error("Connection lost");
+        phone.update_mut().status = Error { message: "Connection lost".into() };
+        phone.settle();
+        assert!(phone.text(u.retry_btn).is_some(), "only display text is trimmed");
+        phone.dismiss_update_error("Connection lost");
+        assert!(phone.page.close_overlay(&phone.state, &mut phone.commands));
+        phone.tap("Studio");
+        phone.dismiss_update_error("Connection lost");
+        assert_eq!(phone.count(u.failed_prefix), 0);
+        assert!(phone.page.close_overlay(&phone.state, &mut phone.commands));
+        phone.settle();
+        phone.update_mut().status = Checking;
+        phone.draw(vec![]);
+        phone.update_mut().status = Error { message: "Connection lost".into() };
+        phone.draw(vec![]);
+        assert_eq!(phone.count(u.failed_prefix), 1, "the same error recurred while closed");
+        phone.tap(u.failed_prefix);
+        assert_eq!(phone.page.peer_id.as_deref(), Some("pi"));
+        phone.tap(u.retry_btn);
+        assert_eq!(phone.commands, [Command::MeshCheckPeerUpdate("pi".into())]);
+        phone.state.mesh.nodes.clear();
+        phone.draw(vec![]);
+        assert!(phone.page.dismissed_update_errors.is_empty());
+    }
+
+    #[test]
+    fn blank_errors_and_empty_restart_versions_have_clean_localized_fallbacks() {
+        use MeshPeerUpdateStatus::*;
+        let mut phone = Phone::with_update(LangPref::Ru, Error { message: "  \n ".into() });
+        let u = update_in(Locale::Ru);
+        let m = mesh_in(Locale::Ru);
+        phone.tap(u.failed_prefix);
+        phone.settle();
+        assert_eq!(phone.count(u.failed_prefix), 2);
+        phone.dismiss_update_error(u.failed_prefix);
+        phone.update_mut().status = Installing { version: String::new() };
+        phone.settle();
+        assert_eq!(phone.count(m.peer_update_restarting), 2);
+        assert!(phone.text(&format!("{} · v0.2.4", m.version)).is_some());
+        assert!(phone.text(u.check_now_btn).is_none());
+        phone.assert_text_fits();
+    }
+
+    #[test]
+    fn auto_update_row_and_switch_show_pending_value_until_ack_or_timeout() {
+        let m = mesh_in(Locale::En);
+        let mut phone = Phone::with_update(LangPref::En, MeshPeerUpdateStatus::Idle);
+        let toggle = |enabled| Command::MeshSetPeerAutoUpdate { node_id: "pi".into(), enabled };
+        phone.tap("Living room");
+        phone.tap(m.peer_auto_update_note);
+        assert_eq!(phone.commands, [toggle(true)]);
+        assert!(!phone.update_mut().auto_update);
+        phone.settle();
+        let row = phone.auto_row();
+        let switch = phone.touch_target(row.right_center() - vec2(26.0, 0.0), vec2(52.0, 48.0))
+            .center();
+        phone.tap_at(switch);
+        assert_eq!(phone.commands, [toggle(false)], "the pending value was already on");
+        phone.draw(vec![]);
+        assert!(phone.page.auto_update_sent.is_empty());
+
+        phone.tap_at(row.min + vec2(2.0, 2.0));
+        assert_eq!(phone.commands, [toggle(true)]);
+        phone.update_mut().auto_update = true;
+        phone.draw(vec![]);
+        assert!(phone.page.auto_update_sent.is_empty());
+        phone.tap(m.peer_auto_update);
+        assert_eq!(phone.commands, [toggle(false)]);
+        let sent_at = phone.page.auto_update_sent[0].2;
+        phone.time = sent_at + 2.8;
+        phone.draw(vec![]);
+        assert_eq!(phone.page.auto_update_sent, [("pi".to_owned(), false, sent_at)]);
+        phone.time = sent_at + 3.0;
+        phone.draw(vec![]);
+        assert!(phone.page.auto_update_sent.is_empty());
+        phone.tap_at(switch);
+        assert_eq!(phone.commands, [toggle(false)], "the live value won after timeout");
+    }
+
+    #[test]
+    fn offline_peer_has_a_disabled_auto_update_row_and_no_status_or_action() {
+        for (lang, loc) in [(LangPref::Ru, Locale::Ru), (LangPref::En, Locale::En)] {
+            let m = mesh_in(loc);
+            let u = update_in(loc);
+            let mut phone = Phone::with_update(lang, MeshPeerUpdateStatus::Available {
+                version: "0.2.9".into(),
+            });
+            phone.state.mesh.nodes[0].online = false;
+            phone.update_mut().auto_update = true;
+            phone.settle();
+            phone.assert_text_fits();
+            assert!(phone.text(m.peer_update_available).is_none());
+            assert!(phone.text(m.peer_update_offline).is_none());
+            phone.tap("Living room");
+            phone.settle();
+            phone.assert_text_fits();
+            assert_eq!(phone.count(m.peer_update_section), 1);
+            assert_eq!(phone.count(m.peer_update_offline), 1);
+            assert_eq!(phone.count(u.download_btn), usize::from(u.download_btn == m.peer_update_section));
+            for text in [u.check_now_btn, u.retry_btn, m.peer_update_install_now, m.peer_legacy_update_note] {
+                assert!(phone.text(text).is_none());
+            }
+            assert!(phone.text(&format!("{} · v0.2.4 → v0.2.9", m.version)).is_some());
+            phone.tap(m.peer_auto_update_note);
+            assert!(phone.commands.is_empty());
+            let row = phone.auto_row();
+            phone.tap_at(row.right_center() - vec2(26.0, 0.0));
+            assert!(phone.commands.is_empty() && phone.page.auto_update_sent.is_empty());
+            phone.state.mesh.nodes[0].online = true;
+            phone.tap(m.peer_auto_update);
+            assert_eq!(phone.commands, [Command::MeshSetPeerAutoUpdate {
+                node_id: "pi".into(),
+                enabled: false,
+            }]);
+        }
+    }
+
+    #[test]
+    fn legacy_pi_only_gets_a_note_and_modern_read_only_peers_get_no_update_section() {
+        for (lang, loc) in [(LangPref::Ru, Locale::Ru), (LangPref::En, Locale::En)] {
+            let m = mesh_in(loc);
+            let u = update_in(loc);
+            let mut phone = Phone::with_update(lang, MeshPeerUpdateStatus::Idle);
+            phone.state.mesh.nodes[0].update = None;
+            phone.tap("Living room");
+            phone.settle();
+            phone.assert_text_fits();
+            assert!(phone.text(&format!("{} · v0.2.4", m.version)).is_some());
+            assert_eq!(phone.count(m.peer_legacy_update_note), 1);
+            phone.tap(m.peer_legacy_update_note);
+            assert!(phone.commands.is_empty());
+            for legacy in [true, false] {
+                if !legacy {
+                    let node = &mut phone.state.mesh.nodes[0];
+                    node.version = Some("v0.2.9".into());
+                    node.update = Some(MeshPeerUpdate {
+                        can_update: false,
+                        status: MeshPeerUpdateStatus::Available { version: "0.3.0".into() },
+                        ..Default::default()
+                    });
+                    assert_eq!(peer_update_target(node, true), None);
+                    phone.settle();
+                    assert!(phone.text(&format!("{} · v0.2.9", m.version)).is_some());
+                    assert!(!phone.texts().any(|t| t.galley.text().contains("0.3.0")));
+                }
+                assert_eq!(phone.count(m.peer_legacy_update_note), usize::from(legacy));
+                for text in [
+                    m.peer_update_section, m.peer_update_available, m.peer_auto_update,
+                    m.peer_auto_update_note, u.check_now_btn, u.download_btn, u.retry_btn,
+                    m.peer_update_install_now,
+                ] {
+                    assert!(phone.text(text).is_none(), "{text}");
+                }
+                phone.assert_text_fits();
+            }
+            // Prerelease 0.2.9-rc.1 without Presence.update is legacy, with Presence.update is modern.
+            {
+                let node = &mut phone.state.mesh.nodes[0];
+                node.version = Some("0.2.9-rc.1".into());
+                node.update = None;
+            }
+            phone.settle();
+            assert_eq!(phone.count(m.peer_legacy_update_note), 1);
+            phone.state.mesh.nodes[0].update = Some(MeshPeerUpdate::default());
+            phone.settle();
+            assert_eq!(phone.count(m.peer_legacy_update_note), 0);
+            // Non-daemon peers never show remote update UI even if can_update is true.
+            phone.state.mesh.nodes[0].version = Some("0.2.4".into());
+            phone.state.mesh.nodes[0].update = Some(MeshPeerUpdate {
+                can_update: true,
+                auto_update: true,
+                status: MeshPeerUpdateStatus::Available { version: "0.2.9".into() },
+            });
+            for kind in [MeshKind::Pc, MeshKind::Phone, MeshKind::Tv] {
+                phone.state.mesh.nodes[0].kind = kind;
+                phone.settle();
+                assert!(phone.text(&format!("{} · v0.2.4", m.version)).is_some(), "{kind:?}");
+                assert!(!phone.texts().any(|t| t.galley.text().contains("0.2.9")), "{kind:?}");
+                for text in [
+                    m.peer_update_section, m.peer_update_available, m.peer_auto_update,
+                    m.peer_auto_update_note, m.peer_legacy_update_note, u.check_now_btn,
+                    u.download_btn, u.retry_btn, m.peer_update_install_now,
+                ] {
+                    assert!(phone.text(text).is_none(), "{kind:?} {text}");
+                }
+                phone.assert_text_fits();
+            }
+        }
+    }
+
+    #[test]
+    fn guest_never_sees_peer_targets_status_actions_or_legacy_instructions() {
+        use MeshPeerUpdateStatus::*;
+        let m = mesh_in(Locale::En);
+        let u = update_in(Locale::En);
+        let mut phone = Phone::with_update(LangPref::En, Available { version: "0.2.9".into() });
+        phone.state.mesh.my_scope = MeshScope::Guest;
+        phone.settle();
+        assert!(phone.texts().any(|t| t.galley.text().ends_with(" · v0.2.4")));
+        assert!(phone.text(m.peer_update_available).is_none());
+        phone.tap("Living room");
+        phone.settle();
+        for status in [
+            Some(Available { version: "0.2.9".into() }),
+            Some(Downloading { version: "0.2.9".into(), percent: Some(42) }),
+            Some(Deferred { version: "0.2.9".into() }),
+            Some(Installing { version: "0.2.9".into() }),
+            Some(Error { message: "Connection lost".into() }),
+            Some(Idle), Some(Checking), Some(UpToDate), Some(Unknown), None,
+        ] {
+            phone.state.mesh.nodes[0].update = status.map(|status| MeshPeerUpdate {
+                can_update: true,
+                status,
+                ..Default::default()
+            });
+            phone.draw(vec![]);
+            assert!(phone.text(&format!("{} · v0.2.4", m.version)).is_some());
+            assert!(!phone.texts().any(|t| t.galley.text().contains("0.2.9")));
+            for text in [
+                m.peer_update_section, m.peer_update_available, m.peer_update_deferred,
+                m.peer_update_install_now, m.peer_update_restarting, m.peer_auto_update,
+                m.peer_auto_update_note, m.peer_legacy_update_note, m.peer_update_offline,
+                u.download_btn, u.check_now_btn, u.retry_btn, u.checking, u.up_to_date,
+                u.failed_prefix, "Connection lost", &fmt_peer_downloading_in(Locale::En, Some(42)),
+            ] {
+                assert!(phone.text(text).is_none(), "{text}");
+            }
+            assert!(phone.ctx.read_response(Id::new(("mesh-auto-update", "pi"))).is_none());
+        }
+        assert!(phone.commands.is_empty());
     }
 
     #[test]

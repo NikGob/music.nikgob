@@ -242,6 +242,51 @@ impl MeshPlaying {
     }
 }
 
+/// Lifecycle state of a paired peer's remote self-updater (advertised in
+/// Mesh presence and returned by `GET` / `POST /v1/system/update`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum MeshPeerUpdateStatus {
+    #[default]
+    Idle,
+    Checking,
+    UpToDate,
+    Available {
+        version: String,
+    },
+    Downloading {
+        version: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        percent: Option<u8>,
+    },
+    /// Downloaded and verified, waiting until playback stops or stays paused >= 30 s.
+    Deferred {
+        version: String,
+    },
+    /// Extracting, atomically swapping executable, and restarting the daemon.
+    Installing {
+        version: String,
+    },
+    Error {
+        message: String,
+    },
+    /// Forward-compatibility for states added by newer peers.
+    #[serde(other)]
+    Unknown,
+}
+
+/// Remote self-update capability and live status of a paired Mesh peer
+/// (e.g. headless `nikgobd` on Raspberry Pi or Linux server).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct MeshPeerUpdate {
+    #[serde(default)]
+    pub can_update: bool,
+    #[serde(default)]
+    pub auto_update: bool,
+    #[serde(default)]
+    pub status: MeshPeerUpdateStatus,
+}
+
 /// One device.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct MeshNodeView {
@@ -255,6 +300,10 @@ pub struct MeshNodeView {
     /// `ip:port` it was last reached at.
     pub addr: Option<String>,
     pub version: Option<String>,
+    /// Remote self-update capability and live status advertised by this peer
+    /// (`None` for legacy pre-0.2.9 peers or offline peers before first presence;
+    /// `Some(u)` with `can_update: false` for modern non-self-updatable peers).
+    pub update: Option<MeshPeerUpdate>,
     pub storage: Option<MeshStorage>,
     pub playing: Option<MeshPlaying>,
     pub profile: MeshProfile,
@@ -755,6 +804,21 @@ pub fn kind_label(k: MeshKind) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn peer_update_wire_format() {
+        let value = serde_json::json!({
+            "can_update": true, "auto_update": true,
+            "status": {"state": "downloading", "version": "0.2.9", "percent": 42}
+        });
+        let update: MeshPeerUpdate = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(serde_json::to_value(update).unwrap(), value);
+        assert_eq!(serde_json::from_str::<MeshPeerUpdate>("{}").unwrap(), MeshPeerUpdate::default());
+        let future: MeshPeerUpdate = serde_json::from_str(
+            r#"{"version":"0.3.0","status":{"state":"verifying","extra":true}}"#,
+        ).unwrap();
+        assert_eq!(future.status, MeshPeerUpdateStatus::Unknown);
+    }
 
     /// A pairing's failure and a sync row's blocker are data: the same one
     /// reads in both languages.

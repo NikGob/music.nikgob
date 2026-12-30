@@ -59,6 +59,9 @@ const REPORT_EVERY: Duration = Duration::from_millis(500);
 /// The least time between two requests to the devices (about 14 a second;
 /// the API lets a caller 20).
 const PACE: Duration = Duration::from_millis(70);
+/// Maximum wall-clock time for a single peer sync HTTP request (headers + body)
+/// so one stalled or sleeping peer cannot wedge sync for other peers.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 /// Pages taken from one device in a turn, at most.
 const PAGES_PER_TURN: u32 = 20;
 /// The largest answer taken.
@@ -303,14 +306,31 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> nikgob_library::Result<
     tokio::task::spawn_blocking(f).await.map_err(|e| e.to_string())?.map_err(|e| e.to_string())
 }
 
+/// Awaits a response future and reads its bounded body within `timeout`.
+async fn read_response_with_timeout<F, E>(
+    fut: F,
+    max: usize,
+    timeout: Duration,
+) -> Result<(http::StatusCode, Bytes), String>
+where
+    F: std::future::Future<Output = Result<http::Response<Body>, E>>,
+    E: std::fmt::Display,
+{
+    tokio::time::timeout(timeout, async move {
+        let resp = fut.await.map_err(|e| e.to_string())?;
+        let status = resp.status();
+        let bytes = axum::body::to_bytes(resp.into_body(), max).await.map_err(|e| e.to_string())?;
+        Ok((status, bytes))
+    })
+    .await
+    .map_err(|_| "timed out".to_owned())?
+}
+
 /// A GET of the device's API (paced), its answer: the status and the body.
 async fn get(sh: &Arc<Shared>, pace: &mut Pacer, id: &str, uri: &str, max: usize) -> Result<(http::StatusCode, Bytes), String> {
     pace.wait().await;
     let req = http::Request::get(uri).body(Body::empty()).map_err(|e| e.to_string())?;
-    let resp = sh.request(id, req).await.map_err(|e| e.to_string())?;
-    let status = resp.status();
-    let bytes = axum::body::to_bytes(resp.into_body(), max).await.map_err(|e| e.to_string())?;
-    Ok((status, bytes))
+    read_response_with_timeout(sh.request(id, req), max, REQUEST_TIMEOUT).await
 }
 
 /// A GET of the device's API, its JSON answer.
@@ -691,11 +711,22 @@ async fn fetch_pictures(sh: &Arc<Shared>, pace: &mut Pacer, lib: &Library, libra
         }
     };
     let mut fetched = 0usize;
+    let mut stalled_peers: HashSet<&str> = HashSet::new();
     for hash in wanted {
         let mut got = false;
         for id in from {
+            if stalled_peers.contains(id.as_str()) {
+                continue;
+            }
             let uri = format!("/v1/sync/blob?hash={hash}");
-            let Ok((status, bytes)) = get(sh, pace, id, &uri, MAX_PICTURE as usize).await else { continue };
+            let (status, bytes) = match get(sh, pace, id, &uri, MAX_PICTURE as usize).await {
+                Ok(ok) => ok,
+                Err(e) => {
+                    log::info!("sync: picture fetch from {id} failed ({e}); skipping peer for this turn");
+                    stalled_peers.insert(id.as_str());
+                    continue;
+                }
+            };
             if !status.is_success() {
                 continue;
             }
@@ -710,11 +741,14 @@ async fn fetch_pictures(sh: &Arc<Shared>, pace: &mut Pacer, lib: &Library, libra
                 Err(e) => log::warn!("sync: the picture {hash} not kept: {e}"),
             }
         }
-        if !got {
+        if !got && stalled_peers.is_empty() {
             if f.misses.len() >= MISSES_MAX {
                 f.misses.clear();
             }
             f.misses.insert(hash, Instant::now());
+        }
+        if stalled_peers.len() == from.len() {
+            break;
         }
     }
     if fetched > 0 {
@@ -1206,5 +1240,49 @@ mod tests {
         assert!(!old.exists(), "oldest cover evicted to stay within cap");
         assert!(mid.exists());
         assert!(newest.exists());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn sync_request_timeout_unblocks_stalled_headers_and_bodies() {
+        use futures_util::StreamExt as _;
+
+        // Fast healthy response succeeds cleanly.
+        let ok = read_response_with_timeout(
+            async { Ok::<_, &'static str>(http::Response::new(Body::from("ok"))) },
+            MAX_BODY,
+            REQUEST_TIMEOUT,
+        )
+        .await
+        .unwrap();
+        assert_eq!(ok.0, http::StatusCode::OK);
+        assert_eq!(&ok.1[..], b"ok");
+
+        // Stalled request future (peer never responds) fails at REQUEST_TIMEOUT.
+        let started = Instant::now();
+        let err = read_response_with_timeout(
+            std::future::pending::<Result<http::Response<Body>, &'static str>>(),
+            MAX_BODY,
+            REQUEST_TIMEOUT,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err, "timed out");
+        assert!(started.elapsed() >= REQUEST_TIMEOUT);
+
+        // Headers arrive immediately, then body stalls mid-stream -> still times out.
+        let started = Instant::now();
+        let stalled_body = Body::from_stream(
+            futures_util::stream::once(async { Ok::<Bytes, std::io::Error>(Bytes::from_static(b"partial")) })
+                .chain(futures_util::stream::pending()),
+        );
+        let err = read_response_with_timeout(
+            async move { Ok::<_, &'static str>(http::Response::new(stalled_body)) },
+            MAX_BODY,
+            REQUEST_TIMEOUT,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err, "timed out");
+        assert!(started.elapsed() >= REQUEST_TIMEOUT);
     }
 }

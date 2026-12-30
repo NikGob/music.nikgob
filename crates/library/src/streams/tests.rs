@@ -2773,3 +2773,1018 @@ fn release_youtube_covers_and_web_cover_cache_stay_clean() {
     assert!(lib.drop_orphans().unwrap() >= 1);
     assert_eq!(lib.cache_get(&format!("release_web_cover.{ghost}")).unwrap(), None);
 }
+
+#[test]
+fn youtube_sync_below_anchor_and_backfill_never_jump_above_newer_likes() {
+    let lib = lib();
+    let recent_local = lib
+        .upsert_track(&Track::new("Recent Local", ArtistCredit::single("Local Act", None)))
+        .unwrap()
+        .id;
+    lib.like_at(recent_local, 10_000_000).unwrap();
+
+    let mk = |id: &str, title: &str| {
+        let mut s = yt(id, title, "YT Artist", 200_000, false);
+        s.album = Some(AlbumRef::new(None, format!("Album {title}")));
+        s
+    };
+    let yt_new = mk("yt-1", "YT Newest");
+    let yt_mid = mk("yt-2", "YT Middle");
+    let yt_old = mk("yt-3", "YT Oldest");
+
+    // 1. Initial historical pull (newest-first): must land strictly below
+    // `recent_local` while preserving newest-first order.
+    let empty_songs = std::collections::HashMap::new();
+    let initial = vec![
+        RemoteLikeItem::Add(yt_new.clone()),
+        RemoteLikeItem::Add(yt_mid.clone()),
+        RemoteLikeItem::Add(yt_old.clone()),
+    ];
+    lib.take_remote_likes_sync(&initial, &empty_songs, &[], 10_000_500, true)
+        .unwrap();
+
+    let t_new = lib.track_by_remote(&yt_new.id).unwrap().unwrap();
+    let t_mid = lib.track_by_remote(&yt_mid.id).unwrap().unwrap();
+    let t_old = lib.track_by_remote(&yt_old.id).unwrap().unwrap();
+    let order = |lib: &Library| -> Vec<TrackId> {
+        lib.liked_tracks(0, 20).unwrap().into_iter().map(|t| t.id).collect()
+    };
+    assert_eq!(order(&lib), vec![recent_local, t_new, t_mid, t_old]);
+
+    // 2. Subsequent pull:
+    // - `yt_brand_new` at index 0 (genuinely liked on YouTube Music) -> must land at #1
+    // - `yt_reappeared` between known `yt_new` and `yt_mid` -> must land between them
+    // - `yt_page2_a`, `yt_page2_b` backfilled below known `yt_old` -> must stay below `yt_old`
+    let yt_brand_new = mk("yt-0", "YT Brand New");
+    let yt_reappeared = mk("yt-1b", "YT Reappeared");
+    let yt_page2_a = mk("yt-4", "YT Page2 A");
+    let yt_page2_b = mk("yt-5", "YT Page2 B");
+    let next_pull = vec![
+        RemoteLikeItem::Add(yt_brand_new.clone()),
+        RemoteLikeItem::Known(Some(t_new)),
+        RemoteLikeItem::Add(yt_reappeared.clone()),
+        RemoteLikeItem::Known(Some(t_mid)),
+        RemoteLikeItem::Known(Some(t_old)),
+        RemoteLikeItem::Add(yt_page2_a.clone()),
+        RemoteLikeItem::Add(yt_page2_b.clone()),
+    ];
+    lib.take_remote_likes_sync(&next_pull, &empty_songs, &[], 10_001_000, false)
+        .unwrap();
+
+    let t_brand_new = lib.track_by_remote(&yt_brand_new.id).unwrap().unwrap();
+    let t_reappeared = lib.track_by_remote(&yt_reappeared.id).unwrap().unwrap();
+    let t_page2_a = lib.track_by_remote(&yt_page2_a.id).unwrap().unwrap();
+    let t_page2_b = lib.track_by_remote(&yt_page2_b.id).unwrap().unwrap();
+    assert_eq!(
+        order(&lib),
+        vec![t_brand_new, recent_local, t_new, t_reappeared, t_mid, t_old, t_page2_a, t_page2_b]
+    );
+}
+
+#[test]
+fn youtube_video_id_relink_transient_gone_and_local_unlike_preserve_order() {
+    let lib = lib();
+    let recent_local = lib
+        .upsert_track(&Track::new("Liked Today", ArtistCredit::single("Today Band", None)))
+        .unwrap()
+        .id;
+    lib.like_at(recent_local, 20_000_000).unwrap();
+
+    let mk = |id: &str, title: &str, album: &str| {
+        let mut s = yt(id, title, "Relink Artist", 210_000, false);
+        s.album = Some(AlbumRef::new(None, album));
+        s
+    };
+    let yt_a = mk("yt-a", "Song A", "Album A");
+    let yt_b_v1 = mk("yt-b-v1", "Song B", "Album B");
+    let yt_c = mk("yt-c", "Song C", "Album C");
+    let empty_songs = std::collections::HashMap::new();
+
+    lib.take_remote_likes_sync(
+        &[
+            RemoteLikeItem::Add(yt_a.clone()),
+            RemoteLikeItem::Add(yt_b_v1.clone()),
+            RemoteLikeItem::Add(yt_c.clone()),
+        ],
+        &empty_songs,
+        &[],
+        20_000_100,
+        true,
+    )
+    .unwrap();
+    let t_a = lib.track_by_remote(&yt_a.id).unwrap().unwrap();
+    let t_b = lib.track_by_remote(&yt_b_v1.id).unwrap().unwrap();
+    let t_c = lib.track_by_remote(&yt_c.id).unwrap().unwrap();
+    let like_ts = |id: TrackId| -> i64 {
+        lib.read_one(|c| {
+            Ok(c.query_row(
+                "SELECT updated_at FROM likes WHERE target_kind = 'track' AND target_id = ?1 AND deleted = 0",
+                [id.to_string()],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap()
+    };
+    let orig_b_ts = like_ts(t_b);
+
+    // 1. YouTube relinks Song B from `yt-b-v1` to `yt-b-v2` (matched by ISRC
+    // onto the exact same library track) while `yt-b-v1` disappears in `gone`.
+    lib.write(|tx| {
+        tx.execute("UPDATE track SET isrc = 'USREL2600001' WHERE id = ?1", [t_b.to_string()])?;
+        Ok(())
+    })
+    .unwrap();
+    let mut yt_b_v2 = mk("yt-b-v2", "Song B", "Album B");
+    yt_b_v2.isrc = Some("USREL2600001".into());
+    let gone_v1 = RemoteLike {
+        remote: yt_b_v1.id.clone(),
+        track_id: t_b,
+        pulled: true,
+        seen_at: 20_000_100,
+    };
+    let (_, unliked) = lib
+        .take_remote_likes_sync(
+            &[
+                RemoteLikeItem::Known(Some(t_a)),
+                RemoteLikeItem::Add(yt_b_v2.clone()),
+                RemoteLikeItem::Known(Some(t_c)),
+            ],
+            &empty_songs,
+            &[gone_v1],
+            20_000_200,
+            false,
+        )
+        .unwrap();
+    assert!(unliked.is_empty(), "relinked track must not be unliked");
+    assert!(lib.is_liked(t_b).unwrap());
+    assert_eq!(like_ts(t_b), orig_b_ts, "relinked track keeps its original timestamp");
+    let b_remotes = lib.remote_likes_of(t_b).unwrap();
+    assert_eq!(b_remotes.len(), 1);
+    assert_eq!(b_remotes[0].remote, yt_b_v2.id);
+    assert!(b_remotes[0].pulled, "pulled flag transfers onto replacement id");
+
+    // 2. Transient omission removes `yt-b-v2`, then next pull restores it
+    // between `yt_a` and `yt_c`: it must return to its original slot, NOT #1,
+    // AND survive LWW JSON userdata import/export without the transient
+    // tombstone overwriting the restored live like.
+    let gone_v2 = b_remotes[0].clone();
+    let (_, unliked) = lib
+        .take_remote_likes_sync(
+            &[RemoteLikeItem::Known(Some(t_a)), RemoteLikeItem::Known(Some(t_c))],
+            &empty_songs,
+            &[gone_v2],
+            20_000_300,
+            false,
+        )
+        .unwrap();
+    assert_eq!(unliked, vec![t_b]);
+    assert!(!lib.is_liked(t_b).unwrap());
+
+    let gone_export = tempfile::tempdir().unwrap();
+    lib.export_userdata(gone_export.path()).unwrap();
+
+    let (restored, _) = lib
+        .take_remote_likes_sync(
+            &[
+                RemoteLikeItem::Known(Some(t_a)),
+                RemoteLikeItem::Add(yt_b_v2.clone()),
+                RemoteLikeItem::Known(Some(t_c)),
+            ],
+            &empty_songs,
+            &[],
+            20_000_400,
+            false,
+        )
+        .unwrap();
+    assert_eq!(restored, vec![t_b]);
+    let restored_b_ts = like_ts(t_b);
+    assert!(
+        restored_b_ts > orig_b_ts && restored_b_ts < like_ts(t_a) && restored_b_ts > like_ts(t_c),
+        "restored timestamp {restored_b_ts} must strictly beat tombstone while staying between t_a and t_c"
+    );
+    let order: Vec<TrackId> = lib.liked_tracks(0, 10).unwrap().into_iter().map(|t| t.id).collect();
+    assert_eq!(order, vec![recent_local, t_a, t_b, t_c]);
+
+    // Importing the stale userdata export captured during the transient omission
+    // must NOT let the older tombstone overwrite the restored live like.
+    lib.import_userdata(gone_export.path()).unwrap();
+    assert!(lib.is_liked(t_b).unwrap(), "stale userdata tombstone must not beat restored like");
+    let order_after_import: Vec<TrackId> = lib.liked_tracks(0, 10).unwrap().into_iter().map(|t| t.id).collect();
+    assert_eq!(order_after_import, vec![recent_local, t_a, t_b, t_c]);
+
+    // 3. Explicit local unlike is NOT resurrected by a below-anchor entry.
+    lib.unlike(t_c).unwrap();
+    lib.delete_remote_like(&yt_c.id).unwrap();
+    let (resurrected, _) = lib
+        .take_remote_likes_sync(
+            &[
+                RemoteLikeItem::Known(Some(t_a)),
+                RemoteLikeItem::Known(Some(t_b)),
+                RemoteLikeItem::Add(yt_c.clone()),
+            ],
+            &empty_songs,
+            &[],
+            20_000_500,
+            false,
+        )
+        .unwrap();
+    assert!(resurrected.is_empty());
+    assert!(!lib.is_liked(t_c).unwrap(), "explicit local unlike must stay unliked");
+}
+
+#[test]
+fn youtube_like_matching_local_recording_twin_inherits_old_timestamp_without_jumping() {
+    let lib = lib();
+    let album_rel = release_of(&lib, "Studio Album", "Twin Artist");
+    let mut local_track = Track::new("Twin Song", ArtistCredit::single("Twin Artist", None));
+    local_track.release_id = Some(album_rel);
+    local_track.disc_no = 1;
+    local_track.track_no = 1;
+    local_track.duration_ms = Some(200_000);
+    let local_id = lib.upsert_track(&local_track).unwrap().id;
+    lib.add_source(
+        &Source::new(local_id, SourceKind::LocalFile, "Music/Twin/01 Twin Song.flac", Codec::Flac)
+            .with_quality(false),
+    )
+    .unwrap();
+    let recent_local = lib
+        .upsert_track(&Track::new("Liked Just Now", ArtistCredit::single("Other Artist", None)))
+        .unwrap()
+        .id;
+    lib.like_at(local_id, 1_000).unwrap();
+    lib.like_at(recent_local, 10_000).unwrap();
+
+    // Even when YouTube Music surfaces the single edition at index 0 (Top run),
+    // it links to the already-liked local album recording and inherits `1_000`
+    // instead of duplicating or jumping above `recent_local`.
+    let mut yt_single = yt("yt-twin-single", "Twin Song", "Twin Artist", 200_500, false);
+    yt_single.album = Some(AlbumRef::new(None, "Twin Song - Single"));
+    let empty_songs = std::collections::HashMap::new();
+    let (new, _) = lib
+        .take_remote_likes_sync(&[RemoteLikeItem::Add(yt_single)], &empty_songs, &[], 20_000, false)
+        .unwrap();
+    assert!(new.is_empty(), "already liked via local recording twin");
+    let order: Vec<TrackId> = lib.liked_tracks(0, 10).unwrap().into_iter().map(|t| t.id).collect();
+    assert_eq!(order, vec![recent_local, local_id]);
+}
+
+#[test]
+fn merge_track_into_reviving_tombstoned_like_stays_below_recent_likes() {
+    let lib = lib();
+    let rel = release_of(&lib, "Merge Order Album", "Merge Artist");
+    let credit = ArtistCredit::single("Merge Artist", None);
+    let into = abyss_file(&lib, rel, "Old Song", credit.clone(), 1, 200_000);
+    let from = stream_at(&lib, rel, "yt-old-clip", "Old Song", "Merge Artist", 1, 200_400);
+    let recent = lib
+        .upsert_track(&Track::new("Recent Track", ArtistCredit::single("Recent Artist", None)))
+        .unwrap()
+        .id;
+
+    lib.like_at(into, 1_500).unwrap();
+    lib.write(|tx| {
+        tx.execute(
+            "UPDATE likes SET deleted = 1, updated_at = 2_000 WHERE target_kind = 'track' AND target_id = ?1",
+            [into.to_string()],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    lib.like_at(from, 1_000).unwrap();
+    lib.like_at(recent, 10_000).unwrap();
+
+    assert!(lib.merge_track_into(from, into).unwrap());
+    let order: Vec<TrackId> = lib.liked_tracks(0, 10).unwrap().into_iter().map(|t| t.id).collect();
+    assert_eq!(order, vec![recent, into], "revived historical merge must not jump above recent likes");
+    let revived_at: i64 = lib
+        .read_one(|c| {
+            Ok(c.query_row(
+                "SELECT updated_at FROM likes WHERE target_kind = 'track' AND target_id = ?1 AND deleted = 0",
+                [into.to_string()],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(revived_at, 2_001);
+}
+
+#[test]
+fn multi_service_remote_unlike_transfers_pulled_flag_and_keeps_local_likes() {
+    let empty_songs = std::collections::HashMap::new();
+    let make_pair = |tag: &str| {
+        let mut yt_s = yt(&format!("yt-{tag}"), &format!("Shared {tag}"), "Dual Band", 200_000, false);
+        yt_s.album = Some(AlbumRef::new(None, format!("Dual Album {tag}")));
+        yt_s.isrc = Some(format!("USDUA260000{tag}"));
+        let mut sp_s = StreamTrack::new(RemoteId::new(Service::Spotify, format!("sp-{tag}")), format!("Shared {tag}"));
+        sp_s.artists = yt_s.artists.clone();
+        sp_s.album = Some(AlbumRef::new(None, format!("Dual Album {tag}")));
+        sp_s.duration_ms = Some(200_000);
+        sp_s.isrc = yt_s.isrc.clone();
+        (yt_s, sp_s)
+    };
+
+    // Order A: YouTube created the local like (`pulled = true`), Spotify linked
+    // later (`pulled = false`). Remove YouTube first, then Spotify -> track is unliked.
+    {
+        let lib = lib();
+        let (yt_s, sp_s) = make_pair("1");
+        let (new, _) = lib
+            .take_remote_likes_sync(&[RemoteLikeItem::Add(yt_s.clone())], &empty_songs, &[], 1_000, false)
+            .unwrap();
+        let tid = new[0];
+        let (new2, _) = lib
+            .take_remote_likes_sync(&[RemoteLikeItem::Add(sp_s.clone())], &empty_songs, &[], 2_000, false)
+            .unwrap();
+        assert!(new2.is_empty());
+
+        let yt_row = lib.remote_likes(Service::Youtube).unwrap().pop().unwrap();
+        assert!(yt_row.pulled);
+        let (_, unliked) = lib
+            .take_remote_likes_sync(&[], &empty_songs, &[yt_row], 3_000, false)
+            .unwrap();
+        assert!(unliked.is_empty(), "still liked on Spotify");
+        assert!(lib.is_liked(tid).unwrap());
+
+        let sp_row = lib.remote_likes(Service::Spotify).unwrap().pop().unwrap();
+        assert!(sp_row.pulled, "pulled flag must transfer to remaining service");
+        let (_, unliked) = lib
+            .take_remote_likes_sync(&[], &empty_songs, &[sp_row], 4_000, false)
+            .unwrap();
+        assert_eq!(unliked, vec![tid]);
+        assert!(!lib.is_liked(tid).unwrap());
+    }
+
+    // Order B: Same setup, remove Spotify first, then YouTube -> track is unliked.
+    {
+        let lib = lib();
+        let (yt_s, sp_s) = make_pair("2");
+        let (new, _) = lib
+            .take_remote_likes_sync(&[RemoteLikeItem::Add(yt_s)], &empty_songs, &[], 1_000, false)
+            .unwrap();
+        let tid = new[0];
+        lib.take_remote_likes_sync(&[RemoteLikeItem::Add(sp_s)], &empty_songs, &[], 2_000, false)
+            .unwrap();
+
+        let sp_row = lib.remote_likes(Service::Spotify).unwrap().pop().unwrap();
+        assert!(!sp_row.pulled);
+        let (_, unliked) = lib
+            .take_remote_likes_sync(&[], &empty_songs, &[sp_row], 3_000, false)
+            .unwrap();
+        assert!(unliked.is_empty());
+        assert!(lib.is_liked(tid).unwrap());
+
+        let yt_row = lib.remote_likes(Service::Youtube).unwrap().pop().unwrap();
+        assert!(yt_row.pulled);
+        let (_, unliked) = lib
+            .take_remote_likes_sync(&[], &empty_songs, &[yt_row], 4_000, false)
+            .unwrap();
+        assert_eq!(unliked, vec![tid]);
+        assert!(!lib.is_liked(tid).unwrap());
+    }
+
+    // Order C: Genuinely local like (`pulled = false` on both services) stays liked
+    // even after both services unlike it.
+    {
+        let lib = lib();
+        let (yt_s, sp_s) = make_pair("3");
+        let tid = lib.upsert_stream_track(&yt_s).unwrap();
+        lib.like(tid).unwrap();
+        lib.take_remote_likes_sync(&[RemoteLikeItem::Add(yt_s)], &empty_songs, &[], 1_000, false)
+            .unwrap();
+        lib.take_remote_likes_sync(&[RemoteLikeItem::Add(sp_s)], &empty_songs, &[], 2_000, false)
+            .unwrap();
+
+        let yt_row = lib.remote_likes(Service::Youtube).unwrap().pop().unwrap();
+        let sp_row = lib.remote_likes(Service::Spotify).unwrap().pop().unwrap();
+        assert!(!yt_row.pulled && !sp_row.pulled);
+        let (_, u1) = lib.take_remote_likes_sync(&[], &empty_songs, &[yt_row], 3_000, false).unwrap();
+        let (_, u2) = lib.take_remote_likes_sync(&[], &empty_songs, &[sp_row], 4_000, false).unwrap();
+        assert!(u1.is_empty() && u2.is_empty());
+        assert!(lib.is_liked(tid).unwrap(), "local-origin like must survive remote unlikes");
+    }
+}
+
+#[test]
+fn single_youtube_like_transient_disappearance_and_return_stays_below_newer_local_like() {
+    let lib = lib();
+    let empty_songs = std::collections::HashMap::new();
+    let mut yt_only = yt("yt-single-1", "Lone YT Track", "Solo YT", 200_000, false);
+    yt_only.album = Some(AlbumRef::new(None, "Solo Album"));
+
+    // User had 1 YouTube like originally, then later liked a local track.
+    let (new, _) = lib
+        .take_remote_likes_sync(&[RemoteLikeItem::Add(yt_only.clone())], &empty_songs, &[], 10_000, true)
+        .unwrap();
+    let yt_id = new[0];
+    lib.like_at(yt_id, 10_000).unwrap();
+
+    let newer_local = lib
+        .upsert_track(&Track::new("Newer Local", ArtistCredit::single("Local Act", None)))
+        .unwrap()
+        .id;
+    lib.like_at(newer_local, 50_000).unwrap();
+
+    // Transient empty shelf removes the sole YouTube like (`known.len() < 5`).
+    let gone = lib.remote_likes(Service::Youtube).unwrap();
+    let (_, unliked) = lib
+        .take_remote_likes_sync(&[], &empty_songs, &gone, 60_000, false)
+        .unwrap();
+    assert_eq!(unliked, vec![yt_id]);
+    assert!(!lib.is_liked(yt_id).unwrap());
+
+    // Next pull returns `[yt_only]` with 0 known anchors (`is_top_run = true`):
+    // `remote_gone` restores it right after its old slot, strictly below `newer_local`.
+    let (restored, _) = lib
+        .take_remote_likes_sync(&[RemoteLikeItem::Add(yt_only)], &empty_songs, &[], 70_000, false)
+        .unwrap();
+    assert_eq!(restored, vec![yt_id]);
+    let order: Vec<TrackId> = lib.liked_tracks(0, 10).unwrap().into_iter().map(|t| t.id).collect();
+    assert_eq!(
+        order,
+        vec![newer_local, yt_id],
+        "returning top-run track after transient remote_gone must stay below newer local likes"
+    );
+}
+
+#[test]
+fn anchored_timestamps_handles_tight_gaps_and_low_upper_bounds() {
+    // Adjacent 1 ms gap (`upper = 100, lower = 99`): stays `< upper` and `>= lower`.
+    assert_eq!(anchored_timestamps(2, Some(100), Some(99), || 9_999), vec![99, 99]);
+
+    // Tight interior gap (`upper = 102, lower = 100`): stays strictly inside `(100, 102)`.
+    let tight2 = anchored_timestamps(2, Some(102), Some(100), || 9_999);
+    assert_eq!(tight2, vec![101, 101]);
+    assert!(tight2.iter().all(|&t| t > 100 && t < 102));
+
+    // Tight multi-slot gap (`upper = 103, lower = 100`, 3 items): monotonically
+    // non-increasing and strictly inside `(100, 103)`.
+    let tight3 = anchored_timestamps(3, Some(103), Some(100), || 9_999);
+    assert_eq!(tight3, vec![102, 102, 101]);
+    assert!(tight3.iter().all(|&t| t > 100 && t < 103));
+    assert!(tight3.windows(2).all(|w| w[0] >= w[1]));
+
+    // Low upper bounds (`upper = 1`, `upper = 2`): never collide with `upper` or go negative.
+    let low1 = anchored_timestamps(2, Some(1), None, || 9_999);
+    assert_eq!(low1, vec![0, 0]);
+    assert!(low1.iter().all(|&t| t < 1 && t >= 0));
+
+    let low2 = anchored_timestamps(2, Some(2), None, || 9_999);
+    assert_eq!(low2, vec![1, 0]);
+    assert!(low2.iter().all(|&t| t < 2 && t >= 0));
+}
+
+#[test]
+fn single_batch_multi_id_gone_unlikes_in_both_orders() {
+    let empty_songs = std::collections::HashMap::new();
+    let setup = |tag: &str, local_origin: bool| {
+        let lib = lib();
+        let mut yt_a = yt(&format!("yt-{tag}-a"), &format!("Multi {tag}"), "Batch Band", 200_000, false);
+        yt_a.album = Some(AlbumRef::new(None, format!("Batch Album {tag}")));
+        yt_a.isrc = Some(format!("USBAT260000{tag}"));
+        let mut yt_b = yt(&format!("yt-{tag}-b"), &format!("Multi {tag}"), "Batch Band", 200_000, false);
+        yt_b.album = yt_a.album.clone();
+        yt_b.isrc = yt_a.isrc.clone();
+
+        let tid = if local_origin {
+            let id = lib.upsert_stream_track(&yt_a).unwrap();
+            lib.like(id).unwrap();
+            lib.take_remote_likes_sync(&[RemoteLikeItem::Add(yt_a)], &empty_songs, &[], 1_000, false)
+                .unwrap();
+            id
+        } else {
+            lib.take_remote_likes_sync(&[RemoteLikeItem::Add(yt_a)], &empty_songs, &[], 1_000, false)
+                .unwrap()
+                .0[0]
+        };
+        lib.take_remote_likes_sync(&[RemoteLikeItem::Add(yt_b)], &empty_songs, &[], 2_000, false)
+            .unwrap();
+        let mut rows = lib.remote_likes(Service::Youtube).unwrap();
+        rows.sort_by(|a, b| a.remote.id.cmp(&b.remote.id));
+        assert_eq!(rows.len(), 2);
+        (lib, tid, rows[0].clone(), rows[1].clone())
+    };
+
+    // Order 1: `[pulled=true, pulled=false]` in ONE `gone` batch -> MUST unlike.
+    {
+        let (lib, tid, a, b) = setup("1", false);
+        assert!(a.pulled && !b.pulled);
+        let (_, unliked) = lib
+            .take_remote_likes_sync(&[], &empty_songs, &[a, b], 3_000, false)
+            .unwrap();
+        assert_eq!(unliked, vec![tid]);
+        assert!(!lib.is_liked(tid).unwrap());
+    }
+
+    // Order 2: `[pulled=false, pulled=true]` in ONE `gone` batch -> MUST unlike.
+    {
+        let (lib, tid, a, b) = setup("2", false);
+        assert!(a.pulled && !b.pulled);
+        let (_, unliked) = lib
+            .take_remote_likes_sync(&[], &empty_songs, &[b, a], 3_000, false)
+            .unwrap();
+        assert_eq!(unliked, vec![tid]);
+        assert!(!lib.is_liked(tid).unwrap());
+    }
+
+    // Order 3: Local-origin `[pulled=false, pulled=false]` -> MUST remain liked.
+    {
+        let (lib, tid, a, b) = setup("3", true);
+        assert!(!a.pulled && !b.pulled);
+        let (_, unliked) = lib
+            .take_remote_likes_sync(&[], &empty_songs, &[a, b], 3_000, false)
+            .unwrap();
+        assert!(unliked.is_empty());
+        assert!(lib.is_liked(tid).unwrap());
+    }
+}
+
+#[test]
+fn recording_twin_multi_service_remote_unlike_respects_group_and_transfers_pulled() {
+    let empty_songs = std::collections::HashMap::new();
+    let setup = |tag: &str, local_origin: bool| {
+        let lib = lib();
+        // Two distinct tracks on different releases (no shared ISRC) linked
+        // explicitly as a recording pair: T1 on YouTube, T2 on Spotify.
+        let mut yt_s = yt(&format!("yt-twin-{tag}"), &format!("Twin {tag} Alpha"), "Group Band", 200_000, false);
+        yt_s.album = Some(AlbumRef::new(None, format!("Original OST {tag}")));
+        let mut sp_s = StreamTrack::new(
+            RemoteId::new(Service::Spotify, format!("sp-twin-{tag}")),
+            format!("Twin {tag} Beta"),
+        );
+        sp_s.artists = vec![nikgob_core::streaming::ArtistRef::new(None, "Group Band Alt")];
+        sp_s.album = Some(AlbumRef::new(None, format!("Special Edition {tag}")));
+        sp_s.duration_ms = Some(200_000);
+
+        let t1 = lib.upsert_stream_track(&yt_s).unwrap();
+        let t2 = lib.upsert_stream_track(&sp_s).unwrap();
+        assert_ne!(t1, t2);
+        assert!(lib.link_recording(t1, t2, "manual").unwrap());
+
+        if local_origin {
+            lib.like(t1).unwrap();
+            assert!(lib.is_liked(t2).unwrap());
+        }
+        lib.take_remote_likes_sync(&[RemoteLikeItem::Add(yt_s)], &empty_songs, &[], 1_000, false)
+            .unwrap();
+        lib.take_remote_likes_sync(&[RemoteLikeItem::Add(sp_s)], &empty_songs, &[], 2_000, false)
+            .unwrap();
+        assert!(lib.is_liked(t1).unwrap() && lib.is_liked(t2).unwrap());
+        (lib, t1, t2)
+    };
+
+    // Order A: Remove YouTube (T1, pulled=true) first -> T2's Spotify remote_like
+    // keeps both twins liked and receives `pulled = true`; removing Spotify later
+    // unlikes both twins.
+    {
+        let (lib, t1, t2) = setup("a", false);
+        let yt_row = lib.remote_likes(Service::Youtube).unwrap().pop().unwrap();
+        assert!(yt_row.pulled);
+        let (_, u1) = lib
+            .take_remote_likes_sync(&[], &empty_songs, &[yt_row], 3_000, false)
+            .unwrap();
+        assert!(u1.is_empty(), "linked twin T2 is still liked on Spotify");
+        assert!(lib.is_liked(t1).unwrap() && lib.is_liked(t2).unwrap());
+
+        let sp_row = lib.remote_likes(Service::Spotify).unwrap().pop().unwrap();
+        assert!(sp_row.pulled, "pulled flag must transfer to twin T2's remote_like");
+        let (_, u2) = lib
+            .take_remote_likes_sync(&[], &empty_songs, &[sp_row], 4_000, false)
+            .unwrap();
+        assert_eq!(u2, vec![t2]);
+        assert!(!lib.is_liked(t1).unwrap() && !lib.is_liked(t2).unwrap());
+    }
+
+    // Order B: Remove Spotify (T2, pulled=false) first -> both stay liked;
+    // then remove YouTube (T1, pulled=true) -> both unliked.
+    {
+        let (lib, t1, t2) = setup("b", false);
+        let sp_row = lib.remote_likes(Service::Spotify).unwrap().pop().unwrap();
+        assert!(!sp_row.pulled);
+        let (_, u1) = lib
+            .take_remote_likes_sync(&[], &empty_songs, &[sp_row], 3_000, false)
+            .unwrap();
+        assert!(u1.is_empty());
+        assert!(lib.is_liked(t1).unwrap() && lib.is_liked(t2).unwrap());
+
+        let yt_row = lib.remote_likes(Service::Youtube).unwrap().pop().unwrap();
+        assert!(yt_row.pulled);
+        let (_, u2) = lib
+            .take_remote_likes_sync(&[], &empty_songs, &[yt_row], 4_000, false)
+            .unwrap();
+        assert_eq!(u2, vec![t1]);
+        assert!(!lib.is_liked(t1).unwrap() && !lib.is_liked(t2).unwrap());
+    }
+
+    // Order C: Single-batch `[T1(pulled=true), T2(pulled=false)]` -> both unliked.
+    {
+        let (lib, t1, t2) = setup("c", false);
+        let yt_row = lib.remote_likes(Service::Youtube).unwrap().pop().unwrap();
+        let sp_row = lib.remote_likes(Service::Spotify).unwrap().pop().unwrap();
+        let (_, unliked) = lib
+            .take_remote_likes_sync(&[], &empty_songs, &[yt_row, sp_row], 3_000, false)
+            .unwrap();
+        assert_eq!(unliked, vec![t2]);
+        assert!(!lib.is_liked(t1).unwrap() && !lib.is_liked(t2).unwrap());
+    }
+
+    // Order D: Local-origin twin (`pulled=false` on both services) stays liked
+    // after both services remove it.
+    {
+        let (lib, t1, t2) = setup("d", true);
+        let yt_row = lib.remote_likes(Service::Youtube).unwrap().pop().unwrap();
+        let sp_row = lib.remote_likes(Service::Spotify).unwrap().pop().unwrap();
+        assert!(!yt_row.pulled && !sp_row.pulled);
+        let (_, u1) = lib.take_remote_likes_sync(&[], &empty_songs, &[yt_row], 3_000, false).unwrap();
+        let (_, u2) = lib.take_remote_likes_sync(&[], &empty_songs, &[sp_row], 4_000, false).unwrap();
+        assert!(u1.is_empty() && u2.is_empty());
+        assert!(lib.is_liked(t1).unwrap() && lib.is_liked(t2).unwrap());
+    }
+}
+
+#[test]
+fn top_run_does_not_resurrect_after_transient_gone_overwritten_by_explicit_unlike() {
+    let empty_songs = std::collections::HashMap::new();
+
+    // 1. Transient `gone` -> explicit local unlike (even immediately in the same ms)
+    // -> top-run reappearance MUST stay unliked.
+    {
+        let lib = lib();
+        let mut yt_only = yt("yt-ov-local", "Local Override", "Override Band", 200_000, false);
+        yt_only.album = Some(AlbumRef::new(None, "Override Album 1"));
+        let (new, _) = lib
+            .take_remote_likes_sync(&[RemoteLikeItem::Add(yt_only.clone())], &empty_songs, &[], 1_000, false)
+            .unwrap();
+        let tid = new[0];
+
+        let gone = lib.remote_likes(Service::Youtube).unwrap();
+        let (_, unliked) = lib
+            .take_remote_likes_sync(&[], &empty_songs, &gone, 2_000, false)
+            .unwrap();
+        assert_eq!(unliked, vec![tid]);
+
+        // Explicit local unlike overwrites the transient tombstone.
+        lib.unlike(tid).unwrap();
+
+        let (resurrected, _) = lib
+            .take_remote_likes_sync(&[RemoteLikeItem::Add(yt_only)], &empty_songs, &[], 3_000, false)
+            .unwrap();
+        assert!(resurrected.is_empty(), "must not resurrect after explicit local unlike");
+        assert!(!lib.is_liked(tid).unwrap());
+        let rows = lib.remote_likes(Service::Youtube).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert!(!rows[0].pulled);
+    }
+
+    // 2. Transient `gone` -> Mesh/peer unlike overwriting `likes` -> top-run
+    // reappearance MUST stay unliked.
+    {
+        let lib = lib();
+        let mut yt_only = yt("yt-ov-mesh", "Mesh Override", "Override Band", 200_000, false);
+        yt_only.album = Some(AlbumRef::new(None, "Override Album 2"));
+        let (new, _) = lib
+            .take_remote_likes_sync(&[RemoteLikeItem::Add(yt_only.clone())], &empty_songs, &[], 1_000, true)
+            .unwrap();
+        let tid = new[0];
+        lib.like_at(tid, 10_000).unwrap();
+
+        let gone = lib.remote_likes(Service::Youtube).unwrap();
+        lib.take_remote_likes_sync(&[], &empty_songs, &gone, 2_000, false).unwrap();
+
+        // Peer Mesh unlike arrives with a newer timestamp / peer device id.
+        lib.write(|tx| {
+            tx.execute(
+                "UPDATE likes SET deleted = 1, updated_at = 50_000, updated_by = 'phone-peer'
+                  WHERE target_kind = 'track' AND target_id = ?1",
+                [tid.to_string()],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+        let (resurrected, _) = lib
+            .take_remote_likes_sync(&[RemoteLikeItem::Add(yt_only)], &empty_songs, &[], 3_000, false)
+            .unwrap();
+        assert!(resurrected.is_empty(), "must not resurrect after Mesh unlike");
+        assert!(!lib.is_liked(tid).unwrap());
+    }
+
+    // 3. Normal re-like at top-run (explicit local unlike with NO `remote_gone`)
+    // MUST still like the track at the top.
+    {
+        let lib = lib();
+        let mut yt_relike = yt("yt-relike", "Normal Relike", "Override Band", 200_000, false);
+        yt_relike.album = Some(AlbumRef::new(None, "Override Album 3"));
+        let tid = lib.upsert_stream_track(&yt_relike).unwrap();
+        lib.like(tid).unwrap();
+        lib.unlike(tid).unwrap();
+        let (added, _) = lib
+            .take_remote_likes_sync(&[RemoteLikeItem::Add(yt_relike)], &empty_songs, &[], 4_000, false)
+            .unwrap();
+        assert_eq!(added, vec![tid]);
+        assert!(lib.is_liked(tid).unwrap());
+    }
+
+    // 4. Cross-service transient `gone` return: track transiently vanishes from
+    // YouTube, then returns via Spotify at top-run -> restores in its original
+    // historical slot below a newer local like.
+    {
+        let lib = lib();
+        let mut yt_s = yt("yt-xsvc", "Cross Service", "Cross Band", 200_000, false);
+        yt_s.album = Some(AlbumRef::new(None, "Cross Album"));
+        yt_s.isrc = Some("USXSV2600001".into());
+        let mut sp_s = StreamTrack::new(RemoteId::new(Service::Spotify, "sp-xsvc"), "Cross Service");
+        sp_s.artists = yt_s.artists.clone();
+        sp_s.album = yt_s.album.clone();
+        sp_s.duration_ms = Some(200_000);
+        sp_s.isrc = yt_s.isrc.clone();
+
+        let (new, _) = lib
+            .take_remote_likes_sync(&[RemoteLikeItem::Add(yt_s)], &empty_songs, &[], 1_000, true)
+            .unwrap();
+        let tid = new[0];
+        lib.like_at(tid, 10_000).unwrap();
+
+        let newer_local = lib
+            .upsert_track(&Track::new("Newer Local", ArtistCredit::single("Local Act", None)))
+            .unwrap()
+            .id;
+        lib.like_at(newer_local, 50_000).unwrap();
+
+        let gone = lib.remote_likes(Service::Youtube).unwrap();
+        lib.take_remote_likes_sync(&[], &empty_songs, &gone, 2_000, false).unwrap();
+        assert!(!lib.is_liked(tid).unwrap());
+
+        let (restored, _) = lib
+            .take_remote_likes_sync(&[RemoteLikeItem::Add(sp_s)], &empty_songs, &[], 3_000, false)
+            .unwrap();
+        assert_eq!(restored, vec![tid]);
+        let order: Vec<TrackId> = lib.liked_tracks(0, 10).unwrap().into_iter().map(|t| t.id).collect();
+        assert_eq!(order, vec![newer_local, tid]);
+    }
+
+    // 5. Two returning remote IDs mapping to the SAME `TrackId` in a single
+    // top-run after transient `gone` -> explicit local unlike MUST NOT resurrect
+    // on the second entry.
+    {
+        let lib = lib();
+        let mut yt_a = yt("yt-ov-dup-a", "Dup Override", "Dup Band", 200_000, false);
+        yt_a.album = Some(AlbumRef::new(None, "Dup Album"));
+        yt_a.isrc = Some("USOVD2600001".into());
+        let mut yt_b = yt("yt-ov-dup-b", "Dup Override", "Dup Band", 200_000, false);
+        yt_b.album = yt_a.album.clone();
+        yt_b.isrc = yt_a.isrc.clone();
+
+        let (new, _) = lib
+            .take_remote_likes_sync(&[RemoteLikeItem::Add(yt_a.clone())], &empty_songs, &[], 1_000, false)
+            .unwrap();
+        let tid = new[0];
+        let gone = lib.remote_likes(Service::Youtube).unwrap();
+        lib.take_remote_likes_sync(&[], &empty_songs, &gone, 2_000, false).unwrap();
+        lib.unlike(tid).unwrap();
+
+        let (resurrected, _) = lib
+            .take_remote_likes_sync(
+                &[RemoteLikeItem::Add(yt_a), RemoteLikeItem::Add(yt_b)],
+                &empty_songs,
+                &[],
+                3_000,
+                false,
+            )
+            .unwrap();
+        assert!(resurrected.is_empty(), "second remote ID for same track must not resurrect");
+        assert!(!lib.is_liked(tid).unwrap());
+        let rows = lib.remote_likes(Service::Youtube).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().all(|r| !r.pulled));
+    }
+
+    // 6. Two linked recording twins returning together in a single top-run
+    // after transient `gone` -> explicit local/Mesh unlike MUST NOT resurrect
+    // via the second twin.
+    {
+        let lib = lib();
+        let mut yt_t1 = yt("yt-ov-twin-1", "Twin Ov Alpha", "Twin Ov Band A", 200_000, false);
+        yt_t1.album = Some(AlbumRef::new(None, "Twin Ov OST"));
+        let mut yt_t2 = yt("yt-ov-twin-2", "Twin Ov Beta", "Twin Ov Band B", 200_000, false);
+        yt_t2.album = Some(AlbumRef::new(None, "Twin Ov Deluxe"));
+
+        let t1 = lib.upsert_stream_track(&yt_t1).unwrap();
+        let t2 = lib.upsert_stream_track(&yt_t2).unwrap();
+        assert_ne!(t1, t2);
+        assert!(lib.link_recording(t1, t2, "manual").unwrap());
+
+        lib.take_remote_likes_sync(&[RemoteLikeItem::Add(yt_t1.clone())], &empty_songs, &[], 1_000, false)
+            .unwrap();
+        let gone = lib.remote_likes(Service::Youtube).unwrap();
+        lib.take_remote_likes_sync(&[], &empty_songs, &gone, 2_000, false).unwrap();
+        assert!(!lib.is_liked(t1).unwrap() && !lib.is_liked(t2).unwrap());
+
+        // Peer Mesh unlike overwrites T1's tombstone.
+        lib.write(|tx| {
+            tx.execute(
+                "UPDATE likes SET deleted = 1, updated_at = 50_000, updated_by = 'phone-peer'
+                  WHERE target_kind = 'track' AND target_id = ?1",
+                [t1.to_string()],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+        let (resurrected, _) = lib
+            .take_remote_likes_sync(
+                &[RemoteLikeItem::Add(yt_t1), RemoteLikeItem::Add(yt_t2)],
+                &empty_songs,
+                &[],
+                3_000,
+                false,
+            )
+            .unwrap();
+        assert!(resurrected.is_empty(), "linked twin in same top-run must not resurrect");
+        assert!(!lib.is_liked(t1).unwrap() && !lib.is_liked(t2).unwrap());
+    }
+
+    // 7. Cross-pull variant: Pull 1 returns ID A (`Overridden` -> stays unliked),
+    // Pull 2 returns ID B for the same track ahead of A in top-run -> MUST STILL
+    // stay unliked; then a manual local re-like clears `remote_gone` so a later
+    // explicit unlike + genuine top-run re-like works normally.
+    {
+        let lib = lib();
+        let mut yt_a = yt("yt-xpull-a", "Cross Pull", "Cross Pull Band", 200_000, false);
+        yt_a.album = Some(AlbumRef::new(None, "Cross Pull Album"));
+        yt_a.isrc = Some("USXPL2600001".into());
+        let mut yt_b = yt("yt-xpull-b", "Cross Pull", "Cross Pull Band", 200_000, false);
+        yt_b.album = yt_a.album.clone();
+        yt_b.isrc = yt_a.isrc.clone();
+        let mut yt_c = yt("yt-xpull-c", "Cross Pull", "Cross Pull Band", 200_000, false);
+        yt_c.album = yt_a.album.clone();
+        yt_c.isrc = yt_a.isrc.clone();
+
+        let (new, _) = lib
+            .take_remote_likes_sync(&[RemoteLikeItem::Add(yt_a.clone())], &empty_songs, &[], 1_000, false)
+            .unwrap();
+        let tid = new[0];
+        let gone = lib.remote_likes(Service::Youtube).unwrap();
+        lib.take_remote_likes_sync(&[], &empty_songs, &gone, 2_000, false).unwrap();
+        lib.unlike(tid).unwrap();
+
+        // Pull 1: A returns -> Overridden, stays unliked, marker kept.
+        let (r1, _) = lib
+            .take_remote_likes_sync(&[RemoteLikeItem::Add(yt_a)], &empty_songs, &[], 3_000, false)
+            .unwrap();
+        assert!(r1.is_empty());
+        assert!(!lib.is_liked(tid).unwrap());
+
+        // Pull 2: B returns ahead of Known(A) in top-run -> STILL stays unliked.
+        let (r2, _) = lib
+            .take_remote_likes_sync(
+                &[RemoteLikeItem::Add(yt_b), RemoteLikeItem::Known(Some(tid))],
+                &empty_songs,
+                &[],
+                4_000,
+                false,
+            )
+            .unwrap();
+        assert!(r2.is_empty(), "cross-pull second remote ID in top-run must not resurrect");
+        assert!(!lib.is_liked(tid).unwrap());
+
+        // Manual local re-like clears `remote_gone`; a subsequent local unlike +
+        // genuine top-run re-like (ID C) works normally.
+        lib.like(tid).unwrap();
+        assert!(lib.is_liked(tid).unwrap());
+        lib.unlike(tid).unwrap();
+        assert!(!lib.is_liked(tid).unwrap());
+        let (r3, _) = lib
+            .take_remote_likes_sync(&[RemoteLikeItem::Add(yt_c)], &empty_songs, &[], 5_000, false)
+            .unwrap();
+        assert_eq!(r3, vec![tid]);
+        assert!(lib.is_liked(tid).unwrap());
+    }
+
+    // 8. Confirmed remote absence clears `Overridden` without any local `lib.like()`:
+    // transient `gone` -> explicit unlike -> A returns (`Overridden`, stays unliked)
+    // -> full pull confirms A absent (`gone`) -> A genuinely re-liked on service ->
+    // MUST restore as liked.
+    {
+        let lib = lib();
+        let mut yt_a = yt("yt-abs-a", "Confirmed Absent", "Absent Band", 200_000, false);
+        yt_a.album = Some(AlbumRef::new(None, "Absent Album"));
+
+        let (new, _) = lib
+            .take_remote_likes_sync(&[RemoteLikeItem::Add(yt_a.clone())], &empty_songs, &[], 1_000, false)
+            .unwrap();
+        let tid = new[0];
+
+        // Transient `gone` followed by explicit local unlike.
+        let gone1 = lib.remote_likes(Service::Youtube).unwrap();
+        lib.take_remote_likes_sync(&[], &empty_songs, &gone1, 2_000, false).unwrap();
+        lib.unlike(tid).unwrap();
+
+        // A returns -> `Overridden`, stays unliked, recorded with `pulled = false`.
+        let (r1, _) = lib
+            .take_remote_likes_sync(&[RemoteLikeItem::Add(yt_a.clone())], &empty_songs, &[], 3_000, false)
+            .unwrap();
+        assert!(r1.is_empty());
+        assert!(!lib.is_liked(tid).unwrap());
+
+        // Full pull confirms A is now absent on the service (no local `lib.like()`!).
+        let gone2 = lib.remote_likes(Service::Youtube).unwrap();
+        assert_eq!(gone2.len(), 1);
+        assert!(!gone2[0].pulled);
+        let (_, u2) = lib
+            .take_remote_likes_sync(&[], &empty_songs, &gone2, 4_000, false)
+            .unwrap();
+        assert!(u2.is_empty());
+        assert!(!lib.is_liked(tid).unwrap());
+
+        // User genuinely re-likes A on the service -> restores as liked!
+        let (r2, _) = lib
+            .take_remote_likes_sync(&[RemoteLikeItem::Add(yt_a)], &empty_songs, &[], 5_000, false)
+            .unwrap();
+        assert_eq!(r2, vec![tid]);
+        assert!(lib.is_liked(tid).unwrap());
+    }
+}
+
+#[test]
+fn anchored_tight_gap_preserves_newest_first_order_in_liked_tracks() {
+    let empty_songs = std::collections::HashMap::new();
+    let mk = |id: &str, title: &str| {
+        let mut s = yt(id, title, "Tight Band", 200_000, false);
+        s.album = Some(AlbumRef::new(None, format!("Tight Album {id}")));
+        s
+    };
+
+    // 1. Tight interior gap (`upper = 102, lower = 100`, 2 new tracks both get
+    // tied timestamp `101`): oldest-first upsert gives `yt_newer` a higher
+    // `track.seq` so `ORDER BY updated_at DESC, t.seq DESC` keeps newest-first.
+    {
+        let lib = lib();
+        let t_upper = lib
+            .upsert_track(&Track::new("Upper", ArtistCredit::single("Anchor", None)))
+            .unwrap()
+            .id;
+        let t_lower = lib
+            .upsert_track(&Track::new("Lower", ArtistCredit::single("Anchor", None)))
+            .unwrap()
+            .id;
+        lib.like_at(t_upper, 102).unwrap();
+        lib.like_at(t_lower, 100).unwrap();
+
+        let yt_newer = mk("yt-gap-newer", "Gap Newer");
+        let yt_older = mk("yt-gap-older", "Gap Older");
+        lib.take_remote_likes_sync(
+            &[
+                RemoteLikeItem::Known(Some(t_upper)),
+                RemoteLikeItem::Add(yt_newer.clone()),
+                RemoteLikeItem::Add(yt_older.clone()),
+                RemoteLikeItem::Known(Some(t_lower)),
+            ],
+            &empty_songs,
+            &[],
+            500,
+            false,
+        )
+        .unwrap();
+
+        let id_newer = lib.track_by_remote(&yt_newer.id).unwrap().unwrap();
+        let id_older = lib.track_by_remote(&yt_older.id).unwrap().unwrap();
+        let order: Vec<TrackId> = lib.liked_tracks(0, 10).unwrap().into_iter().map(|t| t.id).collect();
+        assert_eq!(order, vec![t_upper, id_newer, id_older, t_lower]);
+    }
+
+    // 2. Adjacent 1 ms gap (`upper = 100, lower = 99`, 2 new tracks both get
+    // `99`): still preserves `[t_upper, id_newer, id_older, t_lower]`.
+    {
+        let lib = lib();
+        let t_upper = lib
+            .upsert_track(&Track::new("Adj Upper", ArtistCredit::single("Anchor", None)))
+            .unwrap()
+            .id;
+        let t_lower = lib
+            .upsert_track(&Track::new("Adj Lower", ArtistCredit::single("Anchor", None)))
+            .unwrap()
+            .id;
+        lib.like_at(t_upper, 100).unwrap();
+        lib.like_at(t_lower, 99).unwrap();
+
+        let yt_newer = mk("yt-adj-newer", "Adj Newer");
+        let yt_older = mk("yt-adj-older", "Adj Older");
+        lib.take_remote_likes_sync(
+            &[
+                RemoteLikeItem::Known(Some(t_upper)),
+                RemoteLikeItem::Add(yt_newer.clone()),
+                RemoteLikeItem::Add(yt_older.clone()),
+                RemoteLikeItem::Known(Some(t_lower)),
+            ],
+            &empty_songs,
+            &[],
+            500,
+            false,
+        )
+        .unwrap();
+
+        let id_newer = lib.track_by_remote(&yt_newer.id).unwrap().unwrap();
+        let id_older = lib.track_by_remote(&yt_older.id).unwrap().unwrap();
+        let order: Vec<TrackId> = lib.liked_tracks(0, 10).unwrap().into_iter().map(|t| t.id).collect();
+        assert_eq!(order, vec![t_upper, id_newer, id_older, t_lower]);
+    }
+}

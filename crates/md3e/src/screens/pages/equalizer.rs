@@ -169,18 +169,65 @@ fn field(ui: &mut Ui, on: &mut bool, gains: &mut [f32; EQ_BANDS]) {
     // The handles first: what is drawn follows this frame's drag.
     let mut held: Option<usize> = None;
     let mut hovered: Option<usize> = None;
+    let touch = phone || crate::is_touch_mode(&ctx);
+    if touch {
+        let (pressed, down, origin, pos) = ctx.input(|i| {
+            let p = &i.pointer;
+            (p.primary_pressed(), p.primary_down(), p.press_origin(), p.interact_pos().or(p.latest_pos()))
+        });
+        let key = id.with("scrub");
+        let hit = rect.with_max_y(rect.top() + field_h).expand2(vec2(10.0, 0.0));
+        let previous = if pressed {
+            origin.or(pos).filter(|&p| {
+                ui.is_enabled() && ui.clip_rect().intersect(hit).contains(p)
+                    && !crate::is_scroll_blocked(&ctx) && !crate::is_pointer_occluded(&ctx, p)
+                    && ctx.layer_id_at(p).is_none_or(|layer| layer == ui.layer_id())
+            })
+        } else {
+            ctx.data(|d| d.get_temp::<Pos2>(key))
+        };
+        if let Some(last) = previous {
+            let p = pos.unwrap_or(last);
+            let nearest = |x: f32| {
+                let f = ((x - left) / (right - left).max(1.0)).clamp(0.0, 1.0);
+                (f * (EQ_BANDS - 1) as f32).round() as usize
+            };
+            let (from, band) = (nearest(last.x), nearest(p.x));
+            // A fast stroke can cross several rails between input frames.
+            for i in from.min(band)..=from.max(band) {
+                if i == band {
+                    gains[i] = y_db(top, bottom, p.y);
+                } else if i != from || pressed {
+                    let t = ((band_x(left, right, i as f32) - last.x) / (p.x - last.x)).clamp(0.0, 1.0);
+                    gains[i] = y_db(top, bottom, last.y + (p.y - last.y) * t);
+                }
+            }
+            *on = true;
+            crate::set_control_drag(&ctx);
+            if down {
+                held = Some(band);
+                ctx.data_mut(|d| d.insert_temp(key, p));
+            }
+        }
+        if !down || previous.is_none() {
+            ctx.data_mut(|d| d.remove::<Pos2>(key));
+        }
+    }
     for band in 0..EQ_BANDS {
         let x = band_x(left, right, band as f32);
         let grip = Rect::from_min_max(pos2(x - column * 0.5, rect.top()), pos2(x + column * 0.5, rect.top() + field_h));
         let r = ui.interact(grip, ui.id().with(("eq-band", band)), Sense::click_and_drag());
         if r.double_clicked() {
             gains[band] = 0.0;
-        } else if (r.dragged() || r.is_pointer_button_down_on())
+        } else if !touch && (r.dragged() || r.is_pointer_button_down_on() || r.clicked())
             && let Some(p) = r.interact_pointer_pos()
         {
             gains[band] = y_db(top, bottom, p.y);
             *on = true;
-            held = Some(band);
+            if r.dragged() || r.is_pointer_button_down_on() {
+                crate::set_control_drag(&ctx);
+                held = Some(band);
+            }
         }
         if !crate::suppress_hover(&ctx) && r.hovered() {
             hovered = Some(band);
@@ -249,7 +296,17 @@ fn field(ui: &mut Ui, on: &mut bool, gains: &mut [f32; EQ_BANDS]) {
             label_font,
             s.on_surface_variant,
         );
-        if is_held {
+        if is_held && phone {
+            let layer = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, id.with("db")));
+            let label = layer.layout_no_wrap(db_text(gains[band]), TypeRole::LabelMedium.font_id(), s.inverse_on_surface);
+            let size = label.size() + vec2(24.0, 12.0);
+            let bounds = ctx.content_rect().shrink(8.0);
+            let cx = x.clamp(bounds.left() + size.x * 0.5, (bounds.right() - size.x * 0.5).max(bounds.left() + size.x * 0.5));
+            let cy = if at.y - 40.0 - size.y * 0.5 < bounds.top() { at.y + 32.0 } else { at.y - 40.0 };
+            let pill = Rect::from_center_size(pos2(cx, cy), size);
+            paint::container(&layer, pill, Radii::all(shape::FULL), s.inverse_surface, Stroke::NONE);
+            layer.galley(pill.center() - label.size() * 0.5, label, s.inverse_on_surface);
+        } else if is_held {
             // Above the handle, or under it at the top of the field.
             let (anchor, y) = if at.y - 16.0 - 16.0 < rect.top() {
                 (Align2::CENTER_TOP, at.y + 18.0)
@@ -264,6 +321,31 @@ fn field(ui: &mut Ui, on: &mut bool, gains: &mut [f32; EQ_BANDS]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_touch_owns_vertical_motion_and_draws_through_skipped_bands() {
+        use crate::touch_test::{button, context, frame};
+        use egui::Event::PointerMoved;
+
+        let ctx = context();
+        let mut on = false;
+        let mut gains = [0.0; EQ_BANDS];
+        let mut step = |events| frame(&ctx, events, |ui| {
+            field(ui, &mut on, &mut gains);
+            (on, gains, crate::is_control_drag(ui.ctx()))
+        });
+        step(vec![]);
+        let start = pos2(12.0, 54.0);
+        let (on, tap, _) = step([button(start, true), button(start, false)].concat());
+        assert!(on && tap[0] > 0.0);
+        step(button(pos2(12.0, 112.0), true));
+        let (_, vertical, claimed) = step(vec![PointerMoved(pos2(12.0, 170.0))]);
+        assert!(claimed && vertical[0] < 0.0 && vertical[1] == 0.0);
+        let end = pos2(380.0, 180.0);
+        let (_, curve, claimed) = step(vec![PointerMoved(end)]);
+        assert!(claimed && curve.iter().all(|db| *db < 0.0));
+        assert_eq!(step(button(end, false)).1, curve);
+    }
 
     #[test]
     fn a_point_sits_where_its_gain_is_and_reads_back() {

@@ -412,10 +412,11 @@ pub const TAB_LOOK: usize = 2;
 pub const TAB_SERVICES: usize = 3;
 pub const TAB_DOWNLOADS: usize = 4;
 pub const TAB_NET: usize = 5;
-pub const TAB_SYSTEM: usize = 6;
+pub const TAB_STORAGE: usize = 6;
+pub const TAB_SYSTEM: usize = 7;
 /// Labels of the tab switch, in [`SettingId::tab`] order. In Russian on
 /// purpose: sweep configs match the tabs by these names.
-pub const TABS: [&str; 7] = ["Музыка", "Текст", "Вид", "Сервисы", "Загрузки", "Mesh-сеть", "Система"];
+pub const TABS: [&str; 8] = ["Музыка", "Текст", "Вид", "Сервисы", "Загрузки", "Mesh-сеть", "Хранилище", "Система"];
 
 /// The tabs beside which the live stage stands (the lyrics and the looks).
 pub fn stage_tab(tab: usize) -> bool {

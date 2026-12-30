@@ -938,6 +938,7 @@ fn bench_concurrent_120hz(cfg: &Config) -> (MicroBenchResult, MicroBenchResult) 
             log_dir: None,
             data_dir: Some(dir.path().join("data")),
             cache_dir: Some(dir.path().join("cache")),
+            ..RuntimeOptions::default()
         },
     );
 

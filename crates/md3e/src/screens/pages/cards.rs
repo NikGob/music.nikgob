@@ -104,7 +104,7 @@ fn play_button(playing: bool, size: Size, tip: &str, salt: impl egui::AsId) -> I
 fn feedback(ui: &Ui, id: Id, resp: &Response, depth: f32) -> (f32, f32, bool) {
     let theme = Theme::get(ui.ctx());
     let suppress = crate::suppress_hover(ui.ctx());
-    let pressed = resp.is_pointer_button_down_on();
+    let pressed = resp.is_pointer_button_down_on() && crate::drag_axis(ui.ctx()) == crate::DragAxis::Undecided;
     let squish = anim::f32(ui.ctx(), id.with("squish"), if pressed { depth } else { 1.0 }, theme.motion.fast_spatial);
     let hover = !suppress && (resp.contains_pointer() || resp.has_focus());
     let target = if pressed {
@@ -586,6 +586,9 @@ pub fn mix(
     let g = text(ui, &line, role, s.on_surface_variant, text_w, 1);
     ui.painter().galley(pos2(cell.left(), name_rect.bottom()), g, s.on_surface_variant);
 
+    if crate::is_card_click_suppressed(ui.ctx()) {
+        return None;
+    }
     let items = mix_items(l, can_blend, !opens_list, false);
     let wave = click == MixClick::Wave;
     let mut picked = mix_menu(id.with("ctx"), l, &items).context_menu(&resp);
@@ -828,7 +831,7 @@ pub fn wave(ui: &mut Ui, cell: Rect, playing: bool, ours: bool, status: Status, 
     };
     let name = text(ui, i18n::home_recs().my_wave, TypeRole::TitleMedium.style(), name_c, cell.width(), 1);
     ui.painter().galley(pos2(cell.left(), art.bottom() + 8.0), name, name_c);
-    if play || resp.clicked() {
+    if !crate::is_card_click_suppressed(ui.ctx()) && (play || resp.clicked()) {
         out.push(if playing && status_active(status) {
             Command::Pause
         } else if ours {
@@ -1259,6 +1262,9 @@ pub fn liked_playlist(
     let line = text(ui, &count, TypeRole::BodyMedium.style(), s.on_surface_variant, cell.width(), 1);
     ui.painter().galley(pos2(cell.left(), art.bottom() + 8.0 + TITLE_LINE), line, s.on_surface_variant);
     // ⋮ and the right click: what a playlist's card offers.
+    if crate::is_card_click_suppressed(ui.ctx()) {
+        return None;
+    }
     let rows = || super::widgets::playlist_rows_download(super::widgets::PlaylistMenuOf::default(), p.track_count > 0);
     let (menu, acts) = super::widgets::menu_of(id.with("ctx"), rows());
     let mut picked = menu.context_menu(&resp).and_then(|i| acts.get(i).copied());
@@ -1345,6 +1351,9 @@ pub fn user_playlist(
     }
     let line = text(ui, &sub, TypeRole::BodyMedium.style(), s.on_surface_variant, cell.width(), 1);
     ui.painter().galley(pos2(cell.left(), art.bottom() + 8.0 + TITLE_LINE), line, s.on_surface_variant);
+    if crate::is_card_click_suppressed(ui.ctx()) {
+        return None;
+    }
     let rows = || super::widgets::playlist_rows_download(super::widgets::PlaylistMenuOf::default(), p.track_count > 0);
     let (menu, acts) = super::widgets::menu_of(id.with("ctx"), rows());
     let mut picked = menu.context_menu(&resp).and_then(|i| acts.get(i).copied());
@@ -1598,6 +1607,9 @@ pub fn song_row_linked(
             like = ui.put(slot, b).clicked();
         }
     });
+    if crate::is_card_click_suppressed(ui.ctx()) {
+        return RowOutput { clicked: false, liked: false, link: None, response: resp };
+    }
     let cover_play = resp.clicked()
         && !resp.double_clicked()
         && resp.interact_pointer_pos().is_some_and(|p| cover_rect.contains(p));
@@ -1696,6 +1708,9 @@ pub fn of_day(ui: &mut Ui, cell: Rect, m: &MixCard, photo: Option<&str>, i: usiz
         clicked
     });
     keep_more_open(ui.ctx(), id, more.as_ref());
+    if crate::is_card_click_suppressed(ui.ctx()) {
+        return;
+    }
     let mut picked = None;
     if let Some(b) = &more {
         picked = of_day_menu(id.with("more-menu")).align_right(true).attach(b);
@@ -1807,6 +1822,9 @@ pub fn album(ui: &mut Ui, cell: Rect, title: &str, artist: &str, tail: &str, cov
         ui.painter().galley(pos2(cell.left() + aw, y), tg, s.on_surface_variant);
     }
     let more_clicked = more.as_ref().is_some_and(Response::clicked);
+    if crate::is_card_click_suppressed(ui.ctx()) {
+        return AlbumOutput { clicked: false, play: false, response: resp, more: None };
+    }
     AlbumOutput { clicked: resp.clicked() && !play && !more_clicked, play, response: resp, more }
 }
 
@@ -1859,7 +1877,8 @@ pub fn artist(
         let ax = (cell.center().x - a.size().x * 0.5).max(cell.left());
         ui.painter().galley(pos2(ax, art.bottom() + 8.0 + th), a, s.on_surface_variant);
     }
-    ArtistOutput { clicked: resp.clicked() && !play, play }
+    let enabled = !crate::is_card_click_suppressed(ui.ctx());
+    ArtistOutput { clicked: enabled && resp.clicked() && !play, play: enabled && play }
 }
 
 /// Shuffles `items` in place (a xorshift seeded by the clock: a menu's

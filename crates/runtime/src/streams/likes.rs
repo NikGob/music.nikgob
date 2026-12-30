@@ -42,7 +42,8 @@ use nikgob_core::i18n::activity::{fmt_first_likes_in, fmt_like_failed_in};
 use nikgob_core::i18n::{activity_in, common_in};
 use nikgob_core::model::{TrackId, WishlistOrigin};
 use nikgob_core::streaming::{LikedHead, RemoteId, Service, StreamError, StreamTrack};
-use nikgob_library::RemoteLike;
+use nikgob_library::{RemoteLike, RemoteLikeItem};
+use sha2::{Digest, Sha256};
 
 use super::Msg;
 use crate::Worker;
@@ -50,6 +51,45 @@ use crate::Worker;
 /// Library meta key: when the whole liked list of a service was last read.
 fn full_key(service: Service) -> String {
     format!("likes_full.{service}")
+}
+
+/// Library cache key: signature of a suspicious mass drop waiting for a second
+/// consecutive confirmation before unliking tracks.
+fn drop_guard_key(service: Service) -> String {
+    format!("likes_drop_guard.{service}")
+}
+
+/// How long a drop-guard confirmation stays valid (48 hours).
+const DROP_GUARD_TTL_MS: i64 = 48 * 3600 * 1000;
+
+/// Stable digest of a suspicious mass drop (`liked_len`, `raw_gone.len()`, and
+/// the SHA-256 of the sorted missing remote IDs) so two distinct truncated
+/// responses with equal counts never confirm each other.
+fn drop_signature(liked_len: usize, raw_gone: &[RemoteLike]) -> String {
+    let mut ids: Vec<&str> = raw_gone.iter().map(|k| k.remote.id.as_str()).collect();
+    ids.sort_unstable();
+    let mut h = Sha256::new();
+    h.update((liked_len as u64).to_le_bytes());
+    h.update((ids.len() as u64).to_le_bytes());
+    for id in ids {
+        h.update(id.as_bytes());
+        h.update([0u8]);
+    }
+    let digest = h.finalize();
+    let mut hex = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(hex, "{b:02x}");
+    }
+    format!("{liked_len}:{}:{hex}", raw_gone.len())
+}
+
+/// Whether a non-partial full pull lost suspiciously many previously known
+/// likes at once (e.g. an empty YouTube shelf response or truncated pagination):
+/// * an empty response when at least 5 likes were previously known, or
+/// * more than half of at least 20 previously known likes vanished in one pull.
+pub(crate) fn is_suspicious_mass_drop(known_len: usize, liked_len: usize, gone_len: usize) -> bool {
+    (known_len >= 5 && liked_len == 0) || (known_len >= 20 && gone_len.saturating_mul(2) > known_len)
 }
 
 /// Likes and unlikes waiting to be sent, per service.
@@ -309,6 +349,20 @@ impl Worker {
         };
         self.streaming.likes.entry(service).or_default().limited = 0;
         if head.complete {
+            // Guard against a truncated page falsely marked complete (e.g. a
+            // missed YouTube continuation token while the header still reports
+            // more tracks): ingest any new top tracks as partial without
+            // unliking the rest of the list.
+            if head.total.is_some_and(|total| (total as usize) > head.tracks.len()) {
+                log::warn!(
+                    "{service}: liked_head marked complete with {} tracks but header reports {}; treating as partial",
+                    head.tracks.len(),
+                    head.total.unwrap_or_default()
+                );
+                self.streaming.likes.entry(service).or_default().pulling = false;
+                self.take_likes(service, head.tracks, true);
+                return;
+            }
             self.likes_pulled(service, Ok(head.tracks));
             return;
         }
@@ -327,8 +381,12 @@ impl Worker {
                 self.streaming.likes.entry(service).or_default().pulling = false;
             }
             HeadVerdict::New(new) => {
+                log::debug!("{service}: {} new likes at top of head", new.len());
                 self.streaming.likes.entry(service).or_default().pulling = false;
-                self.take_likes(service, new, true);
+                // Pass the full head page (including known tracks below the new
+                // ones) so `apply_remote_likes_with` retains full positional
+                // anchors while treating the pull as partial.
+                self.take_likes(service, head.tracks, true);
             }
             HeadVerdict::Full => {
                 log::debug!("{service}: likes changed beyond their first page: reading them all");
@@ -450,7 +508,10 @@ impl Worker {
     ) -> usize {
         let first = !self.lib.likes_pulled(service).unwrap_or(true);
         let known = self.lib.remote_likes(service).unwrap_or_default();
-        let known_ids: HashSet<&str> = known.iter().map(|k| k.remote.id.as_str()).collect();
+        let known_by_id: HashMap<&str, TrackId> = known
+            .iter()
+            .map(|k| (k.remote.id.as_str(), k.track_id))
+            .collect();
         // Unliked here: no news while the service still lists them.
         let held = self.lib.remote_unlikes(service).unwrap_or_default();
         let now = nikgob_library::now_ms();
@@ -459,21 +520,33 @@ impl Worker {
         } else {
             WishlistOrigin::Sync
         };
-        // Oldest first, so "Любимые" keeps the service's order (newest on top).
-        let mut seen = HashSet::new();
+        // Deduplicate newest-first while preserving every known/held entry as
+        // a chronological anchor for any unknown track appearing below it.
         // A like change sent from here a moment ago wins over a list that
         // does not show it yet (see `replace`): an id unliked here is no
         // news, an id liked here is not gone.
         let echo = &self.streaming.replace;
-        let adds: Vec<StreamTrack> = liked
-            .iter()
-            .rev()
-            .filter(|t| !known_ids.contains(t.id.id.as_str()) && seen.insert(t.id.id.as_str()))
-            .filter(|t| echo.echo(&t.id) != Some(false) && !held.contains_key(t.id.id.as_str()))
-            .cloned()
-            .collect();
+        let mut seen = HashSet::new();
+        let mut items: Vec<RemoteLikeItem> = Vec::with_capacity(liked.len());
+        let mut add_count = 0usize;
+        let mut has_known_anchor = false;
+        for t in liked {
+            if !seen.insert(t.id.id.as_str()) {
+                continue;
+            }
+            if let Some(&track_id) = known_by_id.get(t.id.id.as_str()) {
+                has_known_anchor = true;
+                items.push(RemoteLikeItem::Known(Some(track_id)));
+            } else if held.contains_key(t.id.id.as_str()) || echo.echo(&t.id) == Some(false) {
+                has_known_anchor = true;
+                items.push(RemoteLikeItem::Known(None));
+            } else {
+                add_count += 1;
+                items.push(RemoteLikeItem::Add(t.clone()));
+            }
+        }
         // Gone from the service: the like goes only if it came from there.
-        let gone: Vec<RemoteLike> = if partial {
+        let raw_gone: Vec<RemoteLike> = if partial {
             Vec::new()
         } else {
             let there: HashSet<&str> = liked.iter().map(|t| t.id.id.as_str()).collect();
@@ -483,18 +556,58 @@ impl Worker {
                 .cloned()
                 .collect()
         };
-        if !partial {
+        // Guard against transient empty shelves or truncated pagination wiping
+        // known likes (which would then re-import on the next pull at `now`):
+        // require two consecutive matching observations before applying a mass drop.
+        let guard_key = drop_guard_key(service);
+        let (gone, treat_partial) =
+            if !partial && !first && is_suspicious_mass_drop(known.len(), liked.len(), raw_gone.len()) {
+                let sig = drop_signature(liked.len(), &raw_gone);
+                let confirmed = self
+                    .lib
+                    .cache_get(&guard_key)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|(at, prev)| prev == sig && now.saturating_sub(at) <= DROP_GUARD_TTL_MS);
+                if confirmed {
+                    let _ = self.lib.cache_drop(&guard_key);
+                    (raw_gone, false)
+                } else {
+                    log::warn!(
+                        "{service}: suspicious liked list drop ({} known -> {} returned, {} missing); deferring unlikes until confirmed",
+                        known.len(),
+                        liked.len(),
+                        raw_gone.len()
+                    );
+                    let _ = self.lib.cache_put(&guard_key, now, &sig);
+                    (Vec::new(), true)
+                }
+            } else {
+                if !partial && !first && self.lib.cache_get(&guard_key).ok().flatten().is_some() {
+                    let _ = self.lib.cache_drop(&guard_key);
+                }
+                (raw_gone, partial)
+            };
+        // If a non-first pull has zero overlap with a substantial known list
+        // and brings many unseen tracks at once (e.g. account switch or list
+        // replacement), keep them historical rather than flooding the top.
+        let zero_overlap_bulk = !first && known.len() >= 10 && !has_known_anchor && add_count >= 10;
+        let historical = first || zero_overlap_bulk;
+        if !treat_partial {
             self.settle_unlikes(service, liked, &held, now);
         }
-        let (new, unliked) = if adds.is_empty() && gone.is_empty() {
+        let (new, unliked) = if add_count == 0 && gone.is_empty() {
             (Vec::new(), Vec::new())
         } else {
             self.log_err(
                 activity_in(self.locale()).likes_err,
-                self.lib.take_remote_likes_ordered(&adds, songs, &gone, now, first),
+                self.lib.take_remote_likes_sync(&items, songs, &gone, now, historical),
             )
             .unwrap_or_default()
         };
+        if !treat_partial {
+            let _ = self.lib.sweep_overridden_remote_gone(service);
+        }
         if !import {
             self.wish_for_likes(&new, origin);
         }
@@ -850,5 +963,543 @@ mod tests {
         assert!(q.push(a.clone(), true));
         assert!(!q.has_unarmed(Service::Youtube), "armed now");
         assert_eq!(q.take(Service::Youtube), vec![(b, true), (a, true)]);
+    }
+
+    fn yt_worker() -> (Worker, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let yt = std::sync::Arc::new(nikgob_core::streaming::FakeService::youtube());
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        let prefs = nikgob_view::Prefs {
+            like_downloads: false,
+            ..nikgob_view::Prefs::default()
+        };
+        let worker = Worker::new(
+            crate::RuntimeConfig {
+                library: nikgob_library::Library::open_in_memory().unwrap(),
+                streams: vec![yt as std::sync::Arc<dyn nikgob_core::streaming::StreamService>],
+                library_dir: dir.path().to_path_buf(),
+                prefs,
+                prefs_path: None,
+                settings_path: None,
+                import: None,
+            },
+            Box::new(crate::NullPlayback),
+            std::sync::Arc::new(parking_lot::RwLock::new(nikgob_view::ViewState::default())),
+            std::sync::Arc::new(|| {}),
+            tx,
+        );
+        (worker, dir)
+    }
+
+    fn yt_track(id: &str, title: &str) -> StreamTrack {
+        let mut s = StreamTrack::new(RemoteId::new(Service::Youtube, id), title);
+        s.artists = vec![nikgob_core::streaming::ArtistRef::new(None, format!("Artist {id}"))];
+        s.album = Some(nikgob_core::streaming::AlbumRef::new(None, format!("Album {id}")));
+        s.duration_ms = Some(200_000);
+        s
+    }
+
+    fn liked_ids(worker: &Worker) -> Vec<TrackId> {
+        worker
+            .lib
+            .liked_tracks(0, 100)
+            .unwrap()
+            .into_iter()
+            .map(|r| r.id)
+            .collect()
+    }
+
+    #[test]
+    fn initial_youtube_pull_keeps_newest_first_order_below_local_likes_and_is_idempotent() {
+        let (mut worker, _dir) = yt_worker();
+        let local_old = worker
+            .lib
+            .upsert_track(&nikgob_core::model::Track::new(
+                "Local Old",
+                nikgob_core::model::ArtistCredit::single("Local Band", None),
+            ))
+            .unwrap()
+            .id;
+        let local_recent = worker
+            .lib
+            .upsert_track(&nikgob_core::model::Track::new(
+                "Local Recent",
+                nikgob_core::model::ArtistCredit::single("Local Band", None),
+            ))
+            .unwrap()
+            .id;
+        worker.lib.like_at(local_old, 10_000_000).unwrap();
+        worker.lib.like_at(local_recent, 10_010_000).unwrap();
+
+        let yt1 = yt_track("yt-1", "Newest YT");
+        let yt2 = yt_track("yt-2", "Middle YT");
+        let yt3 = yt_track("yt-3", "Oldest YT");
+        let list = vec![yt1.clone(), yt2.clone(), yt3.clone()];
+
+        assert_eq!(worker.apply_remote_likes(Service::Youtube, &list, false, false), 3);
+        let t1 = worker.lib.track_by_remote(&yt1.id).unwrap().unwrap();
+        let t2 = worker.lib.track_by_remote(&yt2.id).unwrap().unwrap();
+        let t3 = worker.lib.track_by_remote(&yt3.id).unwrap().unwrap();
+        assert_eq!(
+            liked_ids(&worker),
+            vec![local_recent, local_old, t1, t2, t3],
+            "initial YouTube pull must stay below local likes in newest-first order"
+        );
+
+        // Repeated full pulls must never change ordering or bump YouTube tracks.
+        for _ in 0..3 {
+            assert_eq!(worker.apply_remote_likes(Service::Youtube, &list, false, false), 0);
+            assert_eq!(liked_ids(&worker), vec![local_recent, local_old, t1, t2, t3]);
+        }
+    }
+
+    #[test]
+    fn youtube_reappeared_or_paginated_tracks_stay_below_while_new_top_like_lands_first() {
+        let (mut worker, _dir) = yt_worker();
+        let yt1 = yt_track("yt-1", "YT One");
+        let yt2 = yt_track("yt-2", "YT Two");
+        let yt3 = yt_track("yt-3", "YT Three");
+        worker.apply_remote_likes(Service::Youtube, &[yt1.clone(), yt2.clone(), yt3.clone()], false, false);
+        let t1 = worker.lib.track_by_remote(&yt1.id).unwrap().unwrap();
+        let t2 = worker.lib.track_by_remote(&yt2.id).unwrap().unwrap();
+        let t3 = worker.lib.track_by_remote(&yt3.id).unwrap().unwrap();
+
+        // User likes a local song AFTER the YouTube pull -> sits at #1.
+        let local_today = worker
+            .lib
+            .upsert_track(&nikgob_core::model::Track::new(
+                "Local Today",
+                nikgob_core::model::ArtistCredit::single("Today Band", None),
+            ))
+            .unwrap()
+            .id;
+        worker.lib.like(local_today).unwrap();
+        assert_eq!(liked_ids(&worker), vec![local_today, t1, t2, t3]);
+
+        // Later YouTube pull brings a reappeared old track between yt1 and yt2
+        // AND a paginated older track below yt3: neither may jump above local_today!
+        let yt_mid = yt_track("yt-1b", "YT Reappeared");
+        let yt_tail = yt_track("yt-4", "YT Page 2");
+        let shifted = vec![yt1.clone(), yt_mid.clone(), yt2.clone(), yt3.clone(), yt_tail.clone()];
+        assert_eq!(worker.apply_remote_likes(Service::Youtube, &shifted, false, false), 2);
+        let t_mid = worker.lib.track_by_remote(&yt_mid.id).unwrap().unwrap();
+        let t_tail = worker.lib.track_by_remote(&yt_tail.id).unwrap().unwrap();
+        assert_eq!(
+            liked_ids(&worker),
+            vec![local_today, t1, t_mid, t2, t3, t_tail],
+            "reappeared and backfilled YouTube likes must never jump above newer likes"
+        );
+
+        // Genuinely liking a brand-new song on YouTube Music puts ONLY that song at #1.
+        let yt_fresh = yt_track("yt-fresh", "YT Fresh Like");
+        let with_fresh = vec![
+            yt_fresh.clone(),
+            yt1,
+            yt_mid,
+            yt2,
+            yt3,
+            yt_tail,
+        ];
+        assert_eq!(worker.apply_remote_likes(Service::Youtube, &with_fresh, false, false), 1);
+        let t_fresh = worker.lib.track_by_remote(&yt_fresh.id).unwrap().unwrap();
+        assert_eq!(
+            liked_ids(&worker),
+            vec![t_fresh, local_today, t1, t_mid, t2, t3, t_tail],
+            "genuinely new YouTube like at index 0 must land at the top"
+        );
+    }
+
+    #[test]
+    fn empty_or_truncated_youtube_pull_never_wipes_or_bumps_likes() {
+        assert!(!is_suspicious_mass_drop(4, 3, 1));
+        assert!(!is_suspicious_mass_drop(4, 0, 4));
+        assert!(is_suspicious_mass_drop(5, 0, 5));
+        assert!(is_suspicious_mass_drop(25, 5, 20));
+        assert!(!is_suspicious_mass_drop(20, 10, 10));
+
+        let (mut worker, _dir) = yt_worker();
+        let all_yt: Vec<StreamTrack> = (0..25)
+            .map(|i| yt_track(&format!("yt-{i:02}"), &format!("YT Song {i:02}")))
+            .collect();
+        assert_eq!(worker.apply_remote_likes(Service::Youtube, &all_yt, false, false), 25);
+
+        let local_today = worker
+            .lib
+            .upsert_track(&nikgob_core::model::Track::new(
+                "Local Top",
+                nikgob_core::model::ArtistCredit::single("Local Act", None),
+            ))
+            .unwrap()
+            .id;
+        worker.lib.like(local_today).unwrap();
+        let expected = liked_ids(&worker);
+        assert_eq!(expected[0], local_today);
+
+        // 1. Transient empty-shelf glitch: must NOT wipe the 25 likes.
+        assert_eq!(worker.apply_remote_likes(Service::Youtube, &[], false, false), 0);
+        assert_eq!(liked_ids(&worker), expected);
+        assert_eq!(worker.lib.remote_likes(Service::Youtube).unwrap().len(), 25);
+
+        // 2. Truncated full pull returning only 5 of 25 likes: must NOT unlink the other 20.
+        assert_eq!(worker.apply_remote_likes(Service::Youtube, &all_yt[..5], false, false), 0);
+        assert_eq!(liked_ids(&worker), expected);
+        assert_eq!(worker.lib.remote_likes(Service::Youtube).unwrap().len(), 25);
+
+        // 3. `likes_head` falsely marked complete while `total` reports more tracks:
+        // must treat as partial and leave all 25 likes untouched.
+        worker.likes_head(
+            Service::Youtube,
+            Ok(LikedHead {
+                tracks: all_yt[..5].to_vec(),
+                total: Some(25),
+                complete: true,
+            }),
+        );
+        assert_eq!(liked_ids(&worker), expected);
+
+        // 4. Subsequent normal full pull: zero churn, `local_today` stays #1.
+        assert_eq!(worker.apply_remote_likes(Service::Youtube, &all_yt, false, false), 0);
+        assert_eq!(liked_ids(&worker), expected);
+    }
+
+    #[test]
+    fn distinct_equal_size_truncated_pulls_do_not_confirm_mass_drop() {
+        let (mut worker, _dir) = yt_worker();
+        let all_yt: Vec<StreamTrack> = (0..25)
+            .map(|i| yt_track(&format!("yt-{i:02}"), &format!("YT Song {i:02}")))
+            .collect();
+        assert_eq!(worker.apply_remote_likes(Service::Youtube, &all_yt, false, false), 25);
+
+        let local_today = worker
+            .lib
+            .upsert_track(&nikgob_core::model::Track::new(
+                "Local Top",
+                nikgob_core::model::ArtistCredit::single("Local Act", None),
+            ))
+            .unwrap()
+            .id;
+        worker.lib.like(local_today).unwrap();
+        let expected = liked_ids(&worker);
+
+        // Two distinct truncated subsets of identical size (5 returned, 20 missing):
+        // their missing ID sets differ, so the second pull must NOT confirm the first.
+        assert_eq!(worker.apply_remote_likes(Service::Youtube, &all_yt[..5], false, false), 0);
+        assert_eq!(worker.apply_remote_likes(Service::Youtube, &all_yt[5..10], false, false), 0);
+        assert_eq!(liked_ids(&worker), expected);
+        assert_eq!(worker.lib.remote_likes(Service::Youtube).unwrap().len(), 25);
+
+        // Repeating the exact same drop set a second consecutive time confirms it.
+        assert_eq!(worker.apply_remote_likes(Service::Youtube, &all_yt[5..10], false, false), 0);
+        assert_eq!(worker.lib.remote_likes(Service::Youtube).unwrap().len(), 5);
+        assert_eq!(liked_ids(&worker).len(), 6);
+        assert_eq!(liked_ids(&worker)[0], local_today);
+    }
+
+    #[test]
+    fn overridden_remote_gone_clears_after_remote_unlike_settles_and_allows_relike() {
+        // 1. Pure `remote_unlike` settlement path (`gone` is empty when A disappears):
+        // transient `gone` -> explicit local unlike + `push_like(false)` (`held`
+        // recorded) -> full pull confirms A absent (`settle_unlikes` + sweep clears
+        // `Overridden`) -> genuine remote re-like of A succeeds!
+        {
+            let (mut worker, _dir) = yt_worker();
+            let yt_a = yt_track("yt-settle-a", "Settle A");
+            let yt_other = yt_track("yt-settle-other", "Settle Other");
+            assert_eq!(
+                worker.apply_remote_likes(Service::Youtube, &[yt_a.clone(), yt_other.clone()], false, false),
+                2
+            );
+            let tid = worker.lib.track_by_remote(&yt_a.id).unwrap().unwrap();
+            let other_id = worker.lib.track_by_remote(&yt_other.id).unwrap().unwrap();
+
+            // Transient omission removes A (`remote_gone` recorded, `remote_like(A)` gone).
+            assert_eq!(worker.apply_remote_likes(Service::Youtube, &[yt_other.clone()], false, false), 0);
+            assert!(!worker.lib.is_liked(tid).unwrap());
+
+            // Explicit local unlike + push_like(false) overrides `remote_gone` and records `held`.
+            worker.lib.unlike(tid).unwrap();
+            worker.push_like(tid, false);
+            assert!(worker.lib.remote_unlikes(Service::Youtube).unwrap().contains_key("yt-settle-a"));
+            assert!(worker.lib.remote_likes_of(tid).unwrap().is_empty());
+
+            // While A is still listed on the service, `held` suppresses A and keeps `remote_gone`.
+            assert_eq!(
+                worker.apply_remote_likes(Service::Youtube, &[yt_a.clone(), yt_other.clone()], false, false),
+                0
+            );
+            assert!(!worker.lib.is_liked(tid).unwrap());
+            assert!(worker.lib.remote_unlikes(Service::Youtube).unwrap().contains_key("yt-settle-a"));
+
+            // Full pull confirms A is absent (`gone` is empty; `settle_unlikes` drops `held`
+            // and `sweep_overridden_remote_gone` clears the stale `Overridden` marker).
+            assert_eq!(worker.apply_remote_likes(Service::Youtube, &[yt_other.clone()], false, false), 0);
+            assert!(worker.lib.remote_unlikes(Service::Youtube).unwrap().is_empty());
+            assert!(!worker.lib.is_liked(tid).unwrap());
+
+            // Genuine re-like of A on YouTube Music now lands at the top!
+            assert_eq!(
+                worker.apply_remote_likes(Service::Youtube, &[yt_a, yt_other], false, false),
+                1
+            );
+            assert!(worker.lib.is_liked(tid).unwrap());
+            assert_eq!(liked_ids(&worker), vec![tid, other_id]);
+        }
+
+        // 2. While A is STILL held in `remote_unlike`, an alternate ID B for the
+        // same track returning ahead of A MUST NOT resurrect; once both A and B
+        // are confirmed absent, genuine re-like succeeds.
+        {
+            let (mut worker, _dir) = yt_worker();
+            let mut yt_a = yt_track("yt-held-a", "Held Dual");
+            yt_a.isrc = Some("USHLD2600001".into());
+            let mut yt_b = yt_track("yt-held-b", "Held Dual");
+            yt_b.artists = yt_a.artists.clone();
+            yt_b.album = yt_a.album.clone();
+            yt_b.isrc = yt_a.isrc.clone();
+            let yt_other = yt_track("yt-held-other", "Held Other");
+
+            assert_eq!(
+                worker.apply_remote_likes(Service::Youtube, &[yt_a.clone(), yt_other.clone()], false, false),
+                2
+            );
+            let tid = worker.lib.track_by_remote(&yt_a.id).unwrap().unwrap();
+
+            assert_eq!(worker.apply_remote_likes(Service::Youtube, &[yt_other.clone()], false, false), 0);
+            worker.lib.unlike(tid).unwrap();
+            worker.push_like(tid, false);
+
+            // Pull 1: A is still listed (`held` stays, `remote_gone` must stay intact).
+            assert_eq!(
+                worker.apply_remote_likes(Service::Youtube, &[yt_a.clone(), yt_other.clone()], false, false),
+                0
+            );
+            assert!(!worker.lib.is_liked(tid).unwrap());
+
+            // Pull 2: Alternate ID B appears ahead of held A in top-run -> must NOT resurrect!
+            assert_eq!(
+                worker.apply_remote_likes(
+                    Service::Youtube,
+                    &[yt_b.clone(), yt_a.clone(), yt_other.clone()],
+                    false,
+                    false
+                ),
+                0
+            );
+            assert!(!worker.lib.is_liked(tid).unwrap());
+
+            // Pull 2b: B vanishes while A is STILL held -> `remote_gone` must stay intact!
+            assert_eq!(
+                worker.apply_remote_likes(Service::Youtube, &[yt_a.clone(), yt_other.clone()], false, false),
+                0
+            );
+            assert!(!worker.lib.is_liked(tid).unwrap());
+            // Pull 2c: B reappears while A is STILL held -> still must NOT resurrect!
+            assert_eq!(
+                worker.apply_remote_likes(
+                    Service::Youtube,
+                    &[yt_b, yt_a.clone(), yt_other.clone()],
+                    false,
+                    false
+                ),
+                0
+            );
+            assert!(!worker.lib.is_liked(tid).unwrap());
+
+            // Pull 3: Full pull confirms both A and B absent -> clears `held` + `Overridden`.
+            assert_eq!(worker.apply_remote_likes(Service::Youtube, &[yt_other.clone()], false, false), 0);
+            assert!(worker.lib.remote_unlikes(Service::Youtube).unwrap().is_empty());
+            assert!(worker.lib.remote_likes_of(tid).unwrap().is_empty());
+
+            // Pull 4: Genuine re-like of A succeeds!
+            assert_eq!(
+                worker.apply_remote_likes(Service::Youtube, &[yt_a, yt_other], false, false),
+                1
+            );
+            assert!(worker.lib.is_liked(tid).unwrap());
+        }
+
+        // 3. Cross-service settlement order: YT transient `gone` (`origin = youtube`)
+        // -> explicit unlike queued on BOTH YT and Spotify -> YT confirms absence
+        // first (releasing the `youtube` origin lock) -> Spotify confirms absence
+        // second (dropping `remote_gone`) -> genuine re-like on Spotify succeeds
+        // immediately without waiting for another YT pull.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let yt = std::sync::Arc::new(nikgob_core::streaming::FakeService::youtube());
+            let sp = std::sync::Arc::new(nikgob_core::streaming::FakeService::spotify());
+            let (tx, _rx) = crossbeam_channel::unbounded();
+            let prefs = nikgob_view::Prefs {
+                like_downloads: false,
+                ..nikgob_view::Prefs::default()
+            };
+            let mut worker = Worker::new(
+                crate::RuntimeConfig {
+                    library: nikgob_library::Library::open_in_memory().unwrap(),
+                    streams: vec![
+                        yt as std::sync::Arc<dyn nikgob_core::streaming::StreamService>,
+                        sp as std::sync::Arc<dyn nikgob_core::streaming::StreamService>,
+                    ],
+                    library_dir: dir.path().to_path_buf(),
+                    prefs,
+                    prefs_path: None,
+                    settings_path: None,
+                    import: None,
+                },
+                Box::new(crate::NullPlayback),
+                std::sync::Arc::new(parking_lot::RwLock::new(nikgob_view::ViewState::default())),
+                std::sync::Arc::new(|| {}),
+                tx,
+            );
+
+            let mut yt_a = yt_track("yt-xsettle-a", "Dual Settle");
+            yt_a.isrc = Some("USXST2600001".into());
+            let yt_other = yt_track("yt-xsettle-other", "YT Other");
+            let mut sp_a = StreamTrack::new(RemoteId::new(Service::Spotify, "sp-xsettle-a"), "Dual Settle");
+            sp_a.artists = yt_a.artists.clone();
+            sp_a.album = yt_a.album.clone();
+            sp_a.duration_ms = yt_a.duration_ms;
+            sp_a.isrc = yt_a.isrc.clone();
+            let mut sp_b = StreamTrack::new(RemoteId::new(Service::Spotify, "sp-xsettle-b"), "Dual Settle");
+            sp_b.artists = yt_a.artists.clone();
+            sp_b.album = yt_a.album.clone();
+            sp_b.duration_ms = yt_a.duration_ms;
+            sp_b.isrc = yt_a.isrc.clone();
+            let mut sp_other = StreamTrack::new(RemoteId::new(Service::Spotify, "sp-xsettle-other"), "SP Other");
+            sp_other.artists = vec![nikgob_core::streaming::ArtistRef::new(None, "SP Band")];
+            sp_other.album = Some(nikgob_core::streaming::AlbumRef::new(None, "SP Album"));
+            sp_other.duration_ms = Some(190_000);
+
+            assert_eq!(
+                worker.apply_remote_likes(Service::Youtube, &[yt_a.clone(), yt_other.clone()], false, false),
+                2
+            );
+            let tid = worker.lib.track_by_remote(&yt_a.id).unwrap().unwrap();
+            assert_eq!(worker.lib.upsert_stream_track(&sp_a).unwrap(), tid);
+            assert_eq!(worker.apply_remote_likes(Service::Spotify, &[sp_other.clone()], false, false), 1);
+
+            // YT transient `gone` records `remote_gone` with `origin = youtube`.
+            assert_eq!(worker.apply_remote_likes(Service::Youtube, &[yt_other.clone()], false, false), 0);
+            assert!(!worker.lib.is_liked(tid).unwrap());
+
+            // Explicit local unlike queues `unliked_here` for BOTH YouTube and Spotify.
+            worker.lib.unlike(tid).unwrap();
+            worker.push_like(tid, false);
+            assert!(worker.lib.remote_unlikes(Service::Youtube).unwrap().contains_key("yt-xsettle-a"));
+            assert!(worker.lib.remote_unlikes(Service::Spotify).unwrap().contains_key("sp-xsettle-a"));
+
+            // Step A: YouTube confirms absence FIRST -> releases `youtube` origin lock
+            // while keeping `remote_gone` alive because Spotify's unlike is still pending.
+            assert_eq!(worker.apply_remote_likes(Service::Youtube, &[yt_other], false, false), 0);
+            assert!(worker.lib.remote_unlikes(Service::Youtube).unwrap().is_empty());
+            assert!(worker.lib.remote_unlikes(Service::Spotify).unwrap().contains_key("sp-xsettle-a"));
+
+            // While Spotify still holds `sp-xsettle-a`, an alternate Spotify ID `sp_b`
+            // returning ahead of it MUST NOT resurrect.
+            assert_eq!(
+                worker.apply_remote_likes(
+                    Service::Spotify,
+                    &[sp_b, sp_a.clone(), sp_other.clone()],
+                    false,
+                    false
+                ),
+                0
+            );
+            assert!(!worker.lib.is_liked(tid).unwrap());
+
+            // Step B: Spotify confirms absence SECOND -> drops `remote_gone` immediately.
+            assert_eq!(worker.apply_remote_likes(Service::Spotify, &[sp_other.clone()], false, false), 0);
+            assert!(worker.lib.remote_unlikes(Service::Spotify).unwrap().is_empty());
+            assert!(worker.lib.remote_likes_of(tid).unwrap().is_empty());
+
+            // Step C: Genuine re-like on Spotify succeeds immediately (no extra YT pull)!
+            assert_eq!(
+                worker.apply_remote_likes(Service::Spotify, &[sp_a, sp_other], false, false),
+                1
+            );
+            assert!(worker.lib.is_liked(tid).unwrap());
+        }
+
+        // 4. Reverse-order cross-service guard (`push_likes = false`): YT transient
+        // `gone` (`origin = youtube`) -> explicit local unlike (no `unliked_here`)
+        // -> Spotify returns B (`Overridden`, `remote_like(spotify, B, false)`)
+        // -> Spotify removes B in `gone` -> `remote_gone` MUST stay alive because
+        // `origin = youtube` has not confirmed absence yet -> YT returning A stays
+        // unliked!
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let yt = std::sync::Arc::new(nikgob_core::streaming::FakeService::youtube());
+            let sp = std::sync::Arc::new(nikgob_core::streaming::FakeService::spotify());
+            let (tx, _rx) = crossbeam_channel::unbounded();
+            let prefs = nikgob_view::Prefs {
+                like_downloads: false,
+                push_likes: false,
+                ..nikgob_view::Prefs::default()
+            };
+            let mut view = nikgob_view::ViewState::default();
+            view.prefs = prefs.clone();
+            let mut worker = Worker::new(
+                crate::RuntimeConfig {
+                    library: nikgob_library::Library::open_in_memory().unwrap(),
+                    streams: vec![
+                        yt as std::sync::Arc<dyn nikgob_core::streaming::StreamService>,
+                        sp as std::sync::Arc<dyn nikgob_core::streaming::StreamService>,
+                    ],
+                    library_dir: dir.path().to_path_buf(),
+                    prefs,
+                    prefs_path: None,
+                    settings_path: None,
+                    import: None,
+                },
+                Box::new(crate::NullPlayback),
+                std::sync::Arc::new(parking_lot::RwLock::new(view)),
+                std::sync::Arc::new(|| {}),
+                tx,
+            );
+
+            let mut yt_a = yt_track("yt-rev-a", "Reverse Guard");
+            yt_a.isrc = Some("USREV2600001".into());
+            let yt_other = yt_track("yt-rev-other", "YT Rev Other");
+            let mut sp_b = StreamTrack::new(RemoteId::new(Service::Spotify, "sp-rev-b"), "Reverse Guard");
+            sp_b.artists = yt_a.artists.clone();
+            sp_b.album = yt_a.album.clone();
+            sp_b.duration_ms = yt_a.duration_ms;
+            sp_b.isrc = yt_a.isrc.clone();
+            let mut sp_other = StreamTrack::new(RemoteId::new(Service::Spotify, "sp-rev-other"), "SP Rev Other");
+            sp_other.artists = vec![nikgob_core::streaming::ArtistRef::new(None, "SP Rev Band")];
+            sp_other.album = Some(nikgob_core::streaming::AlbumRef::new(None, "SP Rev Album"));
+            sp_other.duration_ms = Some(190_000);
+
+            assert_eq!(
+                worker.apply_remote_likes(Service::Youtube, &[yt_a.clone(), yt_other.clone()], false, false),
+                2
+            );
+            let tid = worker.lib.track_by_remote(&yt_a.id).unwrap().unwrap();
+            assert_eq!(worker.apply_remote_likes(Service::Spotify, &[sp_other.clone()], false, false), 1);
+
+            // YT transient `gone` (`origin = youtube`) -> explicit local unlike (`push_likes = false`).
+            assert_eq!(worker.apply_remote_likes(Service::Youtube, &[yt_other.clone()], false, false), 0);
+            worker.lib.unlike(tid).unwrap();
+            worker.push_like(tid, false);
+            assert!(worker.lib.remote_unlikes(Service::Youtube).unwrap().is_empty());
+
+            // Spotify returns B (`Overridden` -> stays unliked, records `remote_like(spotify, B, false)`).
+            assert_eq!(
+                worker.apply_remote_likes(Service::Spotify, &[sp_b, sp_other.clone()], false, false),
+                0
+            );
+            assert!(!worker.lib.is_liked(tid).unwrap());
+            assert_eq!(worker.lib.remote_likes_of(tid).unwrap().len(), 1);
+
+            // Spotify removes B in `gone` -> MUST NOT drop YouTube's `remote_gone`!
+            assert_eq!(worker.apply_remote_likes(Service::Spotify, &[sp_other], false, false), 0);
+            assert!(worker.lib.remote_likes_of(tid).unwrap().is_empty());
+
+            // YouTube later returns A -> MUST STILL stay unliked (not resurrected)!
+            assert_eq!(
+                worker.apply_remote_likes(Service::Youtube, &[yt_a, yt_other], false, false),
+                0
+            );
+            assert!(!worker.lib.is_liked(tid).unwrap());
+        }
     }
 }

@@ -73,6 +73,24 @@ const RESOLVE_PAUSE: Duration = Duration::from_millis(400);
 /// Longest wait of a read for its bytes (a stalled connection is cut by the
 /// HTTP client's read timeout well before).
 const READ_TIMEOUT: Duration = Duration::from_secs(60);
+/// Response-header timeout on the first attempt of a range request: a healthy
+/// CDN edge answers in under a second, while a cold blackholed handshake or a
+/// stale NAT-dropped pooled HTTP/2 connection would otherwise stall playback
+/// start for 10–20 s before the retry succeeds immediately.
+const FIRST_SEND_TIMEOUT: Duration = Duration::from_secs(4);
+/// Response-header timeout on retry attempts, giving genuinely slow networks
+/// ample headroom after fast first-attempt recovery.
+const RETRY_SEND_TIMEOUT: Duration = Duration::from_secs(12);
+/// Backoff pause before retry attempt `attempts` (1-based): brisk on the first
+/// retry so playback recovers immediately from a stale/dropped connection,
+/// then exponential backoff on repeated failures.
+fn retry_backoff(attempts: u32) -> Duration {
+    if attempts <= 1 {
+        Duration::from_millis(150)
+    } else {
+        Duration::from_millis(200 << attempts)
+    }
+}
 
 /// What a resolve says about the stream.
 #[derive(Clone, Debug)]
@@ -476,7 +494,16 @@ impl HttpStream {
         max_bytes: Option<u64>,
         temp_dir: Option<PathBuf>,
     ) -> Self {
-        Self::with_limits(runtime, http, resolve, on_complete, MEMORY_MAX, max_bytes, temp_dir)
+        Self::with_limits(
+            runtime,
+            http,
+            resolve,
+            on_complete,
+            MEMORY_MAX,
+            max_bytes,
+            temp_dir,
+            FIRST_SEND_TIMEOUT,
+        )
     }
 
     #[cfg(test)]
@@ -498,7 +525,16 @@ impl HttpStream {
         on_complete: Option<CompleteFn>,
         max_bytes: Option<u64>,
     ) -> Self {
-        Self::with_limits(runtime, http, resolve, on_complete, MEMORY_MAX, max_bytes, None)
+        Self::with_limits(
+            runtime,
+            http,
+            resolve,
+            on_complete,
+            MEMORY_MAX,
+            max_bytes,
+            None,
+            FIRST_SEND_TIMEOUT,
+        )
     }
 
     /// [Self::new] keeping a resource longer than memory_max in a
@@ -511,9 +547,19 @@ impl HttpStream {
         on_complete: Option<CompleteFn>,
         memory_max: u64,
     ) -> Self {
-        Self::with_limits(runtime, http, resolve, on_complete, memory_max, None, None)
+        Self::with_limits(
+            runtime,
+            http,
+            resolve,
+            on_complete,
+            memory_max,
+            None,
+            None,
+            FIRST_SEND_TIMEOUT,
+        )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn with_limits(
         runtime: Handle,
         http: reqwest::Client,
@@ -522,6 +568,7 @@ impl HttpStream {
         memory_max: u64,
         max_bytes: Option<u64>,
         temp_dir: Option<PathBuf>,
+        first_send_timeout: Duration,
     ) -> Self {
         let shared = Arc::new(Shared {
             state: Mutex::new(State {
@@ -541,7 +588,16 @@ impl HttpStream {
             pos: 0,
             max_bytes,
             start: Mutex::new(Some(Box::new(move |shared: Arc<Shared>| {
-                runtime.spawn(download(shared, http, resolve, on_complete, memory_max, max_bytes, temp_dir));
+                runtime.spawn(download(
+                    shared,
+                    http,
+                    resolve,
+                    on_complete,
+                    memory_max,
+                    max_bytes,
+                    temp_dir,
+                    first_send_timeout,
+                ));
             }))),
         }
     }
@@ -721,8 +777,10 @@ enum Stop {
 enum Fail {
     /// The URL is refused or expired: resolve again.
     Expired,
-    /// Worth retrying.
-    Transient(String),
+    /// Worth retrying; `fresh_conn` asks the download loop to bypass the shared
+    /// connection pool (e.g. after a send/connect timeout on a half-open HTTP/2
+    /// socket) so the retry opens a clean TCP/TLS connection.
+    Transient { reason: String, fresh_conn: bool },
     /// Not worth retrying.
     Fatal(StreamError),
 }
@@ -778,6 +836,7 @@ fn stop_for(st: &State, at: u64, limit: u64) -> Option<Stop> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn download(
     shared: Arc<Shared>,
     http: reqwest::Client,
@@ -786,6 +845,7 @@ async fn download(
     memory_max: u64,
     max_bytes: Option<u64>,
     temp_dir: Option<PathBuf>,
+    first_send_timeout: Duration,
 ) {
     let started = std::time::Instant::now();
     let mut resolved = match until_stop(&shared, resolve(None), closed_only).await {
@@ -827,6 +887,7 @@ async fn download(
     }
     shared.arrived.notify_all();
 
+    let mut client = http;
     let (mut attempts, mut resolves, mut stage) = (0u32, 0u32, 0u8);
     loop {
         // Arm the notification before looking, so a move in between is seen.
@@ -884,8 +945,13 @@ async fn download(
         };
         let range = gap.start..gap.end.min(gap.start + size);
         drop(moved);
+        let send_timeout = if attempts == 0 {
+            first_send_timeout
+        } else {
+            RETRY_SEND_TIMEOUT.max(first_send_timeout)
+        };
         let before = progress(&shared);
-        match fetch(&shared, &http, &resolved.url, range, limit, resolved.len).await {
+        match fetch(&shared, &client, &resolved.url, range, limit, resolved.len, send_timeout).await {
             Ok(Stop::Closed) => return,
             Ok(Stop::Moved | Stop::Done) => {
                 if stage == 0 {
@@ -936,19 +1002,26 @@ async fn download(
                 }
                 continue;
             }
-            Err(Fail::Transient(e)) => {
+            Err(Fail::Transient { reason, fresh_conn }) => {
                 attempts = if progress(&shared) > before {
                     1
                 } else {
                     attempts + 1
                 };
                 if attempts >= MAX_ATTEMPTS {
-                    return fail(&shared, "giving up", StreamError::Network(e));
+                    return fail(&shared, "giving up", StreamError::Network(reason));
                 }
-                log::debug!("youtube: stream request failed ({e}), retrying");
+                log::debug!("youtube: stream request failed ({reason}), retrying");
+                if fresh_conn
+                    && let Ok(fresh) = crate::build_stream_http(Duration::from_secs(10))
+                {
+                    // Bypass any half-open pooled HTTP/2 socket and give the retry
+                    // full 10 s connect headroom on slow links.
+                    client = fresh;
+                }
                 if until_stop(
                     &shared,
-                    tokio::time::sleep(Duration::from_millis(200 << attempts)),
+                    tokio::time::sleep(retry_backoff(attempts)),
                     closed_only,
                 )
                 .await
@@ -1090,17 +1163,31 @@ async fn fetch(
     range: Range<u64>,
     limit: u64,
     total_len: u64,
+    send_timeout: Duration,
 ) -> Result<Stop, Fail> {
-    let send = http
-        .get(url)
-        .header(
-            reqwest::header::RANGE,
-            format!("bytes={}-{}", range.start, range.end - 1),
-        )
-        .send();
+    let send = tokio::time::timeout(
+        send_timeout,
+        http.get(url)
+            .header(
+                reqwest::header::RANGE,
+                format!("bytes={}-{}", range.start, range.end - 1),
+            )
+            .send(),
+    );
     let resp = match until_stop(shared, send, |st| stop_for(st, range.start, limit)).await {
-        Ok(Ok(r)) => r,
-        Ok(Err(e)) => return Err(Fail::Transient(e.without_url().to_string())),
+        Ok(Ok(Ok(r))) => r,
+        Ok(Ok(Err(e))) => {
+            return Err(Fail::Transient {
+                reason: crate::player::error_chain(e),
+                fresh_conn: true,
+            });
+        }
+        Ok(Err(_)) => {
+            return Err(Fail::Transient {
+                reason: format!("response headers timed out after {} ms", send_timeout.as_millis()),
+                fresh_conn: true,
+            });
+        }
         Err(stop) => return Ok(stop),
     };
     let status = resp.status().as_u16();
@@ -1138,7 +1225,12 @@ async fn fetch(
             (range.start, range.end)
         }
         403 | 410 => return Err(Fail::Expired),
-        408 | 429 | 500..=599 => return Err(Fail::Transient(format!("HTTP {status}"))),
+        408 | 429 | 500..=599 => {
+            return Err(Fail::Transient {
+                reason: format!("HTTP {status}"),
+                fresh_conn: status == 408,
+            });
+        }
         _ => return Err(Fail::Fatal(StreamError::Http { status })),
     };
     let mut resp = resp;
@@ -1149,8 +1241,18 @@ async fn fetch(
     while at < fetch_end {
         let chunk = match until_stop(shared, resp.chunk(), |st| stop_for(st, at, limit)).await {
             Ok(Ok(Some(c))) => c,
-            Ok(Ok(None)) => return Err(Fail::Transient("response ended early".into())),
-            Ok(Err(e)) => return Err(Fail::Transient(e.without_url().to_string())),
+            Ok(Ok(None)) => {
+                return Err(Fail::Transient {
+                    reason: "response ended early".into(),
+                    fresh_conn: false,
+                });
+            }
+            Ok(Err(e)) => {
+                return Err(Fail::Transient {
+                    reason: crate::player::error_chain(e),
+                    fresh_conn: true,
+                });
+            }
             Err(stop) => return Ok(stop),
         };
         let mut bytes = &chunk[..];
@@ -2045,5 +2147,136 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         assert_eq!(*cached.lock().unwrap(), *data);
+    }
+
+    #[test]
+    fn stalled_first_chunk_recovers_via_fast_send_timeout_and_fresh_retry() {
+        use std::sync::atomic::AtomicBool;
+
+        // Fits in a single `FIRST_REQUEST` (256 KiB), so exactly 2 TCP
+        // connections occur: connection 0 stalls silently and times out at
+        // `first_send_timeout`, connection 1 serves the full stream on retry.
+        let data = fixture(128 * 1024);
+        let len = data.len() as u64;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let log = Log::default();
+        let log2 = Arc::clone(&log);
+        let data2 = Arc::clone(&data);
+        let release = Arc::new(AtomicBool::new(false));
+        let release2 = Arc::clone(&release);
+        let server = std::thread::spawn(move || {
+            let server_deadline = std::time::Instant::now() + Duration::from_secs(8);
+            let mut handlers = Vec::new();
+            let mut accepted = 0usize;
+            while accepted < 2 && std::time::Instant::now() < server_deadline {
+                match listener.accept() {
+                    Ok((conn, _)) => {
+                        let n = accepted;
+                        accepted += 1;
+                        let _ = conn.set_nonblocking(false);
+                        let _ = conn.set_read_timeout(Some(Duration::from_secs(2)));
+                        let _ = conn.set_write_timeout(Some(Duration::from_secs(2)));
+                        let (data, log, rel) =
+                            (Arc::clone(&data2), Arc::clone(&log2), Arc::clone(&release2));
+                        handlers.push(std::thread::spawn(move || {
+                            if n == 0 {
+                                // First request hangs silently before sending headers
+                                // (simulating a blackholed socket or stale pooled connection).
+                                let mut reader = BufReader::new(conn.try_clone().unwrap());
+                                let mut line = String::new();
+                                let _ = reader.read_line(&mut line);
+                                for _ in 0..64 {
+                                    let mut h = String::new();
+                                    if reader.read_line(&mut h).unwrap_or(0) == 0 || h == "\r\n" {
+                                        break;
+                                    }
+                                }
+                                log.lock().unwrap().push(("/stalled".into(), 0, 0));
+                                let end_wait = std::time::Instant::now() + Duration::from_secs(8);
+                                while !rel.load(Ordering::SeqCst)
+                                    && std::time::Instant::now() < end_wait
+                                {
+                                    std::thread::sleep(Duration::from_millis(20));
+                                }
+                                drop(conn);
+                            } else {
+                                answer(conn, &data, &log, Answer::Ok);
+                            }
+                        }));
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+            for h in handlers {
+                let _ = h.join();
+            }
+        });
+
+        let rt = runtime();
+        let resolve: ResolveFn = Arc::new(move |_| {
+            Box::pin(async move {
+                Ok(Resolved {
+                    url: format!("http://127.0.0.1:{port}/v1"),
+                    len,
+                    format: format::M4A,
+                    duration: Some(Duration::from_secs(3)),
+                    gain_db: None,
+                    itag: 140,
+                    bitrate: 128_000,
+                    route: None,
+                })
+            })
+        });
+        let mut s = HttpStream::with_limits(
+            rt.handle().clone(),
+            reqwest::Client::new(),
+            resolve,
+            None,
+            MEMORY_MAX,
+            None,
+            None,
+            Duration::from_millis(250),
+        );
+        let interrupt = s.interrupter().unwrap();
+
+        let started = std::time::Instant::now();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            let mut all = Vec::new();
+            let res = s.read_to_end(&mut all).map(|_| all);
+            let _ = tx.send(res);
+        });
+        let all = match rx.recv_timeout(Duration::from_secs(5)) {
+            Ok(res) => res.unwrap(),
+            Err(_) => {
+                interrupt(true);
+                release.store(true, Ordering::SeqCst);
+                let _ = reader.join();
+                let _ = server.join();
+                panic!("stalled first request exceeded 5 s recovery budget");
+            }
+        };
+        let elapsed = started.elapsed();
+        release.store(true, Ordering::SeqCst);
+        reader.join().unwrap();
+        server.join().unwrap();
+
+        assert_eq!(all, *data);
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "stalled first request took too long to recover: {elapsed:?}"
+        );
+        let reqs = log.lock().unwrap().clone();
+        assert!(
+            reqs.len() == 2 && reqs.iter().any(|(p, _, _)| p == "/stalled"),
+            "expected exactly 1 stalled request + 1 fast retry: {reqs:?}"
+        );
+        assert_eq!(retry_backoff(1), Duration::from_millis(150));
+        assert_eq!(retry_backoff(2), Duration::from_millis(800));
     }
 }

@@ -21,6 +21,23 @@ pub struct MeshStrings {
     pub profile_favorites_ellipsis: &'static str,
     pub profile_sound_only: &'static str,
     pub this_computer: &'static str,
+    pub this_device: &'static str,
+    pub network_devices: &'static str,
+    pub guest_tvs: &'static str,
+    pub guest_access: &'static str,
+    pub disconnect_tv: &'static str,
+    pub favorites_on_device: &'static str,
+    pub choose_phone_profile: &'static str,
+    pub transfer_paused: &'static str,
+    pub synced: &'static str,
+    pub not_paired_yet: &'static str,
+    pub connected_to_mesh: &'static str,
+    pub summary_off: &'static str,
+    pub summary_error: &'static str,
+    pub summary_starting: &'static str,
+    pub no_paired_devices: &'static str,
+    pub online: &'static str,
+    pub offline: &'static str,
     pub guest: &'static str,
     pub map_title: &'static str,
     pub play_here: &'static str,
@@ -33,6 +50,15 @@ pub struct MeshStrings {
     pub playing: &'static str,
     pub paused: &'static str,
     pub version: &'static str,
+    pub peer_update_section: &'static str,
+    pub peer_update_available: &'static str,
+    pub peer_update_deferred: &'static str,
+    pub peer_update_install_now: &'static str,
+    pub peer_update_restarting: &'static str,
+    pub peer_auto_update: &'static str,
+    pub peer_auto_update_note: &'static str,
+    pub peer_legacy_update_note: &'static str,
+    pub peer_update_offline: &'static str,
     pub address: &'static str,
     pub last_seen: &'static str,
     pub connect: &'static str,
@@ -229,6 +255,23 @@ pub static RU: MeshStrings = MeshStrings {
     profile_favorites_ellipsis: "Избранное…",
     profile_sound_only: "Только звук",
     this_computer: "Этот компьютер",
+    this_device: "Это устройство",
+    network_devices: "Устройства в сети",
+    guest_tvs: "Гостевые ТВ",
+    guest_access: "Гостевой доступ",
+    disconnect_tv: "Отключить телевизор",
+    favorites_on_device: "Избранное на устройстве",
+    choose_phone_profile: "Выбери профиль для телефона",
+    transfer_paused: "Пауза",
+    synced: "Синхронизировано",
+    not_paired_yet: "Не связано с другими устройствами",
+    connected_to_mesh: "Подключено к Mesh",
+    summary_off: "Mesh выключена",
+    summary_error: "Ошибка Mesh",
+    summary_starting: "Запуск Mesh",
+    no_paired_devices: "Нет связанных устройств",
+    online: "В сети",
+    offline: "Не в сети",
     guest: "Гость",
     map_title: "Карта сети",
     play_here: "Слушать здесь",
@@ -239,6 +282,15 @@ pub static RU: MeshStrings = MeshStrings {
     playing: "Играет",
     paused: "На паузе",
     version: "Версия",
+    peer_update_section: "Обновление",
+    peer_update_available: "Доступно обновление",
+    peer_update_deferred: "Обновится на паузе",
+    peer_update_install_now: "Обновить сейчас",
+    peer_update_restarting: "Перезапуск…",
+    peer_auto_update: "Автообновление",
+    peer_auto_update_note: "Обновляется сам, когда музыка на паузе",
+    peer_legacy_update_note: "Обнови один раз через install.sh — дальше сможет обновляться в один клик",
+    peer_update_offline: "Устройство не в сети",
     address: "Адрес",
     last_seen: "Был в сети",
     connect: "Подключить",
@@ -427,6 +479,23 @@ pub static EN: MeshStrings = MeshStrings {
     profile_favorites_ellipsis: "Favorites…",
     profile_sound_only: "Sound only",
     this_computer: "This computer",
+    this_device: "This device",
+    network_devices: "Devices in network",
+    guest_tvs: "Guest TVs",
+    guest_access: "Guest access",
+    disconnect_tv: "Disconnect TV",
+    favorites_on_device: "Favorites on this device",
+    choose_phone_profile: "Choose a phone storage profile",
+    transfer_paused: "Paused",
+    synced: "Synced",
+    not_paired_yet: "Not paired yet",
+    connected_to_mesh: "Connected to Mesh",
+    summary_off: "Mesh off",
+    summary_error: "Mesh error",
+    summary_starting: "Starting Mesh",
+    no_paired_devices: "No paired devices",
+    online: "Online",
+    offline: "Offline",
     guest: "Guest",
     map_title: "Network map",
     play_here: "Play here",
@@ -437,6 +506,15 @@ pub static EN: MeshStrings = MeshStrings {
     playing: "Playing",
     paused: "Paused",
     version: "Version",
+    peer_update_section: "Update",
+    peer_update_available: "Update available",
+    peer_update_deferred: "Updates when paused",
+    peer_update_install_now: "Install now",
+    peer_update_restarting: "Restarting…",
+    peer_auto_update: "Auto-update",
+    peer_auto_update_note: "Updates automatically when playback is idle",
+    peer_legacy_update_note: "Update once via install.sh to enable one-click remote updates",
+    peer_update_offline: "Device is offline",
     address: "Address",
     last_seen: "Last seen",
     connect: "Connect",
@@ -620,6 +698,43 @@ locale_table! {
     { Ru => RU, En => EN }
 }
 
+pub fn fmt_peer_downloading_in(loc: Locale, percent: Option<u8>) -> String {
+    let verb = match loc {
+        Locale::Ru => "Скачиваю",
+        Locale::En => "Downloading",
+    };
+    match percent {
+        Some(p) => format!("{verb} {}%", p.min(100)),
+        None => format!("{verb}…"),
+    }
+}
+
+/// Peers can report either a package version or a release tag.
+pub fn fmt_version_tag(raw: &str) -> String {
+    let version = raw.trim().trim_start_matches('v').trim_start();
+    if version.is_empty() { String::new() } else { format!("v{version}") }
+}
+
+pub fn fmt_peer_version(current: Option<&str>, target: Option<&str>) -> String {
+    let cur = fmt_version_tag(current.unwrap_or_default());
+    let tgt = fmt_version_tag(target.unwrap_or_default());
+    if tgt.is_empty() {
+        cur
+    } else if cur.is_empty() || cur == tgt {
+        tgt
+    } else {
+        format!("{cur} → {tgt}")
+    }
+}
+
+/// The phone's settings subtitle counts only remote devices.
+pub fn fmt_peer_summary_in(loc: Locale, total: usize, online: usize, profile: &str) -> String {
+    match loc {
+        Locale::Ru => format!("В сети {online} из {total} · {profile}"),
+        Locale::En => format!("{online} of {total} online · {profile}"),
+    }
+}
+
 /// The Mesh summary includes the device showing it.
 pub fn device_summary_in(loc: Locale, total: usize, online: usize) -> String {
     match loc {
@@ -749,6 +864,77 @@ pub fn fmt_ring_key_holder_outdated_in(loc: Locale, holder_name: &str) -> String
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn phone_device_labels_in_both_languages() {
+        assert_eq!(fmt_peer_summary_in(Locale::Ru, 3, 2, RU.profile_library), "В сети 2 из 3 · Библиотека");
+        assert_eq!(fmt_peer_summary_in(Locale::En, 3, 2, EN.profile_library), "2 of 3 online · Library");
+        for s in [&RU, &EN] {
+            for label in [
+                s.this_device,
+                s.network_devices,
+                s.guest_tvs,
+                s.guest_access,
+                s.disconnect_tv,
+                s.favorites_on_device,
+                s.choose_phone_profile,
+                s.transfer_paused,
+                s.synced,
+                s.not_paired_yet,
+                s.connected_to_mesh,
+                s.summary_off,
+                s.summary_error,
+                s.summary_starting,
+                s.no_paired_devices,
+                s.online,
+                s.offline,
+            ] {
+                assert!(!label.trim().is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn peer_updates_in_both_languages() {
+        for (loc, verb) in [(Locale::Ru, "Скачиваю"), (Locale::En, "Downloading")] {
+            let s = mesh_in(loc);
+            for label in [
+                s.peer_update_section,
+                s.peer_update_available,
+                s.peer_update_deferred,
+                s.peer_update_install_now,
+                s.peer_update_restarting,
+                s.peer_auto_update,
+                s.peer_auto_update_note,
+                s.peer_legacy_update_note,
+                s.peer_update_offline,
+            ] {
+                assert!(!label.trim().is_empty());
+            }
+            assert!(s.peer_legacy_update_note.contains("install.sh"));
+            assert_eq!(fmt_peer_downloading_in(loc, None), format!("{verb}…"));
+            for (p, expected) in [(0, 0), (42, 42), (100, 100), (255, 100)] {
+                assert_eq!(fmt_peer_downloading_in(loc, Some(p)), format!("{verb} {expected}%"));
+            }
+        }
+    }
+
+    #[test]
+    fn peer_versions_show_each_distinct_tag_once() {
+        for raw in ["0.2.4", "v0.2.4", "  v0.2.4  ", "vv0.2.4"] {
+            assert_eq!(fmt_version_tag(raw), "v0.2.4");
+        }
+        assert_eq!(fmt_version_tag("   "), "");
+        assert_eq!(fmt_version_tag("v"), "");
+        assert_eq!(fmt_peer_version(None, None), "");
+        assert_eq!(fmt_peer_version(Some(" "), Some("")), "");
+        assert_eq!(fmt_peer_version(Some("0.2.4"), None), "v0.2.4");
+        assert_eq!(fmt_peer_version(None, Some("0.2.9")), "v0.2.9");
+        assert_eq!(fmt_peer_version(Some("v0.2.4"), Some(" ")), "v0.2.4");
+        assert_eq!(fmt_peer_version(Some(" "), Some("v0.2.9")), "v0.2.9");
+        assert_eq!(fmt_peer_version(Some(" 0.2.4"), Some("v0.2.4 ")), "v0.2.4");
+        assert_eq!(fmt_peer_version(Some("v0.2.4"), Some("0.2.9")), "v0.2.4 → v0.2.9");
+    }
 
     #[test]
     fn pairing_and_key_prompts_in_both_languages() {

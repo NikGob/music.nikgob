@@ -5,10 +5,11 @@ use std::sync::Arc;
 
 use egui::{Color32, Pos2, Rect, Sense, Stroke, Ui, pos2, vec2};
 use nikgob_core::i18n;
+use nikgob_core::i18n::mesh::{fmt_peer_downloading_in, fmt_version_tag};
 use nikgob_shapes::MaterialShape;
 use nikgob_view::{
     Command, FAVORITES_CAP_DEFAULT, FAVORITES_CAP_MAX_GB, FAVORITES_CAP_MIN_GB, KeepMasters, LIKED_PLAYLIST, MeshKind, MeshNodeView, MeshPairing, MeshPairingError,
-    MeshPendingKind, MeshPins, MeshTransfer, PendingMeshJoin,
+    MeshPeerUpdate, MeshPeerUpdateStatus, MeshPendingKind, MeshPins, MeshTransfer, PendingMeshJoin,
     MeshProfile, MeshScope, MeshView, PlaylistId, StorageView, ViewState, free_in, size_in,
 };
 
@@ -16,7 +17,8 @@ use crate::{
     Icon, Theme, TypeRole,
     components::{
         Button, Checkbox, ConnectedGroup, Dialog, DialogAction, Divider, Equalizer, FilterChip,
-        LoadingIndicator, Menu, MenuItem, Size, Slider, Style, Switch, TextField, anim,
+        IconButton, LoadingIndicator, Menu, MenuItem, Size, Slider, Style, Switch, TextField, anim,
+        wavy_progress, wavy_progress_indeterminate,
     },
     tokens::state,
 };
@@ -24,7 +26,7 @@ use crate::{
 const GB: u64 = 1 << 30;
 /// Free space under this on a device that stores music is a blocker.
 pub(crate) const LOW_FREE: u64 = 2 * GB;
-/// How long a «Гость» clicked shows its new place before the ring has it.
+/// How long to show a choice while waiting for the peer to acknowledge it.
 const SENT_S: f64 = 3.0;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -118,11 +120,24 @@ pub(crate) struct MeshUi {
     forget_open: Option<String>,
     /// «Гость» clicked: (device, scope, when), until the view has it.
     scope_sent: Vec<(String, MeshScope, f64)>,
+    auto_update_sent: Vec<(String, bool, f64)>,
+    dismissed_update_errors: Vec<(String, String)>,
     /// «Карта сети».
     pub(crate) map: super::network::MapState,
 }
 
 impl MeshUi {
+    fn reconcile_updates(&mut self, mesh: &MeshView, now: f64) {
+        self.auto_update_sent.retain(|(id, enabled, at)| {
+            now - at < SENT_S && mesh.node(id).and_then(peer_updater)
+                .is_some_and(|u| u.auto_update != *enabled)
+        });
+        self.dismissed_update_errors.retain(|(id, dismissed)| {
+            matches!(mesh.node(id).and_then(peer_updater).map(|u| &u.status),
+                Some(MeshPeerUpdateStatus::Error { message }) if message == dismissed)
+        });
+    }
+
     pub(crate) fn open_settings(&mut self, mesh: &MeshView) {
         self.name_draft.clone_from(&mesh.name_setting);
         self.settings_open = true;
@@ -615,6 +630,203 @@ fn shown_scope(mem: &MeshUi, n: &MeshNodeView, now: f64) -> MeshScope {
     mem.scope_sent.iter().find(|(id, s, at)| *id == n.id && *s != n.scope && now - at < SENT_S).map_or(n.scope, |(_, s, _)| *s)
 }
 
+/// Parses `major.minor.patch[-prerelease][+build]`. The trailing `bool` is
+/// `true` for a final release and `false` for a prerelease so `0.2.9-rc.1 < 0.2.9`.
+fn parse_semver(raw: &str) -> Option<((u32, u32, u32), bool)> {
+    let raw = raw.trim();
+    let mut parts = raw.strip_prefix('v').unwrap_or(raw).splitn(3, '.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next()?.parse().ok()?;
+    let tail = parts.next()?;
+    let before_build = tail.split('+').next()?;
+    let (patch_str, prerelease) = match before_build.split_once('-') {
+        Some((p, pre)) if !pre.is_empty() => (p, true),
+        Some(_) => return None,
+        None => (before_build, false),
+    };
+    let patch = patch_str.parse().ok()?;
+    Some(((major, minor, patch), !prerelease))
+}
+
+pub(super) fn peer_updater(node: &MeshNodeView) -> Option<&MeshPeerUpdate> {
+    matches!(node.kind, MeshKind::Pi | MeshKind::Server)
+        .then_some(node.update.as_ref())
+        .flatten()
+        .filter(|u| u.can_update)
+}
+
+fn is_legacy_daemon(node: &MeshNodeView) -> bool {
+    if !matches!(node.kind, MeshKind::Pi | MeshKind::Server) || node.update.is_some() {
+        return false;
+    }
+    match node.version.as_deref() {
+        Some(raw) => parse_semver(raw).is_some_and(|v| v < ((0, 2, 9), true)),
+        None => node.online,
+    }
+}
+
+pub(super) fn peer_update_target(node: &MeshNodeView, can_manage: bool) -> Option<&str> {
+    use MeshPeerUpdateStatus::*;
+    let update = peer_updater(node).filter(|_| can_manage)?;
+    match &update.status {
+        Available { version } | Downloading { version, .. } | Deferred { version } | Installing { version } => Some(version),
+        Idle | Checking | UpToDate | Error { .. } | Unknown => None,
+    }
+}
+
+fn update_label(ui: &mut Ui, text: &str, role: TypeRole, color: Color32) {
+    ui.add(egui::Label::new(role.style().rich_para(text, color)).wrap());
+}
+
+/// Only owner passports for paired peers call this. Unsupported devices take no space.
+pub(super) fn peer_update(ui: &mut Ui, n: &MeshNodeView, loc: i18n::Locale, mem: &mut MeshUi, out: &mut Vec<Command>) {
+    let t = i18n::mesh_in(loc);
+    let s = Theme::get(ui.ctx()).scheme;
+    let card = egui::Frame::NONE.fill(s.surface_container_high);
+    let Some(update) = peer_updater(n) else {
+        if is_legacy_daemon(n) {
+            ui.add_space(12.0);
+            card.corner_radius(14).inner_margin(10).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.add(Icon::Info.widget(false, s.on_surface_variant, 16.0));
+                    update_label(ui, t.peer_legacy_update_note, TypeRole::BodySmall, s.on_surface_variant);
+                });
+            });
+        }
+        return;
+    };
+    ui.add_space(12.0);
+    card.corner_radius(16).inner_margin(12).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.label(TypeRole::LabelLarge.style().rich(t.peer_update_section, s.on_surface_variant));
+        ui.add_space(8.0);
+        if n.online {
+            peer_update_status(ui, &n.id, &update.status, loc, mem, out);
+        } else {
+            update_label(ui, t.peer_update_offline, TypeRole::BodyMedium, s.on_surface_variant);
+        }
+        ui.add(Divider::new().margin(10.0));
+        let now = anim::now(ui.ctx());
+        let mut on = mem.auto_update_sent.iter()
+            .find(|(id, _, at)| *id == n.id && now - at < SENT_S)
+            .map_or(update.auto_update, |(_, enabled, _)| *enabled);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 12.0;
+            let width = (ui.available_width() - crate::components::switch::TRACK_WIDTH - 12.0).max(1.0);
+            ui.vertical(|ui| {
+                ui.set_width(width);
+                update_label(ui, t.peer_auto_update, TypeRole::TitleSmall, s.on_surface);
+                ui.add_space(2.0);
+                update_label(ui, t.peer_auto_update_note, TypeRole::BodySmall, s.on_surface_variant);
+            });
+            let switch = Switch::new(&mut on).enabled(n.online).label(t.peer_auto_update)
+                .id_salt(("mesh-peer-auto-update", n.id.as_str()));
+            if ui.add(switch).changed() && n.online {
+                mem.auto_update_sent.retain(|(id, _, _)| *id != n.id);
+                mem.auto_update_sent.push((n.id.clone(), on, now));
+                ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(SENT_S));
+                out.push(Command::MeshSetPeerAutoUpdate { node_id: n.id.clone(), enabled: on });
+            }
+        });
+    });
+}
+
+fn peer_update_status(
+    ui: &mut Ui,
+    id: &str,
+    status: &MeshPeerUpdateStatus,
+    loc: i18n::Locale,
+    mem: &mut MeshUi,
+    out: &mut Vec<Command>,
+) {
+    use MeshPeerUpdateStatus::*;
+    let t = i18n::mesh_in(loc);
+    let u = i18n::update_in(loc);
+    let s = Theme::get(ui.ctx()).scheme;
+    let versioned = |label: &str, version: &str| {
+        let tag = fmt_version_tag(version);
+        if tag.is_empty() { label.to_owned() } else { format!("{label} · {tag}") }
+    };
+    let check = || Button::new(u.check_now_btn).icon(Icon::Refresh).style(Style::Outlined).id_salt(("mesh-peer-update-check", id));
+    let button = match status {
+        Idle | Unknown => check(),
+        UpToDate => {
+            ui.horizontal(|ui| {
+                ui.add(Icon::Check.widget(false, s.primary, 16.0));
+                update_label(ui, u.up_to_date, TypeRole::BodyMedium, s.on_surface_variant);
+            });
+            ui.add_space(8.0);
+            check()
+        }
+        Checking | Installing { .. } => {
+            ui.horizontal(|ui| {
+                ui.add(LoadingIndicator::new().size(20.0));
+                if let Installing { version } = status {
+                    update_label(ui, &versioned(t.peer_update_restarting, version), TypeRole::BodyMedium, s.on_surface);
+                } else {
+                    update_label(ui, u.checking, TypeRole::BodyMedium, s.on_surface_variant);
+                }
+            });
+            return;
+        }
+        Available { version } => {
+            update_label(ui, &versioned(t.peer_update_available, version), TypeRole::TitleSmall, s.on_surface);
+            ui.add_space(8.0);
+            Button::new(u.download_btn).icon(Icon::Download).style(Style::Filled).id_salt(("mesh-peer-update-install", id))
+        }
+        Downloading { version, percent } => {
+            ui.horizontal(|ui| {
+                update_label(ui, &fmt_peer_downloading_in(loc, *percent), TypeRole::BodyMedium, s.on_surface);
+                update_label(ui, &fmt_version_tag(version), TypeRole::LabelMedium, s.on_surface_variant);
+            });
+            ui.add_space(8.0);
+            let width = ui.available_width();
+            if let Some(p) = *percent {
+                wavy_progress(ui, ("mesh-peer-dl", id), f32::from(p.min(100)) / 100.0, width);
+            } else {
+                wavy_progress_indeterminate(ui, width);
+            }
+            return;
+        }
+        Deferred { version } => {
+            ui.horizontal(|ui| {
+                ui.add(Icon::HourglassEmpty.widget(false, s.primary, 16.0));
+                update_label(ui, &versioned(t.peer_update_deferred, version), TypeRole::BodyMedium, s.on_surface);
+            });
+            ui.add_space(8.0);
+            Button::new(t.peer_update_install_now).icon(Icon::Download).style(Style::Tonal).id_salt(("mesh-peer-update-install-now", id))
+        }
+        Error { message } if mem.dismissed_update_errors.iter().any(|(node, err)| node == id && err == message) => check(),
+        Error { message } => {
+            ui.horizontal_top(|ui| {
+                let close = IconButton::new(Icon::Close).size(Size::Xs).style(Style::Standard)
+                    .tooltip(i18n::common_in(loc).close).id_salt(("mesh-peer-update-err-close", id));
+                ui.spacing_mut().item_spacing.x = 8.0;
+                let width = (ui.available_width() - close.natural_width() - 8.0).max(1.0);
+                ui.vertical(|ui| {
+                    ui.set_width(width);
+                    let error = if message.trim().is_empty() { u.failed_prefix } else { message.trim() };
+                    update_label(ui, error, TypeRole::BodyMedium, s.error);
+                });
+                if ui.add(close).clicked() {
+                    mem.dismissed_update_errors.push((id.to_owned(), message.clone()));
+                }
+            });
+            ui.add_space(8.0);
+            Button::new(u.retry_btn).icon(Icon::Refresh).style(Style::Tonal).id_salt(("mesh-peer-update-retry", id))
+        }
+    };
+    if ui.add(button.size(Size::S)).clicked() {
+        if matches!(status, Available { .. } | Deferred { .. }) {
+            out.push(Command::MeshInstallPeerUpdate(id.to_owned()));
+        } else {
+            mem.dismissed_update_errors.retain(|(node, _)| node != id);
+            out.push(Command::MeshCheckPeerUpdate(id.to_owned()));
+        }
+    }
+}
+
 /// Does what a control of device `node` (`None`: this one) asked for.
 pub(crate) fn act(ui: &Ui, m: &MeshView, node: Option<&MeshNodeView>, a: Act, mem: &mut MeshUi, state: &ViewState, out: &mut Vec<Command>) {
     let now = anim::now(ui.ctx());
@@ -685,6 +897,7 @@ pub(crate) fn overlays(ui: &mut Ui, state: &ViewState, mem: &mut MeshUi, out: &m
     ui.ctx().data_mut(|d| d.insert_temp(overlays_pass_id(), pass));
     let now = anim::now(ui.ctx());
     mem.scope_sent.retain(|(id, s, at)| now - at < SENT_S && state.mesh.node(id).is_some_and(|n| n.scope != *s));
+    mem.reconcile_updates(&state.mesh, now);
     if join_dialog(ui.ctx(), state, mem, out) {
         return;
     }
@@ -1384,6 +1597,86 @@ mod tests {
     use nikgob_view::{MeshCopy, MeshPlaying, MeshStorage};
 
     use super::*;
+
+    #[test]
+    fn only_old_headless_peers_need_a_manual_upgrade() {
+        assert_eq!(parse_semver(" v0.2.8-rc.2+build.5 "), Some(((0, 2, 8), false)));
+        assert_eq!(parse_semver("0.2.9-rc.1"), Some(((0, 2, 9), false)));
+        assert_eq!(parse_semver("0.2.9+linux"), Some(((0, 2, 9), true)));
+        assert_eq!(parse_semver("0.2.9+linux-musl"), Some(((0, 2, 9), true)));
+        assert_eq!(parse_semver("0.2"), None);
+        assert_eq!(parse_semver("0.2.4.1"), None);
+        assert_eq!(parse_semver("0.2.9-"), None);
+        assert_eq!(parse_semver("0.2.dev"), None);
+        for kind in MeshKind::ALL {
+            let daemon = matches!(kind, MeshKind::Pi | MeshKind::Server);
+            let mut n = MeshNodeView { kind, ..Default::default() };
+            assert!(!is_legacy_daemon(&n));
+            n.online = true;
+            assert_eq!(is_legacy_daemon(&n), daemon);
+            n.update = Some(MeshPeerUpdate::default());
+            assert!(!is_legacy_daemon(&n));
+            for online in [false, true] {
+                n.online = online;
+                for (version, old_semver) in [
+                    ("v0.2.8-rc.1", true),
+                    ("0.2.9-rc.1", true),
+                    ("0.2.9", false),
+                    ("0.2.9+linux", false),
+                    ("0.2.10+linux", false),
+                    ("dev", false),
+                ] {
+                    n.version = Some(version.into());
+                    n.update = None;
+                    assert_eq!(is_legacy_daemon(&n), daemon && old_semver, "{kind:?} {version}");
+                    // Peers that already publish Presence.update are modern even with can_update == false.
+                    n.update = Some(MeshPeerUpdate::default());
+                    assert!(!is_legacy_daemon(&n), "{kind:?} {version}");
+                    n.update = Some(MeshPeerUpdate {
+                        can_update: true,
+                        status: MeshPeerUpdateStatus::Available { version: "0.2.10".into() },
+                        ..Default::default()
+                    });
+                    assert!(!is_legacy_daemon(&n));
+                    assert_eq!(peer_updater(&n).is_some(), daemon, "{kind:?}");
+                    assert_eq!(peer_update_target(&n, true), daemon.then_some("0.2.10"));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn update_choices_expire_on_ack_or_timeout_and_dismissals_follow_the_exact_error() {
+        let mut mesh = MeshView::default();
+        let mut mem = MeshUi::default();
+        for (id, kind) in [("pi", MeshKind::Pi), ("server", MeshKind::Server)] {
+            mesh.nodes.push(MeshNodeView {
+                id: id.into(),
+                kind,
+                update: Some(MeshPeerUpdate {
+                    can_update: true,
+                    auto_update: false,
+                    status: MeshPeerUpdateStatus::Error { message: "E1".into() },
+                }),
+                ..Default::default()
+            });
+            mem.auto_update_sent.push((id.into(), true, 1.0));
+            mem.dismissed_update_errors.push((id.into(), "E1".into()));
+        }
+        mem.reconcile_updates(&mesh, 2.0);
+        assert_eq!(mem.auto_update_sent.len(), 2);
+        assert_eq!(mem.dismissed_update_errors.len(), 2);
+        let pi = mesh.nodes[0].update.as_mut().unwrap();
+        pi.auto_update = true;
+        pi.status = MeshPeerUpdateStatus::Error { message: "E2".into() };
+        mem.reconcile_updates(&mesh, 2.5);
+        assert_eq!(mem.auto_update_sent, [("server".into(), true, 1.0)]);
+        assert_eq!(mem.dismissed_update_errors, [("server".into(), "E1".into())]);
+        mesh.nodes[1].update.as_mut().unwrap().status = MeshPeerUpdateStatus::Checking;
+        mem.reconcile_updates(&mesh, 1.0 + SENT_S);
+        assert!(mem.auto_update_sent.is_empty());
+        assert!(mem.dismissed_update_errors.is_empty());
+    }
 
     #[test]
     fn closing_settings_and_security_prompts_never_confirms_them() {

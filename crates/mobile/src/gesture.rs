@@ -267,6 +267,8 @@ pub fn edge_back(ctx: &Context, area: Rect, id: Id, enabled: bool) -> EdgeSwipe 
     let key = id.with("edge");
     if !enabled
         || nikgob_md3e::is_control_drag(ctx)
+        || nikgob_md3e::components::slider::slider_touch_pending(ctx)
+        || nikgob_md3e::drag_axis(ctx) == nikgob_md3e::DragAxis::Vertical
         || nikgob_md3e::is_scroll_blocked(ctx)
         || nikgob_md3e::components::sheet::any_overlay_visible(ctx)
     {
@@ -311,6 +313,49 @@ pub fn edge_back(ctx: &Context, area: Rect, id: Id, enabled: bool) -> EdgeSwipe 
     }
     ctx.data_mut(|data| data.remove::<Edge>(key));
     EdgeSwipe { offset: 0.0, back: e.swipe && (d.x > BACK_TRIGGER || vx > FLING) }
+}
+
+#[cfg(test)]
+pub(crate) mod touch_test {
+    use egui::{Context, Event, Modifiers, PointerButton, Pos2, RawInput, Rect, Ui, vec2};
+
+    pub fn context() -> Context {
+        let ctx = Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        nikgob_md3e::typography::install_fonts(&mut fonts);
+        ctx.set_fonts(fonts);
+        nikgob_md3e::icons::install(&ctx);
+        nikgob_md3e::Theme::default().install(&ctx);
+        nikgob_md3e::set_phone(&ctx, true);
+        nikgob_md3e::set_touch_mode(&ctx, true);
+        ctx
+    }
+
+    pub fn button(pos: Pos2, pressed: bool) -> Vec<Event> {
+        let mut events = vec![
+            Event::PointerMoved(pos),
+            Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE },
+        ];
+        if !pressed {
+            events.push(Event::PointerGone);
+        }
+        events
+    }
+
+    pub fn frame<R>(ctx: &Context, events: Vec<Event>, mut show: impl FnMut(&mut Ui) -> R) -> R {
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(392.0, 852.0))),
+            time: Some(ctx.input(|i| i.time) + 0.02),
+            events,
+            ..Default::default()
+        };
+        let mut result = None;
+        let _ = ctx.run_ui(input, |ui| {
+            nikgob_md3e::update_drag_axis(ui.ctx(), 6.0);
+            result = Some(show(ui));
+        });
+        result.unwrap()
+    }
 }
 
 #[cfg(test)]

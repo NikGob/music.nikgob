@@ -45,6 +45,9 @@ pub(crate) fn set_like_in(
     )?;
     match target {
         LikeTarget::Track(t) => {
+            if !deleted {
+                crate::streams::drop_remote_gone_group_in(tx, t)?;
+            }
             refresh_in_library(tx, &t.to_string())?;
             // One ♡ for a song on two albums.
             crate::recordings::spread_like_in(tx, &t.to_string(), deleted, now, device.as_str())?;
@@ -581,7 +584,17 @@ impl Library {
     fn set_like(&self, target: LikeTarget, deleted: bool) -> Result<()> {
         let device = self.device_id();
         let now = self.tick();
-        self.write(|tx| set_like_in(tx, target, deleted, now, &device))
+        self.write(|tx| {
+            let existing: Option<i64> = tx
+                .query_row(
+                    "SELECT updated_at FROM likes WHERE target_kind = ?1 AND target_id = ?2",
+                    params![target.kind_str(), target.id_string()],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let at = existing.map_or(now, |prev| now.max(prev.saturating_add(1)));
+            set_like_in(tx, target, deleted, at, &device)
+        })
     }
 
     pub fn is_liked(&self, target: impl Into<LikeTarget>) -> Result<bool> {

@@ -1398,3 +1398,33 @@ async fn headless_login_accepts_pasted_redirect_url_without_browser() {
     ));
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn open_audio_fails_fast_when_audio_keys_refused_and_recovers_on_retry() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = MockServer::start().await;
+    let store = stored(dir.path(), profile_state(Some(now_secs()))).await;
+    let s = service(dir.path(), store, &server);
+    wait_restored(&s).await;
+    {
+        let mut st = lock(&s.state);
+        st.playback = Some(PlaybackCredential {
+            username: "me".into(),
+            auth_data: vec![1, 2, 3],
+        });
+    }
+    assert!(s.open_audio("4uLU6hMCjMI75M1A2tKUQC").is_ok());
+
+    for _ in 0..KEY_REFUSALS {
+        s.note_key(false);
+    }
+    assert!(s.audio_refused());
+    assert!(matches!(
+        s.open_audio("4uLU6hMCjMI75M1A2tKUQC"),
+        Err(StreamError::Unavailable)
+    ));
+
+    s.retry_audio();
+    assert!(!s.audio_refused());
+    assert!(s.open_audio("4uLU6hMCjMI75M1A2tKUQC").is_ok());
+}

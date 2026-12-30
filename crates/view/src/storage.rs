@@ -205,10 +205,11 @@ pub fn allocate_bar_segments<const N: usize>(
         if unlocked_bytes == 0 {
             break;
         }
+        let pass_w = remaining_w;
         let mut any_locked = false;
         for i in 0..N {
             if bytes[i] > 0 && !locked[i] {
-                let share = remaining_w * (bytes[i] as f64 / unlocked_bytes as f64) as f32;
+                let share = pass_w * (bytes[i] as f64 / unlocked_bytes as f64) as f32;
                 if share < eff_min {
                     widths[i] = eff_min;
                     locked[i] = true;
@@ -384,6 +385,16 @@ mod tests {
         // Empty data returns all zeros cleanly without NaN.
         let empty = allocate_bar_segments(256.0, 2.0, 6.0, [0, 0, 0, 0]);
         assert_eq!(empty, [0.0; 4]);
+
+        // Order-independent clamping: locking a small leading segment must not shrink
+        // unlocked siblings' proportional shares within the same pass.
+        let fwd = allocate_bar_segments(100.0, 0.0, 20.0, [18, 22, 60]);
+        let rev = allocate_bar_segments(100.0, 0.0, 20.0, [60, 22, 18]);
+        assert!((fwd[0] - 20.0).abs() < 0.01, "small segment clamped: {fwd:?}");
+        assert!((fwd[1] - (80.0 * 22.0 / 82.0)).abs() < 0.02, "middle stays proportional: {fwd:?}");
+        assert!((fwd[2] - (80.0 * 60.0 / 82.0)).abs() < 0.02, "large stays proportional: {fwd:?}");
+        assert!((fwd[0] - rev[2]).abs() < 0.01 && (fwd[1] - rev[1]).abs() < 0.01 && (fwd[2] - rev[0]).abs() < 0.01);
+        assert!((fwd.iter().sum::<f32>() - 100.0).abs() < 0.02);
     }
 
     #[test]

@@ -1,5 +1,5 @@
-//! One connection to Soloist's WebSocket API: commands go out as they are
-//! queued, every event updates the shared [`Live`] state. The connection
+//! One connection to Soloist's WebSocket API: playback commands wait for
+//! sign-in, every event updates the shared [`Live`] state. The connection
 //! ends on any socket error; the daemon decides whether to connect again.
 
 use std::collections::VecDeque;
@@ -10,6 +10,7 @@ use futures_util::{SinkExt, StreamExt};
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
+use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
 use crate::protocol::{Anchor, Command, Event, Item, Status};
 
@@ -19,6 +20,8 @@ use crate::protocol::{Anchor, Command, Event, Item, Status};
 pub struct Live {
     /// The socket is open.
     pub connected: bool,
+    /// This connection has received its first `auth_state`.
+    pub auth_seen: bool,
     pub logged_in: bool,
     /// Soloist is the account's active Spotify Connect device.
     pub active: bool,
@@ -49,6 +52,10 @@ pub struct Live {
 const ANSWER_WINDOW: Duration = Duration::from_secs(5);
 /// Unanswered commands kept, at most.
 const AWAITING_LIMIT: usize = 64;
+/// An open socket must report whether the device is signed in.
+const AUTH_STATE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Commands queued during the initial auth exchange, at most.
+const PENDING_LIMIT: usize = 16;
 
 impl Live {
     /// A command went out on the socket.
@@ -70,13 +77,17 @@ impl Live {
         }
         match e {
             Event::Auth { logged_in, active, device_name } => {
-                if logged_in != self.logged_in || active != self.active {
-                    log::info!(
-                        "soloist: {}, its device is {}",
-                        if logged_in { "signed in" } else { "not signed in" },
-                        if active { "the active one" } else { "not the active one" }
-                    );
+                if !self.auth_seen || logged_in != self.logged_in || active != self.active {
+                    let device = if active { "the active one" } else { "not the active one" };
+                    if logged_in {
+                        log::info!("soloist: signed in, its device is {device}");
+                    } else if !self.auth_seen {
+                        log::info!("soloist: connected, waiting to pair (not signed in)");
+                    } else {
+                        log::info!("soloist: not signed in, its device is {device}");
+                    }
                 }
+                self.auth_seen = true;
                 self.logged_in = logged_in;
                 self.active = active;
                 if !device_name.is_empty() {
@@ -86,6 +97,7 @@ impl Live {
                     self.status = Status::Idle;
                     self.item = None;
                     self.anchor = None;
+                    self.awaiting.clear();
                 }
             }
             Event::State { status, item, position, volume, active } => {
@@ -153,14 +165,35 @@ pub fn lock(live: &Shared) -> std::sync::MutexGuard<'_, Live> {
     live.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// Connects to `ws://127.0.0.1:port`, asks for the auth state and the
-/// playback state, then serves until the socket ends. `changed` is called
-/// after every event (the settings poll the state, this wakes them).
+async fn send_command(
+    socket: &mut WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>,
+    live: &Shared,
+    c: &Command,
+) -> Result<(), String> {
+    log::debug!("soloist: {}", c.name());
+    socket.send(Message::Text(c.to_json().into())).await.map_err(|e| e.to_string())?;
+    lock(live).sent(c);
+    Ok(())
+}
+
+/// Connects to `ws://127.0.0.1:port`, asks for the auth state, and requests
+/// playback state once per sign-in. `changed` wakes the settings after every
+/// event and whenever the socket opens or closes.
 pub async fn serve(
+    port: u16,
+    live: Shared,
+    commands: mpsc::UnboundedReceiver<Command>,
+    changed: &(dyn Fn() + Send + Sync),
+) -> Result<(), String> {
+    serve_with_timeout(port, live, commands, changed, AUTH_STATE_TIMEOUT).await
+}
+
+pub(crate) async fn serve_with_timeout(
     port: u16,
     live: Shared,
     mut commands: mpsc::UnboundedReceiver<Command>,
     changed: &(dyn Fn() + Send + Sync),
+    auth_state_timeout: Duration,
 ) -> Result<(), String> {
     let config = WebSocketConfig::default()
         .max_message_size(Some(4 << 20))
@@ -172,18 +205,45 @@ pub async fn serve(
     .await
     .map_err(|_| "Soloist API did not answer".to_owned())?
     .map_err(|e| format!("Soloist API: {e}"))?;
-    lock(&live).connected = true;
+    {
+        let mut l = lock(&live);
+        l.connected = true;
+        l.auth_seen = false;
+        l.logged_in = false;
+    }
+    changed();
     let result = async {
-        for c in [Command::GetAuthState, Command::GetState] {
-            socket.send(Message::Text(c.to_json().into())).await.map_err(|e| e.to_string())?;
-        }
+        send_command(&mut socket, &live, &Command::GetAuthState).await?;
+        let mut auth_seen = false;
+        let mut auth_synced = false;
+        let mut pending_cmds: VecDeque<Command> = VecDeque::new();
+        let auth_deadline = tokio::time::sleep(auth_state_timeout);
+        tokio::pin!(auth_deadline);
         loop {
             tokio::select! {
+                _ = &mut auth_deadline, if !auth_seen => return Err("Soloist API did not report auth state".to_owned()),
                 msg = socket.next() => match msg {
                     Some(Ok(Message::Text(text))) => {
                         if let Some(e) = Event::parse(&text) {
+                            let auth = match &e {
+                                Event::Auth { logged_in, .. } => Some(*logged_in),
+                                _ => None,
+                            };
                             lock(&live).apply(e);
                             changed();
+                            if let Some(logged_in) = auth {
+                                auth_seen = true;
+                                if !logged_in {
+                                    auth_synced = false;
+                                    pending_cmds.clear();
+                                } else if !auth_synced {
+                                    auth_synced = true;
+                                    send_command(&mut socket, &live, &Command::GetState).await?;
+                                    for c in pending_cmds.drain(..) {
+                                        send_command(&mut socket, &live, &c).await?;
+                                    }
+                                }
+                            }
                         }
                     }
                     Some(Ok(Message::Ping(p))) => socket.send(Message::Pong(p)).await.map_err(|e| e.to_string())?,
@@ -192,19 +252,29 @@ pub async fn serve(
                     Some(Err(e)) => return Err(e.to_string()),
                 },
                 cmd = commands.recv() => match cmd {
-                    Some(c) => {
-                        log::debug!("soloist: {}", c.name());
-                        socket.send(Message::Text(c.to_json().into())).await.map_err(|e| e.to_string())?;
-                        lock(&live).sent(&c);
-                    }
                     None => return Ok(()),
+                    Some(c) if auth_synced || !c.requires_auth() => send_command(&mut socket, &live, &c).await?,
+                    Some(c) if !auth_seen => {
+                        if pending_cmds.len() >= PENDING_LIMIT {
+                            pending_cmds.pop_front();
+                        }
+                        pending_cmds.push_back(c);
+                    }
+                    Some(c) => log::debug!("soloist: skipping {} while not signed in", c.name()),
                 },
             }
         }
     }
     .await;
     let _ = socket.close(None).await;
-    lock(&live).connected = false;
+    {
+        let mut l = lock(&live);
+        l.connected = false;
+        l.auth_seen = false;
+        l.logged_in = false;
+        l.active = false;
+        l.awaiting.clear();
+    }
     changed();
     result
 }
@@ -213,7 +283,105 @@ pub async fn serve(
 mod tests {
     use super::*;
     use serde_json::{Value, json};
-    use tokio::net::TcpListener;
+    use tokio::net::{TcpListener, TcpStream};
+    use tokio::sync::Notify;
+    use tokio::time::timeout;
+
+    async fn expect_command(ws: &mut WebSocketStream<TcpStream>, expected: Command) {
+        let frame = ws.next().await.unwrap().unwrap();
+        assert_eq!(frame.into_text().unwrap().as_str(), expected.to_json());
+    }
+
+    #[tokio::test]
+    async fn playback_waits_for_sign_in_and_skips_commands_while_pairing() {
+        timeout(Duration::from_secs(5), async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let live = Shared::default();
+            let play_accepted = Arc::new(Notify::new());
+            let unpaired = Arc::new(Notify::new());
+            let (tx, rx) = mpsc::unbounded_channel();
+            let client = {
+                let (l, accepted, waiting) = (live.clone(), play_accepted.clone(), unpaired.clone());
+                tokio::spawn(async move {
+                    let changed = || {
+                        let l = lock(&l);
+                        if l.auth_seen && !l.logged_in {
+                            waiting.notify_one();
+                        }
+                        if l.play_accepted.is_some() {
+                            accepted.notify_one();
+                        }
+                    };
+                    serve(port, l.clone(), rx, &changed).await
+                })
+            };
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            expect_command(&mut ws, Command::GetAuthState).await;
+            // An auth request behind each batch proves the client has read it.
+            tx.send(Command::Play(Some("spotify:track:early".into()))).unwrap();
+            tx.send(Command::GetAuthState).unwrap();
+            expect_command(&mut ws, Command::GetAuthState).await;
+            let auth = |logged_in: bool| Message::Text(json!({"type":"auth_state","logged_in":logged_in}).to_string().into());
+            ws.send(auth(false)).await.unwrap();
+            unpaired.notified().await;
+            tx.send(Command::SetShuffle(false)).unwrap();
+            tx.send(Command::Play(None)).unwrap();
+            tx.send(Command::GetAuthState).unwrap();
+            expect_command(&mut ws, Command::GetAuthState).await;
+            {
+                let l = lock(&live);
+                assert!(l.connected && l.auth_seen && !l.logged_in);
+                assert!(l.error.is_none() && l.awaiting.is_empty());
+            }
+
+            ws.send(auth(true)).await.unwrap();
+            expect_command(&mut ws, Command::GetState).await;
+            tx.send(Command::SetShuffle(false)).unwrap();
+            tx.send(Command::Play(None)).unwrap();
+            expect_command(&mut ws, Command::SetShuffle(false)).await;
+            expect_command(&mut ws, Command::Play(None)).await;
+            ws.send(Message::Text(r#"{"type":"command_result","command":"play"}"#.into())).await.unwrap();
+            play_accepted.notified().await;
+            assert!(lock(&live).error.is_none());
+
+            ws.send(auth(false)).await.unwrap();
+            unpaired.notified().await;
+            ws.send(auth(true)).await.unwrap();
+            expect_command(&mut ws, Command::GetState).await;
+            ws.send(auth(false)).await.unwrap();
+            unpaired.notified().await;
+            drop(tx);
+            assert_eq!(client.await.unwrap(), Ok(()));
+            let l = lock(&live);
+            assert!(!l.connected && !l.auth_seen && !l.logged_in);
+        })
+        .await
+        .expect("auth exchange stalled");
+    }
+
+    #[tokio::test]
+    async fn an_open_socket_that_never_reports_auth_times_out() {
+        timeout(Duration::from_secs(5), async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let live = Shared::default();
+            let (_tx, rx) = mpsc::unbounded_channel();
+            let l = live.clone();
+            let client = tokio::spawn(async move {
+                serve_with_timeout(port, l, rx, &|| {}, Duration::from_millis(50)).await
+            });
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            expect_command(&mut ws, Command::GetAuthState).await;
+            assert_eq!(client.await.unwrap().unwrap_err(), "Soloist API did not report auth state");
+            let l = lock(&live);
+            assert!(!l.connected && !l.auth_seen);
+        })
+        .await
+        .expect("client waited indefinitely for auth_state");
+    }
 
     /// A server that speaks the documented frames: greets with auth_state
     /// and playback_state, answers commands, and plays what it is told.

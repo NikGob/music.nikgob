@@ -22,6 +22,7 @@ mod config;
 mod console;
 mod host;
 mod lock;
+mod updater;
 mod wake;
 
 use std::io::Write;
@@ -35,6 +36,8 @@ static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 const CRASH_LOG_MAX_BYTES: u64 = 1024 * 1024;
 
 fn main() {
+    let raw_args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    let initial_exe = std::env::current_exe().ok();
     let _ = rustls::crypto::ring::default_provider().install_default();
     let mut asked: Option<PathBuf> = None;
     let mut console = false;
@@ -45,7 +48,7 @@ fn main() {
     let mut pair_code = false;
     let mut join_ticket = false;
     let mut spotify_cmd: Option<(String, Vec<String>)> = None;
-    let mut args = std::env::args().skip(1);
+    let mut args = raw_args.iter().map(|arg| arg.to_string_lossy().into_owned());
     while let Some(a) = args.next() {
         if let Some((_, words)) = spotify_cmd.as_mut() {
             if a == "--config" {
@@ -185,6 +188,10 @@ fn main() {
         }
     };
 
+    if let Some(exe) = &initial_exe {
+        updater::cleanup_old_binaries(exe);
+    }
+
     let rt = match tokio::runtime::Builder::new_multi_thread().worker_threads(2).thread_name("nikgobd").enable_all().build() {
         Ok(rt) => rt,
         Err(e) => {
@@ -236,14 +243,82 @@ fn main() {
         log::info!("mesh off (mesh = true in the config turns it on)");
         None
     };
-    rt.block_on(async {
-        if console {
-            tokio::select! {
-                () = stopped() => {}
-                () = console::run(&host.runtime) => {}
-            }
-        } else {
+    let stop_seen = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (stop_tx, mut stop_rx) = tokio::sync::watch::channel(false);
+    {
+        let seen = stop_seen.clone();
+        rt.spawn(async move {
             stopped().await;
+            seen.store(true, std::sync::atomic::Ordering::Release);
+            let _ = stop_tx.send(true);
+        });
+    }
+    let mut wake_rx = api_wake.subscribe();
+    // Include a request published while the API and Mesh were starting.
+    wake_rx.mark_changed();
+    let restart_exe = rt.block_on(async {
+        let stop = async {
+            let _ = stop_rx.wait_for(|c| *c).await;
+        };
+        let input = console::run(&host.runtime);
+        tokio::pin!(stop, input);
+        let mut last_install_id = 0;
+        loop {
+            tokio::select! {
+                biased;
+                () = &mut stop => break None,
+                () = &mut input, if console => break None,
+                wake = wake_rx.changed() => if wake.is_err() { break None },
+            }
+            let request = {
+                let state = host.runtime.state();
+                state.install_update.as_ref().filter(|req| req.id != last_install_id).cloned()
+            };
+            let Some(req) = request else { continue };
+            last_install_id = req.id;
+            let version = req.version.clone();
+            let target = initial_exe.clone();
+            // Once the swap starts, finish it before releasing the data lock,
+            // while still observing SIGTERM/SIGINT so a stop request exits
+            // cleanly after the swap instead of calling reexec_self.
+            let mut task = tokio::task::spawn_blocking(move || {
+                let exe = target.ok_or_else(|| "cannot locate the running executable".to_owned())?;
+                updater::apply_daemon_update(&req, &exe)
+            });
+            let mut stop_requested = false;
+            let result = tokio::select! {
+                biased;
+                () = &mut stop => {
+                    stop_requested = true;
+                    task.await
+                }
+                res = &mut task => res,
+            }
+            .unwrap_or_else(|e| Err(format!("installer task failed: {e}")));
+            match result {
+                Ok(exe) => {
+                    if stop_requested {
+                        log::info!("nikgobd: updated to v{version}, stopping on signal instead of restarting");
+                        break None;
+                    }
+                    log::info!("nikgobd: updated to v{version}, restarting...");
+                    tokio::select! {
+                        biased;
+                        () = &mut stop => {
+                            log::info!("nikgobd: stop signal received before restart; exiting cleanly");
+                            break None;
+                        }
+                        () = tokio::time::sleep(std::time::Duration::from_millis(300)) => break Some(exe),
+                    }
+                }
+                Err(reason) => {
+                    log::error!("nikgobd: update failed: {reason}");
+                    if stop_requested {
+                        break None;
+                    }
+                    host.runtime.send(nikgob_view::Command::UpdateInstallFailed(reason));
+                }
+            }
         }
     });
     log::info!("stopping");
@@ -256,6 +331,15 @@ fn main() {
         a.stop();
     }
     host.shutdown();
+    if let Some(exe) = restart_exe {
+        rt.shutdown_timeout(std::time::Duration::from_secs(2));
+        if stop_seen.load(std::sync::atomic::Ordering::Acquire) {
+            log::info!("nikgobd: stop signal received during shutdown; exiting without restart");
+            log::info!("stopped");
+            return;
+        }
+        updater::reexec_self(&exe, &raw_args);
+    }
     // Nothing on it is waited for (a blocked read of stdin, a server's
     // last connections): the player has stopped and saved already.
     rt.shutdown_background();
@@ -481,13 +565,14 @@ fn run_spotify_cmd(cfg: &config::Config, cmd: &str, words: &[String]) {
         std::process::exit(1);
     }
 
-    // `spotify-login` mutates Spotify session state and `settings.toml`: take
-    // `DataLock` up front so it cannot race a running daemon or clobber tokens.
-    let login_lock = if cmd == "spotify-login" {
+    // `spotify-login` and `spotify-logout` mutate Spotify session state (and
+    // `settings.toml` on login): take `DataLock` up front so they cannot race
+    // a running daemon or clobber tokens.
+    let login_lock = if matches!(cmd, "spotify-login" | "spotify-logout") {
         match lock::DataLock::acquire(&paths.lock) {
             Ok(l) => Some(l),
             Err(e) => {
-                eprintln!("nikgobd: {e} (stop nikgobd before running spotify-login)");
+                eprintln!("nikgobd: {e} (stop nikgobd before running {cmd})");
                 std::process::exit(1);
             }
         }

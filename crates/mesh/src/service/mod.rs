@@ -12,7 +12,7 @@ use iroh::PublicKey;
 use mdns_sd::ServiceDaemon;
 use nikgob_core::i18n::Locale;
 use nikgob_view::{
-    Command, MeshCopy, MeshInvite, MeshKind, MeshNearbyView, MeshNodeView, MeshPairing, MeshScope,
+    Command, MeshCopy, MeshInvite, MeshKind, MeshNearbyView, MeshNodeView, MeshPairing, MeshPeerUpdate, MeshScope,
     MeshServiceError, MeshSnapshot, MeshSnapshotNode,
 };
 use parking_lot::Mutex;
@@ -374,6 +374,7 @@ impl Shared {
     pub(super) fn presence_for(&self, peer: &PublicKey, mut p: Presence) -> Presence {
         let owner = self.trusted_cert(peer).is_some_and(|c| c.scope == MeshScope::Owner);
         if !owner {
+            p.update = None;
             p.holder = false;
             p.assign.clear();
             p.pause.clear();
@@ -710,6 +711,7 @@ impl Shared {
                 last_seen_ms: None,
                 addr: s.port.zip(s.lan).map(|(p, ip)| SocketAddr::new(ip, p).to_string()),
                 version: Some(self.version.clone()),
+                update: own.update,
                 storage: own.storage,
                 playing: own.playing,
                 profile: replica::effective_profile_for(
@@ -780,6 +782,7 @@ impl Shared {
                     last_seen_ms: p.and_then(|p| p.last_seen_ms).map(|t| t - t.rem_euclid(60_000)),
                     addr: addr.map(|a| a.to_string()),
                     version: pres.map(|pr| pr.version.clone()).filter(|v| !v.is_empty()),
+                    update: pres.and_then(|pr| pr.update.clone()),
                     storage: pres.and_then(|pr| pr.storage),
                     playing: if online { pres.and_then(|pr| pr.playing.clone()) } else { None },
                     profile: peer_profile,
@@ -848,6 +851,61 @@ impl Shared {
         snap
     }
 
+    async fn send_peer_update(self: Arc<Self>, node_id: String, body: serde_json::Value) {
+        use crate::MeshError;
+        use axum::body::{Body, to_bytes};
+        use tokio::time::{Duration, timeout};
+
+        if self.state.lock().ring.as_ref().is_some_and(|ring| ring.me.scope == MeshScope::Guest) {
+            return;
+        }
+        let loc = { self.rt.state().prefs.resolved_locale() };
+        let strings = nikgob_core::i18n::mesh_in(loc);
+        let wait = Duration::from_secs(15);
+        let failed = || strings.ask_request_failed.to_owned();
+        let result = async {
+            let req = http::Request::post("/v1/system/update")
+                .header(http::header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body.to_string()))
+                .map_err(|_| failed())?;
+            let response = timeout(wait, self.request(&node_id, req))
+                .await
+                .map_err(|_| strings.ask_no_answer.to_owned())?
+                .map_err(|e| match e {
+                    MeshError::Stopped => strings.mesh_off.to_owned(),
+                    MeshError::NotPaired => strings.ask_not_in_ring.to_owned(),
+                    MeshError::Unreachable(_) => strings.ask_unreachable.to_owned(),
+                    MeshError::Http(_) => failed(),
+                })?;
+            let status = response.status();
+            let bytes = timeout(wait, to_bytes(response.into_body(), 64 * 1024))
+                .await
+                .map_err(|_| strings.ask_no_answer.to_owned())?
+                .map_err(|_| failed())?;
+            if status != http::StatusCode::OK {
+                let message = serde_json::from_slice::<serde_json::Value>(&bytes).ok()
+                    .and_then(|v| v.get("message")?.as_str().map(|s| s.trim().chars().take(256).collect::<String>()))
+                    .filter(|s| !s.is_empty());
+                return Err(message.unwrap_or_else(failed));
+            }
+            serde_json::from_slice::<MeshPeerUpdate>(&bytes).map_err(|_| failed())
+        }.await;
+        let (update, error) = match result {
+            Ok(update) => {
+                if let Some(id) = parse_id(&node_id)
+                    && let Some(p) = self.state.lock().peers.get_mut(&id)
+                    && let Some(presence) = &mut p.presence
+                {
+                    presence.update = Some(update.clone());
+                }
+                self.notify();
+                (Some(update), None)
+            }
+            Err(message) => (None, Some(message)),
+        };
+        self.rt.send(Command::MeshPeerUpdateResult { node_id, update, error });
+    }
+
     pub(crate) async fn command(self: &Arc<Self>, c: Command) {
         match c {
             Command::MeshCreateInvite { scope } => self.create_invite(scope).await,
@@ -887,6 +945,15 @@ impl Shared {
                 }
             }
             Command::MeshSetScope { node_id, scope } => self.set_scope(&node_id, scope),
+            Command::MeshCheckPeerUpdate(node_id) => {
+                tokio::spawn(self.clone().send_peer_update(node_id, serde_json::json!({"action": "check"})));
+            }
+            Command::MeshInstallPeerUpdate(node_id) => {
+                tokio::spawn(self.clone().send_peer_update(node_id, serde_json::json!({"action": "install"})));
+            }
+            Command::MeshSetPeerAutoUpdate { node_id, enabled } => {
+                tokio::spawn(self.clone().send_peer_update(node_id, serde_json::json!({"auto_update": enabled})));
+            }
             Command::MeshClearPairing => {
                 {
                     let mut s = self.state.lock();

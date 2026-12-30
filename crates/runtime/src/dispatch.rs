@@ -894,6 +894,10 @@ impl Worker {
             | Command::MeshForget { .. }
             | Command::MeshSetProfile { .. }
             | Command::MeshSetScope { .. }
+            | Command::MeshCheckPeerUpdate(_)
+            | Command::MeshInstallPeerUpdate(_)
+            | Command::MeshSetPeerAutoUpdate { .. }
+            | Command::MeshPeerUpdateResult { .. }
             | Command::MeshUpdate(_)
             | Command::MeshRestore { .. }
             | Command::MeshClearPairing
@@ -926,6 +930,8 @@ impl Worker {
             Command::CleanStorage(what) => self.clean_storage(what),
             Command::RefreshStorage => self.refresh_storage(),
             Command::CheckForUpdates { manual } => self.check_for_updates(manual),
+            Command::SetAutoUpdate(enabled) => self.set_auto_update(enabled),
+            Command::InstallUpdateNow => self.install_update_now(),
             Command::StartUpdateDownload => self.start_update_download(),
             Command::InstallReadyUpdate => self.install_ready_update(),
             Command::DismissUpdate { skip_version } => self.dismiss_update(skip_version),
@@ -1273,6 +1279,11 @@ mod guest_tests {
         assert!(guest_blocked(&Command::MeshSetEnabled(false)));
         assert!(guest_blocked(&Command::MeshRename { node_id: None, name: "X".into() }));
         assert!(guest_blocked(&Command::MeshRotateKey));
+        assert!(guest_blocked(&Command::MeshCheckPeerUpdate("pi".into())));
+        assert!(guest_blocked(&Command::MeshInstallPeerUpdate("pi".into())));
+        assert!(guest_blocked(&Command::MeshSetPeerAutoUpdate { node_id: "pi".into(), enabled: true }));
+        assert!(guest_blocked(&Command::SetAutoUpdate(true)));
+        assert!(guest_blocked(&Command::InstallUpdateNow));
         assert!(guest_blocked(&Command::MeshAdmitJoinTicket { ticket: "nkj1".into(), scope: nikgob_view::MeshScope::Guest }));
         assert!(guest_blocked(&Command::StreamLogin {
             service: nikgob_core::streaming::Service::Youtube,

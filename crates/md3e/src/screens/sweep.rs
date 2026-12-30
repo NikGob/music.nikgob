@@ -801,6 +801,7 @@ pub fn tab_first(tab: usize) -> SettingId {
         settings_help::TAB_SERVICES => SettingId::SpotifyEnabled,
         settings_help::TAB_DOWNLOADS => SettingId::Preset(Area::Sources),
         settings_help::TAB_NET => SettingId::MeshDevices,
+        settings_help::TAB_STORAGE => SettingId::Storage,
         _ => SettingId::UserName,
     }
 }
@@ -1063,7 +1064,8 @@ mod tests {
         let mut s = Survey::new(survey_state(), [1600.0, 1000.0]);
         for tab in 0..TABS.len() {
             let rows = s.tab(&Prefs::default(), tab);
-            assert!(rows.len() > 5, "tab {tab}: {} rows", rows.len());
+            let minimum = if tab == settings_help::TAB_STORAGE { 3 } else { 6 };
+            assert!(rows.len() >= minimum, "tab {tab}: {} rows", rows.len());
             for r in &rows {
                 assert!(ALL.contains(&r.id), "{:?}", r.id);
                 assert!(!r.label.is_empty() && !r.group.is_empty(), "{:?}", r.id);
@@ -1080,11 +1082,19 @@ mod tests {
                     r.group
                 );
             }
-            if tab == settings_help::TAB_LYRICS {
-                let ids: Vec<SettingId> = rows.iter().map(|r| r.id).collect();
-                assert!(ids.contains(&SettingId::KaraokeModel));
-                assert!(ids.contains(&SettingId::KaraokeCache));
-                assert!(ids.contains(&SettingId::KaraokeShowButton));
+            let ids: Vec<SettingId> = rows.iter().map(|r| r.id).collect();
+            match tab {
+                settings_help::TAB_STORAGE => {
+                    assert_eq!(ids, [SettingId::Storage, SettingId::StreamCache, SettingId::KaraokeCache]);
+                }
+                settings_help::TAB_LYRICS => {
+                    assert!(ids.contains(&SettingId::KaraokeModel));
+                    assert!(ids.contains(&SettingId::KaraokeShowButton));
+                    assert!(!ids.contains(&SettingId::KaraokeCache));
+                }
+                settings_help::TAB_SERVICES => assert!(!ids.contains(&SettingId::StreamCache)),
+                settings_help::TAB_SYSTEM => assert!(!ids.contains(&SettingId::Storage)),
+                _ => {}
             }
         }
     }

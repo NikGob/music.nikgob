@@ -78,6 +78,138 @@ pub struct SliderOutput {
     pub committed: Option<f32>,
 }
 
+#[derive(Clone, Copy)]
+struct SliderTouch {
+    origin: Pos2,
+    last: Pos2,
+    t0: f64,
+    claimed: bool,
+    yielded: bool,
+}
+
+/// The shell tests its edge gesture before drawing the slider. Give a press
+/// that began in the slider's end cap the next pass to resolve its axis.
+pub fn slider_touch_pending(ctx: &Context) -> bool {
+    let pass = ctx.cumulative_pass_nr();
+    !ctx.input(|i| i.pointer.primary_pressed())
+        && ctx.data(|d| d.get_temp::<u64>(Id::new("md3e-slider-pending"))) == Some(pass)
+}
+
+/// Shared by continuous and stepped sliders in scrolling content. The widget
+/// senses clicks only, leaving the scroll area's drag hit intact.
+/// Returns (live pointer, released pointer) in the original track coordinates.
+pub fn scroll_slider_touch(ui: &Ui, id: Id, rect: Rect, padding: Vec2) -> (Option<Pos2>, Option<Pos2>) {
+    let ctx = ui.ctx();
+    let key = id.with("scroll-touch");
+    let (pressed, down, origin, cur, now) = ctx.input(|i| {
+        let p = &i.pointer;
+        (p.primary_pressed(), p.primary_down(), p.press_origin(), p.interact_pos().or(p.latest_pos()), i.time)
+    });
+    let mut touch = ctx.data(|d| d.get_temp::<SliderTouch>(key));
+    if pressed {
+        let clip = ui.clip_rect();
+        let vis = rect.intersect(clip);
+        let hit = Rect::from_x_y_ranges(
+            (vis.left() - padding.x).max(clip.left())..=(vis.right() + padding.x).min(clip.right()),
+            (vis.top() - padding.y).max(clip.top())..=(vis.bottom() + padding.y).min(clip.bottom()),
+        );
+        touch = origin.or(cur)
+            .filter(|&p| {
+                vis.is_positive() && hit.contains(p) && ui.is_rect_visible(rect)
+                    && !press_dismisses(ctx) && !crate::is_pointer_occluded(ctx, p)
+                    && ctx.layer_id_at(p).is_none_or(|layer| layer == ui.layer_id())
+            })
+            .map(|p| SliderTouch { origin: p, last: p, t0: now, claimed: false, yielded: false });
+    }
+    if !ui.is_enabled() || crate::is_scroll_blocked(ctx) {
+        touch = None;
+    }
+    let Some(mut st) = touch else {
+        ctx.data_mut(|d| d.remove::<SliderTouch>(key));
+        return (None, None);
+    };
+    st.last = cur.unwrap_or(st.last);
+    let delta = st.last - st.origin;
+    let (dx, dy) = (delta.x.abs(), delta.y.abs());
+    if !st.claimed && !st.yielded {
+        let axis = crate::drag_axis(ctx);
+        if axis == crate::DragAxis::Vertical || (dy >= 8.0 && dy > dx * 1.15) {
+            st.yielded = true;
+        } else if axis == crate::DragAxis::Horizontal || (dx >= 4.5 && dx >= dy * 0.9)
+            || (now - st.t0 >= 0.14 && delta.length() <= 8.0)
+        {
+            st.claimed = true;
+        }
+    }
+    if !down {
+        ctx.data_mut(|d| d.remove::<SliderTouch>(key));
+        let tap = !st.yielded && delta.length() <= 10.0;
+        return (None, (st.claimed || tap).then_some(st.last));
+    }
+    if st.claimed {
+        crate::set_control_drag(ctx);
+        crate::set_drag_axis(ctx, crate::DragAxis::Horizontal);
+    } else if !st.yielded {
+        let next = ctx.cumulative_pass_nr().saturating_add(1);
+        ctx.data_mut(|d| d.insert_temp(Id::new("md3e-slider-pending"), next));
+    }
+    if !st.yielded {
+        ctx.request_repaint();
+    }
+    ctx.data_mut(|d| d.insert_temp(key, st));
+    (st.claimed.then_some(st.last), None)
+}
+
+fn instant_slider(response: &Response, touch: bool, to_value: impl Fn(Pos2) -> f32) -> (Option<f32>, Option<f32>) {
+    let ctx = &response.ctx;
+    let ignored_id = response.id.with("dismissing-press");
+    let down = ctx.input(|i| i.pointer.any_down());
+    let was_ignored = ctx.data(|d| d.get_temp::<bool>(ignored_id)).unwrap_or(false);
+    let ignored = (down && was_ignored) || (response.is_pointer_button_down_on() && press_dismisses(ctx));
+    ctx.data_mut(|d| d.insert_temp(ignored_id, ignored));
+    if ignored || was_ignored {
+        return (None, None);
+    }
+    let active = response.dragged() || response.is_pointer_button_down_on();
+    let pos = response.interact_pointer_pos();
+    let dragging = pos.filter(|_| active).map(&to_value);
+    if active {
+        crate::set_control_drag(ctx);
+        if touch {
+            crate::set_drag_axis(ctx, crate::DragAxis::Horizontal);
+        }
+    }
+    let released = response.drag_stopped() || response.clicked();
+    let committed = if touch {
+        let key = response.id.with("touch-value");
+        let pass = ctx.cumulative_pass_nr();
+        let last = ctx.data(|d| d.get_temp::<(u64, f32)>(key))
+            .filter(|(at, _)| at.saturating_add(1) == pass)
+            .map(|(_, value)| value);
+        if !down && (released || last.is_some()) {
+            ctx.data_mut(|d| d.remove::<(u64, f32)>(key));
+            ctx.input(|i| i.pointer.interact_pos().or(i.pointer.latest_pos())).map(to_value).or(last)
+        } else {
+            if let Some(value) = dragging {
+                ctx.data_mut(|d| d.insert_temp(key, (pass, value)));
+            }
+            None
+        }
+    } else {
+        pos.filter(|_| released).map(to_value)
+    };
+    (dragging, committed)
+}
+
+fn indicator_rect(ctx: &Context, x: f32, top: f32, size: Vec2) -> Rect {
+    let bounds = ctx.content_rect().shrink(8.0);
+    let y = top - 12.0 - size.y * 0.5;
+    let size = vec2(size.x.max(48.0), size.y.max(44.0));
+    let limit = ((bounds.width() - size.x) * 0.5).max(0.0);
+    let cx = bounds.center().x;
+    Rect::from_center_size(pos2(x.clamp(cx - limit, cx + limit), y), size)
+}
+
 /// A horizontal slider over `0..=1`.
 pub struct Slider {
     id: Id,
@@ -85,6 +217,8 @@ pub struct Slider {
     value: f32,
     track: f32,
     width: f32,
+    in_scroll: bool,
+    touch_padding: Vec2,
     smooth: bool,
     wavy: bool,
     wave: Wave,
@@ -102,6 +236,8 @@ impl Slider {
             value: value.clamp(0.0, 1.0),
             track: 16.0,
             width: f32::INFINITY,
+            in_scroll: false,
+            touch_padding: vec2(12.0, 4.0),
             smooth: false,
             wavy: false,
             wave: Wave::default(),
@@ -137,6 +273,21 @@ impl Slider {
 
     pub fn width(mut self, w: f32) -> Self {
         self.width = w;
+        self
+    }
+
+    pub fn in_scroll(mut self, in_scroll: bool) -> Self {
+        self.in_scroll = in_scroll;
+        self
+    }
+
+    pub fn touch_overhang(mut self, dp: f32) -> Self {
+        self.touch_padding.x = dp.max(0.0);
+        self
+    }
+
+    pub fn touch_vertical_padding(mut self, dp: f32) -> Self {
+        self.touch_padding.y = dp.max(2.0);
         self
     }
 
@@ -189,48 +340,22 @@ impl Slider {
         let height = 44.0;
         let (rect, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
         let id = ui.id().with(self.id);
-        let response = ui.interact(rect, id, Sense::click_and_drag());
+        let touch = crate::is_touch_mode(&ctx);
+        let arbitrate = self.in_scroll && touch;
+        let hit = if touch && !arbitrate { rect.expand2(self.touch_padding) } else { rect };
+        let sense = if arbitrate { Sense::click() } else { Sense::click_and_drag() };
+        let response = ui.interact(hit, id, sense);
         if !crate::suppress_hover(&ctx) && (response.hovered() || response.dragged()) {
             ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
         }
 
         let to_value = |p: Pos2| ((p.x - rect.left()) / rect.width().max(1e-6)).clamp(0.0, 1.0);
-        let mut dragging = None;
-        let mut committed = None;
-        // A press that put a card away is not this slider's, until it is
-        // let go of.
-        let ignored_id = id.with("dismissing-press");
-        let down = ctx.input(|i| i.pointer.any_down());
-        let mut ignored = down && ctx.data(|d| d.get_temp::<bool>(ignored_id)).unwrap_or(false);
-        if response.is_pointer_button_down_on() && press_dismisses(&ctx) {
-            ignored = true;
-        }
-        if ignored {
-            ctx.data_mut(|d| d.insert_temp(ignored_id, true));
+        let (dragging, committed) = if arbitrate {
+            let (live, release) = scroll_slider_touch(ui, id, rect, self.touch_padding);
+            (live.map(to_value), release.map(to_value))
         } else {
-            ctx.data_mut(|d| d.remove::<bool>(ignored_id));
-        }
-        let released = response.drag_stopped() || response.clicked();
-        if !ignored
-            && let Some(p) = response.interact_pointer_pos()
-            && (response.dragged() || response.is_pointer_button_down_on())
-        {
-            dragging = Some(to_value(p));
-        }
-        if !ignored
-            && (dragging.is_some() || response.dragged() || response.is_pointer_button_down_on())
-        {
-            crate::set_control_drag(&ctx);
-        }
-        let was_ignored = ctx.data(|d| d.get_temp::<bool>(ignored_id.with("last"))).unwrap_or(false);
-        if released
-            && !ignored
-            && !was_ignored
-            && let Some(p) = response.interact_pointer_pos()
-        {
-            committed = Some(to_value(p));
-        }
-        ctx.data_mut(|d| d.insert_temp(ignored_id.with("last"), ignored));
+            instant_slider(&response, touch, to_value)
+        };
         let value = dragging.or(committed).unwrap_or(self.value);
         let paint_value = if !self.smooth {
             value
@@ -469,10 +594,7 @@ impl Slider {
                     let font = TypeRole::LabelLarge.font_id();
                     let galley = ui.painter().layout_no_wrap(text, font, st.tooltip_fg);
                     let size = galley.size() + vec2(32.0, 20.0);
-                    let bubble = Rect::from_center_size(
-                        pos2(x, rect.top() - 12.0 - size.y * 0.5),
-                        vec2(size.x.max(48.0), size.y.max(44.0)),
-                    );
+                    let bubble = indicator_rect(&ctx, x, rect.top(), size);
                     let layer = ui.ctx().layer_painter(egui::LayerId::new(
                         egui::Order::Tooltip,
                         id.with("indicator"),
@@ -641,10 +763,7 @@ impl Slider {
                     let font = TypeRole::LabelLarge.font_id();
                     let galley = ui.painter().layout_no_wrap(text, font, s.inverse_on_surface);
                     let size = galley.size() + vec2(32.0, 20.0);
-                    let bubble = Rect::from_center_size(
-                        pos2(x, rect.top() - 12.0 - size.y * 0.5),
-                        vec2(size.x.max(48.0), size.y.max(44.0)),
-                    );
+                    let bubble = indicator_rect(&ctx, x, rect.top(), size);
                     let layer = ui.ctx().layer_painter(egui::LayerId::new(
                         egui::Order::Tooltip,
                         id.with("indicator"),
@@ -990,6 +1109,95 @@ mod tests {
         crate::typography::install_fonts(&mut fonts);
         ctx.set_fonts(fonts);
         ctx
+    }
+
+    #[test]
+    fn touch_in_a_scroll_area_yields_vertically_and_tracks_horizontally_through_lift() {
+        use crate::touch_test::{button, frame};
+        use egui::Event::PointerMoved;
+
+        for vertical in [true, false] {
+            let ctx = crate::touch_test::context();
+            let step = |events| frame(&ctx, events, |ui| {
+                let so = crate::vertical_scroll(ui, "page", false, true).show(ui, |ui| {
+                    ui.add_space(220.0);
+                    let output = ui.with_layout(egui::Layout::top_down(egui::Align::Center), |ui| {
+                        Slider::new("test", 0.0).in_scroll(true).width(280.0).show(ui)
+                    }).inner;
+                    ui.add_space(1800.0);
+                    (output.response.rect, output.dragging, output.committed)
+                });
+                (so.inner, so.state.offset.y, crate::is_control_drag(ui.ctx()))
+            });
+            step(vec![]);
+            let ((track, _, _), _, _) = step(vec![]);
+            assert_eq!(track.height(), 44.0);
+            let start = track.center();
+            let ((_, live, commit), _, _) = step(button(start, true));
+            assert_eq!((live, commit), (None, None));
+            if vertical {
+                let end = start - vec2(4.0, 115.0);
+                for p in [start - vec2(1.0, 15.0), end] {
+                    let ((_, live, commit), y, claimed) = step(vec![PointerMoved(p)]);
+                    assert_eq!((live, commit, claimed), (None, None, false));
+                    assert!(y > 0.0);
+                }
+                let ((_, live, commit), y, _) = step(button(end, false));
+                assert_eq!((live, commit), (None, None));
+                assert!(y >= 100.0);
+            } else {
+                let ((_, live, commit), y, claimed) = step(vec![PointerMoved(start + vec2(70.0, -30.0))]);
+                assert_eq!((live, commit, y, claimed), (Some(0.75), None, 0.0, true));
+                let ((_, live, commit), y, _) = step(button(track.right_center() - vec2(0.0, 60.0), false));
+                assert_eq!((live, commit, y), (None, Some(1.0), 0.0));
+                let left = track.left_center() - vec2(8.0, 0.0);
+                step(button(left, true));
+                assert_eq!(step(vec![PointerMoved(left + vec2(5.0, 0.0))]).0.1, Some(0.0));
+                assert_eq!(step(button(start, false)).0.2, Some(0.5));
+                let tap = start - vec2(70.0, 0.0);
+                step(button(tap, true));
+                assert_eq!(step(button(tap, false)).0.2, Some(0.25));
+            }
+        }
+    }
+
+    #[test]
+    fn horizontally_clipped_scroll_slider_ignores_press_outside_clip_rect() {
+        use crate::touch_test::{button, frame};
+        use egui::Event::PointerMoved;
+
+        let ctx = crate::touch_test::context();
+        let clip = Rect::from_min_max(pos2(100.0, 20.0), pos2(260.0, 200.0));
+        let slot = Rect::from_min_size(pos2(60.0, 80.0), vec2(280.0, 44.0));
+        let step = |events| frame(&ctx, events, |ui| {
+            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(slot).id_salt("clipped-wrap"));
+            child.set_clip_rect(clip);
+            let output = Slider::new("clipped", 0.5).in_scroll(true).width(280.0).show(&mut child);
+            (output.dragging, output.committed, crate::is_control_drag(ui.ctx()))
+        });
+        step(vec![]);
+        step(vec![]);
+        let cy = slot.center().y;
+
+        // Just outside left clip boundary (inside unclamped 12 dp overhang): ignored.
+        let outside_l = pos2(clip.left() - 4.0, cy);
+        assert_eq!(step(button(outside_l, true)), (None, None, false));
+        assert_eq!(step(vec![PointerMoved(pos2(200.0, cy))]), (None, None, false));
+        assert_eq!(step(button(pos2(200.0, cy), false)), (None, None, false));
+
+        // Just outside right clip boundary (inside unclamped 12 dp overhang): ignored.
+        let outside_r = pos2(clip.right() + 4.0, cy);
+        assert_eq!(step(button(outside_r, true)), (None, None, false));
+        assert_eq!(step(vec![PointerMoved(pos2(160.0, cy))]), (None, None, false));
+        assert_eq!(step(button(pos2(160.0, cy), false)), (None, None, false));
+
+        // Inside horizontal clip boundary: tracks and commits normally.
+        let inside = pos2(120.0, cy);
+        assert_eq!(step(button(inside, true)), (None, None, false));
+        let (live, commit, claimed) = step(vec![PointerMoved(pos2(200.0, cy))]);
+        assert!(live.is_some() && commit.is_none() && claimed);
+        let (_, commit, _) = step(button(pos2(200.0, cy), false));
+        assert!(commit.is_some());
     }
 
     /// A click on a slider that only puts a card away (it was up the frame

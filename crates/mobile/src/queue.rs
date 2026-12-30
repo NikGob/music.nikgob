@@ -154,6 +154,20 @@ struct QueueItem<'a> {
     is_current: bool,
 }
 
+/// Row appearance for a single queue entry: only the exact active queue
+/// position is marked as playing, never duplicate occurrences of the same
+/// track elsewhere in `prev` or `next`.
+fn queue_row_look(it: &QueueItem<'_>, state: &ViewState, has_mesh_peer: bool, handle: bool, lifted: bool) -> Look {
+    Look {
+        playing: it.is_current,
+        swipe_next: false,
+        swipe_remove: !lifted && !it.is_current,
+        more: false,
+        handle: lifted || handle,
+        ..Look::list_with_peer(it.track, state, has_mesh_peer)
+    }
+}
+
 impl QueueSheet {
     pub fn is_open(&self) -> bool {
         self.open || self.naming
@@ -848,13 +862,7 @@ impl QueueSheet {
             let row_id = Id::new(("phone-queue-row", it.key));
             let mut cui = ui.new_child(egui::UiBuilder::new().max_rect(r).id_salt(("phone-queue-row", it.key)));
             let handle = can_reorder && it.entry.is_some();
-            let look = Look {
-                swipe_next: false,
-                swipe_remove: !it.is_current,
-                more: false,
-                handle,
-                ..Look::list_with_peer(it.track, state, has_mesh_peer)
-            };
+            let look = queue_row_look(&it, state, has_mesh_peer, handle, false);
             let o = rows::track(&mut cui, r, row_id, it.track, look, state);
             if !suppress_clicks {
                 if o.tap && !it.is_current
@@ -912,7 +920,7 @@ impl QueueSheet {
             );
             let row_id = Id::new(("phone-queue-row", it.key));
             let mut cui = ui.new_child(egui::UiBuilder::new().max_rect(rect).id_salt(("phone-queue-row", it.key)));
-            let look = Look { swipe_next: false, swipe_remove: false, more: false, handle: true, ..Look::list_with_peer(it.track, state, has_mesh_peer) };
+            let look = queue_row_look(&it, state, has_mesh_peer, true, true);
             let o = rows::track(&mut cui, rect, row_id, it.track, look, state);
             if let Some(h) = o.handle {
                 if h.dragged() || h.drag_stopped() {
@@ -1478,6 +1486,177 @@ mod tests {
         out.extend(step(&ctx, &mut sheet, &state, &mut t, release(confirm_rect.center())));
         assert_eq!(out, vec![Command::ClearQueue]);
         assert!(sheet.clear_confirm_until.is_none());
+    }
+
+    #[test]
+    fn duplicate_tracks_in_queue_highlight_only_the_active_entry() {
+        let ctx = test_ctx();
+        let scheme = Theme::get(&ctx).scheme;
+        let track_a = track_row(0);
+        let track_b = track_row(1);
+        assert_ne!(track_a.id, track_b.id);
+
+        // Queue: [track_a (entry 10), track_b (entry 20), track_a (entry 30)].
+        // Case 1: entry 10 at index 0 is active; entry 30 at index 2 is a duplicate.
+        let mut state_at_0 = ViewState::default();
+        state_at_0.player.status = nikgob_view::Status::Playing;
+        state_at_0.player.current = Some(track_a.clone());
+        state_at_0.queue.current = Some(track_a.clone());
+        state_at_0.queue.current_entry = Some(10);
+        state_at_0.queue.next = vec![
+            nikgob_view::QueueEntry { entry: 20, track: track_b.clone(), why: None },
+            nikgob_view::QueueEntry { entry: 30, track: track_a.clone(), why: None },
+        ];
+
+        // Case 2: same three entries, now entry 30 at index 2 is active; entry 10 is in prev.
+        let mut state_at_2 = ViewState::default();
+        state_at_2.player.status = nikgob_view::Status::Playing;
+        state_at_2.player.current = Some(track_a.clone());
+        state_at_2.queue.prev = vec![
+            nikgob_view::QueueEntry { entry: 10, track: track_a.clone(), why: None },
+            nikgob_view::QueueEntry { entry: 20, track: track_b.clone(), why: None },
+        ];
+        state_at_2.queue.current = Some(track_a.clone());
+        state_at_2.queue.current_entry = Some(30);
+
+        // Lists outside the queue still highlight by track_id.
+        assert!(Look::list_with_peer(&track_a, &state_at_0, false).playing);
+        assert!(!Look::list_with_peer(&track_b, &state_at_0, false).playing);
+
+        let mut sheet = QueueSheet::default();
+        sheet.open = true;
+        sheet.height.hold(HIGH, 0.0);
+        let mut t = 0.0;
+
+        let run_frame = |sheet: &mut QueueSheet,
+                         state: &ViewState,
+                         t: &mut f64,
+                         dt: f64,
+                         events: Vec<egui::Event>|
+         -> (egui::FullOutput, Vec<Command>, HashMap<u64, Rect>) {
+            *t += dt;
+            let mut out = Vec::new();
+            let mut rects = HashMap::new();
+            let mut frame = ctx.run_ui(
+                egui::RawInput { screen_rect: Some(SCREEN), time: Some(*t), events, ..Default::default() },
+                |ui| {
+                    nikgob_md3e::update_drag_axis(ui.ctx(), 6.0);
+                    sheet.show(ui.ctx(), state, 0.0, &mut out);
+                    // Read each row's rect before `end_pass` swaps `this_pass` and `prev_pass`,
+                    // so moving rows never compare against the previous pass's rect.
+                    for entry in [10_u64, 20, 30] {
+                        if let Some(resp) = ui.ctx().read_response(Id::new(("phone-queue-row", entry))) {
+                            rects.insert(entry, resp.rect);
+                        }
+                    }
+                },
+            );
+            frame.textures_delta.clear();
+            (frame, out, rects)
+        };
+
+        let near_color = |a: egui::Color32, b: egui::Color32| {
+            a.r().abs_diff(b.r()) <= 2
+                && a.g().abs_diff(b.g()) <= 2
+                && a.b().abs_diff(b.b()) <= 2
+                && a.a().abs_diff(b.a()) <= 2
+        };
+
+        let inspect_row = |frame: &egui::FullOutput, row: Rect| -> (bool, bool, usize) {
+            let mark = rows::current_mark(row);
+            let thumb = rows::thumb_rect(row);
+            let scrim_fill = egui::Color32::from_black_alpha(110);
+            let mut has_bg = false;
+            let mut has_scrim = false;
+            let mut eq_bars = 0usize;
+            for clipped in &frame.shapes {
+                match &clipped.shape {
+                    egui::Shape::Rect(r) => {
+                        if near_color(r.fill, scheme.secondary_container)
+                            && (r.rect.width() - mark.width()).abs() < 1.5
+                            && (r.rect.height() - mark.height()).abs() < 1.5
+                            && (r.rect.center() - mark.center()).length() < 1.5
+                        {
+                            has_bg = true;
+                        }
+                        if r.fill == scrim_fill
+                            && (r.rect.width() - thumb.width()).abs() < 1.5
+                            && (r.rect.height() - thumb.height()).abs() < 1.5
+                            && (r.rect.center() - thumb.center()).length() < 1.5
+                        {
+                            has_scrim = true;
+                        }
+                        if r.fill == egui::Color32::WHITE
+                            && r.rect.width() < 8.0
+                            && thumb.contains_rect(r.rect)
+                        {
+                            eq_bars += 1;
+                        }
+                    }
+                    egui::Shape::Path(p) => {
+                        if p.fill == egui::Color32::WHITE
+                            && !p.points.is_empty()
+                            && p.points.iter().all(|pt| thumb.contains(*pt))
+                        {
+                            eq_bars += 1;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            (has_bg, has_scrim, eq_bars)
+        };
+
+        // Case 1: only entry 10 (index 0) is highlighted; duplicate entry 30 (index 2) is not.
+        // Frame 0 is egui's invisible Area sizing pass (`AreaState` is not yet cached); frame 1 paints the sheet.
+        let _ = run_frame(&mut sheet, &state_at_0, &mut t, 0.016, Vec::new());
+        let (frame0, _, rects0) = run_frame(&mut sheet, &state_at_0, &mut t, 0.016, Vec::new());
+        let r10 = rects0[&10];
+        let r20 = rects0[&20];
+        let r30 = rects0[&30];
+        assert_eq!(inspect_row(&frame0, r10), (true, true, 4), "active entry 10 must be highlighted with equalizer");
+        assert_eq!(inspect_row(&frame0, r20), (false, false, 0), "entry 20 must not be highlighted");
+        assert_eq!(inspect_row(&frame0, r30), (false, false, 0), "duplicate entry 30 must not be highlighted");
+
+        // Tapping the duplicate row jumps to entry 30 specifically.
+        let tap_30 = pos2(r30.left() + 120.0, r30.center().y);
+        let _ = run_frame(&mut sheet, &state_at_0, &mut t, 0.016, move_to(tap_30));
+        let _ = run_frame(&mut sheet, &state_at_0, &mut t, 0.016, press(tap_30));
+        let (_, tap_out, _) = run_frame(&mut sheet, &state_at_0, &mut t, 0.016, release(tap_30));
+        assert_eq!(tap_out, vec![Command::PlayQueueEntry(30)]);
+
+        // Lifting (dragging) the duplicate row must also never mark it as playing.
+        let handle_30 = pos2(r30.right() - 28.0, r30.center().y);
+        let lifted_pos = pos2(handle_30.x, handle_30.y - 12.0);
+        let _ = run_frame(&mut sheet, &state_at_0, &mut t, 0.016, move_to(handle_30));
+        let _ = run_frame(&mut sheet, &state_at_0, &mut t, 0.016, Vec::new());
+        let _ = run_frame(&mut sheet, &state_at_0, &mut t, 0.016, press(handle_30));
+        let _ = run_frame(&mut sheet, &state_at_0, &mut t, 0.016, move_to(lifted_pos));
+        assert_eq!(sheet.reorder.map(|r| r.entry), Some(30), "duplicate entry 30 should be lifted");
+        let (drag_frame, _, drag_rects) = run_frame(&mut sheet, &state_at_0, &mut t, 0.016, move_to(lifted_pos));
+        assert_eq!(inspect_row(&drag_frame, drag_rects[&10]), (true, true, 4), "active entry 10 stays highlighted during drag");
+        assert_eq!(inspect_row(&drag_frame, drag_rects[&30]), (false, false, 0), "lifted duplicate entry 30 must not be highlighted");
+        let _ = run_frame(&mut sheet, &state_at_0, &mut t, 0.016, release(lifted_pos));
+        let _ = run_frame(&mut sheet, &state_at_0, &mut t, 0.016, Vec::new());
+        assert!(sheet.reorder.is_none());
+
+        // Case 2: active entry moves to entry 30 (index 2); settle highlight & drop springs and verify
+        // only entry 30 is highlighted while former active duplicate entry 10 in prev is not.
+        let _ = run_frame(&mut sheet, &state_at_2, &mut t, 0.016, Vec::new());
+        let (frame2, _, rects2) = run_frame(&mut sheet, &state_at_2, &mut t, 1.0, Vec::new());
+        let r10_after = rects2[&10];
+        let r20_after = rects2[&20];
+        let r30_after = rects2[&30];
+        assert_eq!(inspect_row(&frame2, r10_after), (false, false, 0), "played duplicate entry 10 must no longer be highlighted");
+        assert_eq!(inspect_row(&frame2, r20_after), (false, false, 0), "entry 20 must not be highlighted");
+        assert_eq!(inspect_row(&frame2, r30_after), (true, true, 4), "active entry 30 must be highlighted with equalizer");
+
+        // Tapping the earlier duplicate in prev jumps back to entry 10 specifically.
+        let tap_10 = pos2(r10_after.left() + 120.0, r10_after.center().y);
+        let _ = run_frame(&mut sheet, &state_at_2, &mut t, 0.016, move_to(tap_10));
+        let _ = run_frame(&mut sheet, &state_at_2, &mut t, 0.016, press(tap_10));
+        let (_, tap_back_out, _) = run_frame(&mut sheet, &state_at_2, &mut t, 0.016, release(tap_10));
+        assert_eq!(tap_back_out, vec![Command::PlayQueueEntry(10)]);
     }
 }
 

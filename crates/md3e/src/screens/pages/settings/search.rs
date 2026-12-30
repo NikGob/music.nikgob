@@ -82,10 +82,14 @@ fn visibility_key(state: &ViewState) -> u64 {
     if !state.downloads.sources.is_empty() {
         bits |= 1 << 12;
         for (i, k) in SourceKey::ALL.iter().enumerate() {
-            if i < 50 && state.downloads.sources.iter().any(|v| v.key == *k && v.available) {
+            // Bits 62 and 63 track the two independent karaoke visibility conditions.
+            if i < 49 && state.downloads.sources.iter().any(|v| v.key == *k && v.available) {
                 bits |= 1u64 << (13 + i);
             }
         }
+    }
+    if state.karaoke.cache_bytes > 0 {
+        bits |= 1 << 62;
     }
     if state.karaoke.available {
         bits |= 1u64 << 63;
@@ -148,9 +152,8 @@ fn is_visible(id: SettingId, own_build: bool, state: Option<&ViewState>) -> bool
                     .iter()
                     .any(|v| v.key == k && (v.available || matches!(k, SourceKey::Torrents | SourceKey::Soulseek)))
         }
-        SettingId::KaraokeModel | SettingId::KaraokeCache | SettingId::KaraokeShowButton => {
-            st.karaoke.available
-        }
+        SettingId::KaraokeCache => st.karaoke.available || st.karaoke.cache_bytes > 0,
+        SettingId::KaraokeModel | SettingId::KaraokeShowButton => st.karaoke.available,
         _ => true,
     }
 }
@@ -815,13 +818,19 @@ mod tests {
     }
 
     #[test]
-    fn storage_search_opens_system_in_both_languages() {
+    fn storage_search_opens_storage_in_both_languages() {
         for query in ["хранилище", "очистить кеш", "место", "storage", "cache cleanup", "temporary files"] {
             let hits = search_unified(query, false, false);
             assert!(
-                hits.iter().any(|h| h.id == SettingId::Storage && h.id.tab() == super::super::settings_help::TAB_SYSTEM),
+                hits.iter().any(|h| h.id == SettingId::Storage && h.id.tab() == super::super::settings_help::TAB_STORAGE),
                 "{query:?}: {hits:?}"
             );
+        }
+        for id in [SettingId::StreamCache, SettingId::KaraokeCache] {
+            for loc in [Locale::Ru, Locale::En] {
+                let hits = search_unified(id.label_in(loc), false, false);
+                assert!(hits.iter().any(|h| h.id == id && h.id.tab() == super::super::settings_help::TAB_STORAGE));
+            }
         }
     }
 
@@ -835,6 +844,12 @@ mod tests {
             SettingId::KaraokeModel | SettingId::KaraokeCache | SettingId::KaraokeShowButton
         )));
 
+        let before = visibility_key(&st);
+        st.karaoke.cache_bytes = 1024;
+        assert_ne!(before, visibility_key(&st));
+        assert!(is_visible(SettingId::KaraokeCache, false, Some(&st)));
+        assert!(!is_visible(SettingId::KaraokeModel, false, Some(&st)));
+        st.karaoke.cache_bytes = 0;
         st.karaoke.available = true;
         let ru = search_unified_for("караоке", false, true, Some(&st));
         assert!(ru.iter().any(|h| h.id == SettingId::KaraokeModel));
