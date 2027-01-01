@@ -320,7 +320,13 @@ fn length_of(s: &str) -> Option<u32> {
         if parts.len() > 3 || parts.iter().any(|p| p.is_empty() || !p.chars().all(|c| c.is_ascii_digit())) {
             return None;
         }
-        return Some(parts.iter().fold(0u32, |acc, p| acc * 60 + p.parse::<u32>().unwrap_or(0)) * 1000);
+        return parts
+            .iter()
+            .try_fold(0u32, |acc, p| {
+                let v = p.parse::<u32>().ok()?;
+                acc.checked_mul(60)?.checked_add(v)
+            })
+            .and_then(|s| s.checked_mul(1000));
     }
     let secs: f64 = s.parse().ok()?;
     (secs.is_finite() && secs > 0.0).then(|| (secs * 1000.0).round() as u32)
@@ -791,7 +797,9 @@ impl Source for Archive {
                 async move {
                     let base = before.load(Ordering::Relaxed);
                     let step: Progress = Arc::new(move |done, _| progress(base + done, None));
-                    let path = self.file(item, &name, &dest.join(&out), &step).await?;
+                    let safe_out = crate::http::safe_handle_file(&out, "flac");
+                    let target = crate::http::safe_child_path(dest, &safe_out)?;
+                    let path = self.file(item, &name, &target, &step).await?;
                     before.fetch_add(std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0), Ordering::Relaxed);
                     Ok(path)
                 }

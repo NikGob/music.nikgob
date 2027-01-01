@@ -111,13 +111,19 @@ impl Worlds {
         let max = max_offset(view, w, n);
         let now = anim::now(&ctx);
 
+        let layer_id = ui.layer_id();
+        let covered = |p: Pos2| {
+            ctx.layer_id_at(p)
+                .is_some_and(|top| top != layer_id && top.order >= layer_id.order)
+        };
         let blocked = nikgob_md3e::is_control_drag(&ctx) || nikgob_md3e::is_scroll_blocked(&ctx);
         let mut suppress_tap = false;
         let (pressed, down, origin, pos, velocity) = ctx.input(|i| {
             let p = &i.pointer;
             (p.primary_pressed(), p.primary_down(), p.press_origin(), p.interact_pos().or(p.latest_pos()), p.velocity().x)
         });
-        if blocked {
+        let pull_covered = self.pull.is_some_and(|p| covered(p.origin));
+        if blocked || pull_covered {
             if let Some(p) = self.pull.take()
                 && p.sideways == Some(true)
             {
@@ -127,6 +133,7 @@ impl Worlds {
             }
         } else if pressed
             && let Some(o) = origin
+            && !covered(o)
             && !nikgob_md3e::is_pointer_occluded(&ctx, o)
             && ui.clip_rect().intersect(row).contains(o)
             && n > 1
@@ -334,5 +341,62 @@ mod tests {
         assert_eq!(settle(step - 40.0, -900.0, step, max), 0.0, "and back");
         assert_eq!(settle(-30.0, -900.0, step, max), 0.0, "never before the first");
         assert_eq!(settle(max + 50.0, 900.0, step, max), max, "never past the last");
+    }
+
+    #[test]
+    fn foreground_overlay_blocks_world_carousel_pull() {
+        use crate::gesture::touch_test::{button, context, frame};
+        use egui::{Area, Event::PointerMoved, Order};
+
+        let ctx = context();
+        let mut state = ViewState::default();
+        state.home.worlds = (0..3)
+            .map(|i| World {
+                key: i.to_string(),
+                title: "World".into(),
+                kind: Default::default(),
+                release: None,
+                cover: None,
+                cover_hd: None,
+                kicker: String::new(),
+                facts: String::new(),
+                heard: 0,
+                total: 1,
+                start: Default::default(),
+                playing: false,
+                primary: vec![nikgob_view::TrackId::new()],
+                primary_tip: String::new(),
+                shuffled: vec![],
+                albums: vec![],
+                cards: vec![],
+            })
+            .collect();
+
+        let mut worlds = Worlds::default();
+        let mut step = |events| {
+            frame(&ctx, events, |ui| {
+                let mut out = Vec::new();
+                let nav = worlds.show_row(ui, &state, &mut out);
+                Area::new(Id::new("world-cover"))
+                    .order(Order::Foreground)
+                    .fixed_pos(Pos2::ZERO)
+                    .constrain(false)
+                    .fade_in(false)
+                    .show(ui.ctx(), |ui| {
+                        ui.allocate_exact_size(vec2(392.0, 852.0), Sense::click_and_drag());
+                    });
+                nav
+            })
+        };
+
+        step(vec![]);
+        step(vec![]);
+        let start = pos2(240.0, 68.0);
+        step(button(start, true));
+        step(vec![PointerMoved(start - vec2(40.0, 2.0))]);
+        let nav = step(button(start - vec2(120.0, 2.0), false));
+        assert!(nav.is_none());
+        assert!(worlds.pull.is_none());
+        assert_eq!(worlds.x.target(), 0.0);
     }
 }

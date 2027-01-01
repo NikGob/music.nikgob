@@ -382,7 +382,7 @@ struct Run {
 /// One draw of Gamma(`shape`, 1) (Marsaglia–Tsang; a shape below one is
 /// lifted by a uniform's power).
 fn gamma(rng: &mut Rng, shape: f32) -> f32 {
-    let shape = f64::from(shape.max(1e-3));
+    let shape = if shape.is_finite() { f64::from(shape.clamp(1e-3, 1e6)) } else { 1.0 };
     if shape < 1.0 {
         let u = rng.f64().max(f64::MIN_POSITIVE);
         return gamma(rng, (shape + 1.0) as f32) * u.powf(1.0 / shape) as f32;
@@ -406,9 +406,12 @@ fn gamma(rng: &mut Rng, shape: f32) -> f32 {
 
 /// One draw of Beta(`a`, `b`).
 pub fn beta(rng: &mut Rng, a: f32, b: f32) -> f32 {
+    if !a.is_finite() || !b.is_finite() {
+        return 0.5;
+    }
     let x = gamma(rng, a);
     let y = gamma(rng, b);
-    if x + y <= 0.0 { 0.5 } else { x / (x + y) }
+    if !x.is_finite() || !y.is_finite() || x + y <= 0.0 { 0.5 } else { x / (x + y) }
 }
 
 /// The cluster key of the library track at `i` (see the module docs).

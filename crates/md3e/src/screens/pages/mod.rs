@@ -948,7 +948,7 @@ impl PageState {
         state: &ViewState,
         out: &mut Vec<Command>,
     ) -> Option<Route> {
-        if Menu::context_idle(row, row.id.with("ctx")) {
+        if Menu::context_idle(row, ("track-menu", row.id.with("ctx"))) {
             return None;
         }
         let wish = widgets::WishIndex::of(&row.ctx, &state.downloads.wishlist);

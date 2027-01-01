@@ -1396,9 +1396,10 @@ impl Inner {
                 adopted = true;
                 // Cancel all losing candidates; the adopted winner stays live on `stop`.
                 batch_cancel.cancel();
-                info!("soulseek: distributed parent {user} (branch level {})", l + 1);
+                let next_level = l.saturating_add(1);
+                info!("soulseek: distributed parent {user} (branch level {next_level})");
                 let _ = self.server_send(ToServer::HaveNoParent(false));
-                let _ = self.server_send(ToServer::BranchLevel((l + 1).max(1) as u32));
+                let _ = self.server_send(ToServer::BranchLevel(next_level.max(1) as u32));
                 let _ = self.server_send(ToServer::BranchRoot(root.clone().unwrap_or_else(|| user.clone())));
             }
             self.on_search(&from, token, &query);

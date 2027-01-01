@@ -55,6 +55,11 @@ impl OfflineDevice {
         paused: Arc<AtomicBool>,
         sh: Arc<Shared>,
     ) -> Self {
+        let options = OfflineOptions {
+            sample_rate: options.sample_rate.max(1),
+            channels: options.channels.max(1),
+            block_frames: options.block_frames.max(1),
+        };
         handle.configure(options.sample_rate, options.channels);
         Self {
             options,
@@ -152,6 +157,8 @@ impl OfflineDevice {
     /// `configure`, exactly like a real reopen, and carries on from the same
     /// position.
     pub fn reconfigure(&mut self, sample_rate: u32, channels: u16) {
+        let sample_rate = sample_rate.max(1);
+        let channels = channels.max(1);
         self.options.sample_rate = sample_rate;
         self.options.channels = channels;
         self.handle.configure(sample_rate, channels);

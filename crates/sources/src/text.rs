@@ -185,14 +185,90 @@ const JUNK: &[&str] = &[
     "official video", "official music video", "music video", "lyric video", "lyrics", "audio",
 ];
 
+/// Lowercases `s` while recording, for every byte of the lowercased output,
+/// the `(orig_start, orig_end)` UTF-8 byte span of the source char in `s`.
+fn lowercase_with_spans(s: &str) -> (String, Vec<(usize, usize)>) {
+    let mut lower = String::with_capacity(s.len());
+    let mut spans = Vec::with_capacity(s.len());
+    for (orig_start, ch) in s.char_indices() {
+        let orig_end = orig_start + ch.len_utf8();
+        for lch in ch.to_lowercase() {
+            let len = lch.len_utf8();
+            lower.push(lch);
+            for _ in 0..len {
+                spans.push((orig_start, orig_end));
+            }
+        }
+    }
+    (lower, spans)
+}
+
+/// Finds the first case-insensitive occurrence of lowercase `needle` in `hay`,
+/// returning `(start, end)` UTF-8 byte offsets in `hay` on exact char boundaries.
+fn find_nocase(hay: &str, needle: &str) -> Option<(usize, usize)> {
+    if needle.is_empty() {
+        return None;
+    }
+    let (lower, spans) = lowercase_with_spans(hay);
+    for (at, _) in lower.match_indices(needle) {
+        let end = at + needle.len();
+        let starts_at_char = at == 0 || spans[at - 1] != spans[at];
+        let ends_at_char = end == spans.len() || spans[end - 1] != spans[end];
+        if starts_at_char && ends_at_char {
+            return Some((spans[at].0, spans[end - 1].1));
+        }
+    }
+    None
+}
+
+/// Finds the last case-insensitive occurrence of lowercase `needle` in `hay`,
+/// returning `(start, end)` UTF-8 byte offsets in `hay` on exact char boundaries.
+fn rfind_nocase(hay: &str, needle: &str) -> Option<(usize, usize)> {
+    if needle.is_empty() {
+        return None;
+    }
+    let (lower, spans) = lowercase_with_spans(hay);
+    for (at, _) in lower.rmatch_indices(needle) {
+        let end = at + needle.len();
+        let starts_at_char = at == 0 || spans[at - 1] != spans[at];
+        let ends_at_char = end == spans.len() || spans[end - 1] != spans[end];
+        if starts_at_char && ends_at_char {
+            return Some((spans[at].0, spans[end - 1].1));
+        }
+    }
+    None
+}
+
+/// Finds the first whole-word case-insensitive occurrence of lowercase `needle`
+/// in `hay`, returning `(start, end)` UTF-8 byte offsets in `hay`.
+fn find_word_nocase(hay: &str, needle: &str) -> Option<(usize, usize)> {
+    if needle.is_empty() {
+        return None;
+    }
+    let (lower, spans) = lowercase_with_spans(hay);
+    for (at, _) in lower.match_indices(needle) {
+        let end = at + needle.len();
+        let before = lower[..at].chars().next_back();
+        let after = lower[end..].chars().next();
+        if before.is_some_and(char::is_alphanumeric) || after.is_some_and(char::is_alphanumeric) {
+            continue;
+        }
+        let starts_at_char = at == 0 || spans[at - 1] != spans[at];
+        let ends_at_char = end == spans.len() || spans[end - 1] != spans[end];
+        if starts_at_char && ends_at_char {
+            return Some((spans[at].0, spans[end - 1].1));
+        }
+    }
+    None
+}
+
 fn strip_junk(s: &str) -> String {
     // "//speed up//", "| speed up", "(sped up)": the marks go, then the words.
     let mut out = s.replace("//", " ").replace(['|', '｜'], " ");
-    let lower = out.to_lowercase();
     for j in JUNK {
-        if let Some(at) = lower.rfind(j) {
+        if let Some((at, end)) = rfind_nocase(&out, j) {
             // Only at the end: "Audio" inside a real title stays.
-            if lower[at + j.len()..].trim().is_empty() && at > 0 {
+            if out[end..].trim().is_empty() && at > 0 {
                 out.truncate(at);
             }
         }
@@ -322,13 +398,9 @@ fn contains_word(hay: &str, w: &str) -> bool {
 /// Vol. 2 (Original Soundtrack)" → "Cyberpunk 2077 Radio Vol. 2".
 pub fn album_core(raw: &str) -> String {
     let mut s = search_title(raw);
-    let lower = s.to_lowercase();
     for w in OST_WORDS {
-        if let Some(at) = lower.find(w)
-            && contains_word(&lower, w)
-        {
-            let rest = &s[at + w.len()..];
-            s = format!("{}{}", &s[..at], rest);
+        if let Some((at, end)) = find_word_nocase(&s, w) {
+            s = format!("{}{}", &s[..at], &s[end..]);
             break;
         }
     }
@@ -345,9 +417,8 @@ pub fn franchise_of(raw: &str) -> Option<String> {
     let open = raw.find('(')?;
     let close = raw.rfind(')')?;
     let inner = raw.get(open + 1..close)?;
-    let lower = inner.to_lowercase();
     for w in ["credits song", "theme song", "main theme", "ending theme", "opening theme", "soundtrack"] {
-        if let Some(at) = lower.find(w) {
+        if let Some((at, _)) = find_nocase(inner, w) {
             let name = inner[..at].trim().trim_start_matches("from ").trim_start_matches("from the ").trim();
             if name.chars().filter(|c| c.is_alphanumeric()).count() >= 3 {
                 return Some(name.to_owned());
@@ -626,5 +697,19 @@ mod tests {
         assert_eq!(embedded_credit("Martian 「火星人」"), None);
         let dual = title_forms("Martian 「火星人」");
         assert!(dual.contains(&"火星人".to_owned()) && dual.contains(&"Martian".to_owned()), "{dual:?}");
+    }
+
+    #[test]
+    fn length_changing_unicode_lowercase_never_panics_or_corrupts() {
+        // `'İ'` (2B -> 3B "i\u{307}") and `'K'` (3B -> 1B "k") shift byte offsets in `to_lowercase()`.
+        assert_eq!(album_core("İstanbul OST"), "İstanbul");
+        assert_eq!(album_core("İ Саундтрек"), "İ");
+        assert_eq!(album_core("Lost OST"), "Lost");
+        assert_eq!(strip_junk("KЖ audio"), "KЖ");
+        assert_eq!(strip_junk("İ audio"), "İ");
+        assert_eq!(strip_junk("İ track audio slowed"), "İ track");
+        assert_eq!(franchise_of("Song (KЖ Theme Song)"), None);
+        assert_eq!(franchise_of("Song (KЖX Theme Song)").as_deref(), Some("KЖX"));
+        assert_eq!(franchise_of("Song (İstanbul Theme Song)").as_deref(), Some("İstanbul"));
     }
 }

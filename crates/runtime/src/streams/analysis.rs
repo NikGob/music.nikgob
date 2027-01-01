@@ -544,6 +544,7 @@ fn read_all(
 fn stream_outcome(e: StreamError) -> Outcome {
     match e {
         StreamError::RateLimited { retry_after } => Outcome::RateLimited(retry_after),
+        StreamError::Http { status: 404 | 410 } => Outcome::Failed(e.to_string()),
         StreamError::Network(_) | StreamError::Http { .. } | StreamError::NotLoggedIn | StreamError::NotConfigured => {
             Outcome::Transient(e.to_string())
         }
@@ -1542,5 +1543,16 @@ mod tests {
         assert_eq!(preview_recs_delay(gap, debounce, 1), Duration::from_secs(300));
         assert_eq!(preview_recs_delay(gap, debounce, PREVIEW_RECS_BATCH - 1), Duration::from_secs(300));
         assert_eq!(preview_recs_delay(gap, debounce, PREVIEW_RECS_BATCH), gap);
+    }
+
+    #[test]
+    fn unavailable_and_gone_streams_fail_permanently_while_403_stays_transient() {
+        assert!(matches!(stream_outcome(StreamError::Unavailable), Outcome::Failed(_)));
+        assert!(matches!(stream_outcome(StreamError::AgeRestricted), Outcome::Failed(_)));
+        assert!(matches!(stream_outcome(StreamError::RegionBlocked), Outcome::Failed(_)));
+        assert!(matches!(stream_outcome(StreamError::Http { status: 404 }), Outcome::Failed(_)));
+        assert!(matches!(stream_outcome(StreamError::Http { status: 410 }), Outcome::Failed(_)));
+        assert!(matches!(stream_outcome(StreamError::Http { status: 403 }), Outcome::Transient(_)));
+        assert!(matches!(stream_outcome(StreamError::Network("reset".into())), Outcome::Transient(_)));
     }
 }

@@ -213,7 +213,9 @@ class YoutubeLoginActivity : AppCompatActivity() {
             root.addView(header)
             root.addView(wv)
             setContentView(root)
-            clearCookies()
+            if (savedInstanceState == null) {
+                clearCookies()
+            }
             wv.loadUrl(START_URL)
             wv.postDelayed(poll, COOKIE_POLL_MS)
         } catch (_: RuntimeException) {
@@ -285,7 +287,7 @@ class YoutubeLoginActivity : AppCompatActivity() {
         if (delivered) return
         delivered = true
         webView?.removeCallbacks(poll)
-        NativeBridge.onYoutubeLoginResult(attemptId, status, cookies)
+        NativeBridge.finishYoutubeLogin(attemptId, status, cookies)
         finish()
     }
 
@@ -298,12 +300,14 @@ class YoutubeLoginActivity : AppCompatActivity() {
             destroy()
         }
         webView = null
-        if (!delivered && attemptId > 0L) {
-            delivered = true
-            NativeBridge.onYoutubeLoginResult(attemptId, NativeBridge.LOGIN_CLOSED, "")
-        }
-        if (NativeBridge.shouldClearYoutubeCookies(attemptId)) {
-            runCatching { clearCookies() }
+        if (isFinishing) {
+            if (!delivered && attemptId > 0L) {
+                delivered = true
+                NativeBridge.finishYoutubeLogin(attemptId, NativeBridge.LOGIN_CLOSED, "")
+            }
+            if (NativeBridge.shouldClearYoutubeCookies(attemptId)) {
+                runCatching { clearCookies() }
+            }
         }
         super.onDestroy()
     }

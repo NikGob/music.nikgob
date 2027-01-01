@@ -310,7 +310,7 @@ fn speed(
     // The number's line first, the number itself once the slider said
     // where it is held.
     let (value, _) = ui.allocate_exact_size(vec2(ui.available_width(), VALUE_H), Sense::hover());
-    let slider = Slider::new("sound-speed", speed_to_slider(plays.percent())).show(ui);
+    let slider = Slider::new("sound-speed", speed_to_slider(plays.percent())).smooth(true).show(ui);
     let held = slider.dragging.or(slider.committed).map(slider_to_speed);
     // The version under the hand. On the speed the track has already it is
     // the track's own: touching the slider does not take the echo away.

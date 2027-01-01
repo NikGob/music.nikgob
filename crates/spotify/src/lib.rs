@@ -651,9 +651,24 @@ impl Spotify {
                 self.web.install(token);
                 self.apply_probes(&saved);
             }
+            // Preserve a playback login that completed while `restore` was reading the keyring.
+            let live_playback = st.playback.take();
+            let live_username = st.saved.playback_username.take();
+            let live_premium = st.saved.session_premium;
             saved.slots = kept;
             st.saved = saved;
-            st.playback = playback;
+            if let Some(cred) = live_playback {
+                st.playback = Some(cred);
+                st.add_slot(Slot::Playback);
+                if live_username.is_some() {
+                    st.saved.playback_username = live_username;
+                }
+                if live_premium.is_some() {
+                    st.saved.session_premium = live_premium;
+                }
+            } else {
+                st.playback = playback;
+            }
             st.restoring = false;
             self.persist(&st);
         }
@@ -1181,6 +1196,8 @@ impl Spotify {
         self.playlists.clear();
         self.searches.clear();
         lock(&self.access).clear();
+        *lock(&self.recent) = None;
+        *lock(&self.connect_failed) = None;
     }
 
     // ---- routing -----------------------------------------------------------

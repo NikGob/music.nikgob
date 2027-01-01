@@ -43,6 +43,9 @@ static CONNECTIVITY: protocol::ConnectivitySlot = protocol::ConnectivitySlot::ne
 static CACHE_DIR: Mutex<Option<PathBuf>> = Mutex::new(None);
 /// Whether Android's system locale has been applied to the Rust i18n layer.
 static SYSTEM_LOCALE_SET: AtomicBool = AtomicBool::new(false);
+/// Tracks whether MainActivity is currently in the foreground so headless
+/// startup and onStop/onStart keep Mesh background throttling in sync.
+static APP_FOREGROUND: AtomicBool = AtomicBool::new(false);
 
 static YT_LOGIN: protocol::LoginWait = protocol::LoginWait::new();
 static SC_LOGIN: protocol::LoginWait = protocol::LoginWait::new();
@@ -59,8 +62,28 @@ fn init_jvm(app: &AndroidApp) -> Option<&'static JvmBridge> {
         // Borrow GameActivity's global reference without taking ownership so we
         // never call DeleteLocalRef on GameActivity's pointer.
         let borrowed = ManuallyDrop::new(unsafe { JObject::from_raw(env, activity_ptr.cast()) });
-        let local_for_tls = env.new_local_ref(&*borrowed)?;
-        if let Err(e) = rustls_platform_verifier::android::init_with_env(env, local_for_tls) {
+        // Pass the process-wide Application context so rustls-platform-verifier's
+        // static GLOBAL never pins a destroyed MainActivity instance.
+        let tls_ctx = match env
+            .call_method(
+                &*borrowed,
+                jni_str!("getApplicationContext"),
+                jni_sig!(() -> android.content.Context),
+                &[],
+            )
+            .and_then(|v| v.l())
+        {
+            Ok(ctx) if !ctx.as_raw().is_null() => ctx,
+            Ok(_) => env.new_local_ref(&*borrowed)?,
+            Err(e) => {
+                if env.exception_check() {
+                    env.exception_clear();
+                }
+                log::warn!("android-jni: getApplicationContext failed, falling back to Activity: {e}");
+                env.new_local_ref(&*borrowed)?
+            }
+        };
+        if let Err(e) = rustls_platform_verifier::android::init_with_env(env, tls_ctx) {
             if env.exception_check() {
                 env.exception_clear();
             }
@@ -468,6 +491,9 @@ fn ensure_host(data_dir: PathBuf, cache_dir: Option<PathBuf>) -> Result<Arc<Phon
     cfg.network_offline = CONNECTIVITY.initial_offline();
     cfg.network_metered = CONNECTIVITY.initial_metered();
     let host = Arc::new(PhoneHost::start(cfg)?);
+    if !APP_FOREGROUND.load(Ordering::SeqCst) {
+        host.set_backgrounded(true);
+    }
     host.set_web_login(
         Service::Youtube,
         Arc::new(AndroidWebLogin {
@@ -492,6 +518,9 @@ fn ensure_host(data_dir: PathBuf, cache_dir: Option<PathBuf>) -> Result<Arc<Phon
         }
     })));
     let (ready, buffered) = HOST_GATE.publish(host);
+    // Re-sync after publish using SeqCst so an onAppForeground transition that
+    // raced with startup cannot be missed by either thread.
+    ready.set_backgrounded(!APP_FOREGROUND.load(Ordering::SeqCst));
     let (online, metered) = CONNECTIVITY.load();
     if let Some(online) = online {
         ready.set_network_online(online);
@@ -731,7 +760,11 @@ pub extern "system" fn Java_dev_nikgob_music_NativeBridge_onAppForeground(
     _class: JClass<'_>,
     foreground: jboolean,
 ) {
+    APP_FOREGROUND.store(foreground, Ordering::SeqCst);
     push_event(SystemEvent::AppForeground(foreground));
+    if let Some(host) = HOST_GATE.get() {
+        host.set_backgrounded(!foreground);
+    }
 }
 
 #[unsafe(no_mangle)]

@@ -211,6 +211,10 @@ pub(crate) struct ApiKeep {
     /// Destructive MCP actions waiting for explicit in-player user approval,
     /// oldest first, with the replies their API requests wait on.
     pub(crate) mcp_approvals: Vec<McpApprovalAsk>,
+    /// Revoked token purge deadlines `(token_id, purge_at_ms)` mirrored from
+    /// `settings.toml` whenever tokens are loaded or saved, so `api_tick()`
+    /// skips synchronous disk I/O until a revoked token actually becomes due.
+    revoked_deadlines: Vec<(String, i64)>,
 }
 
 /// What a device event says of the sound: `Some(true)` it comes out,
@@ -430,6 +434,59 @@ pub(crate) fn merge_synced_guest_tokens(
     (changed, added_live)
 }
 
+/// Returns `(token_id, purge_at_ms)` deadlines for every revoked token in `tokens`.
+pub(crate) fn token_purge_deadlines(tokens: &[ApiTokenRecord]) -> Vec<(String, i64)> {
+    tokens
+        .iter()
+        .filter_map(|t| {
+            let at = t.revoked_ms?;
+            let keep = if is_tv_guest_token(t) { GUEST_REVOKED_KEPT_MS } else { REVOKED_KEPT_MS };
+            Some((t.id.clone(), at.saturating_add(keep)))
+        })
+        .collect()
+}
+
+/// True when at least one revoked token deadline has elapsed at `now` and its
+/// undo toast is no longer visible.
+pub(crate) fn has_due_token_purge(
+    deadlines: &[(String, i64)],
+    now: i64,
+    undo_up: impl Fn(&str) -> bool,
+) -> bool {
+    deadlines
+        .iter()
+        .any(|(id, purge_at)| now >= *purge_at && !undo_up(id))
+}
+
+/// Fast in-memory pre-check for [`Command::ApiSyncGuestTokens`]: returns `true`
+/// only when at least one valid incoming synced Guest TV token would actually
+/// mutate `settings.toml` (unknown token ID, or revoking an active Guest TV
+/// token). Avoids synchronous `Settings::load` disk I/O on no-op Mesh presence
+/// heartbeats.
+pub(crate) fn guest_tokens_sync_would_change(
+    view: &ApiView,
+    incoming: &[nikgob_view::SyncedGuestToken],
+) -> bool {
+    incoming.iter().any(|tok| {
+        let name = tok.name.trim();
+        if !valid_token_id(&tok.id)
+            || name.is_empty()
+            || nikgob_view::is_mcp_token(name)
+            || nikgob_core::api_token::Hashed::parse(&tok.hash).is_none()
+        {
+            return false;
+        }
+        let existing = view
+            .tokens
+            .iter()
+            .find(|t| t.id == tok.id && !view.pending_token_ids.iter().any(|p| p == &t.id));
+        match existing {
+            Some(t) => nikgob_view::is_tv_guest_credentials(t.actor, &t.name) && tok.revoked && !t.revoked,
+            None => true,
+        }
+    })
+}
+
 /// The revoked tokens that may go for good at `now` (unix ms): their
 /// snackbar is gone (`undo_up` says whose is up) and they were revoked at
 /// least [`REVOKED_KEPT_MS`] ago (or [`GUEST_REVOKED_KEPT_MS`] for synced Guest TVs).
@@ -469,6 +526,7 @@ impl Worker {
             log::warn!("api: revoked tokens not removed: {e}");
         }
         let api = settings.api;
+        self.api.revoked_deadlines = token_purge_deadlines(&api.tokens);
         let pending = self.api.pending_tv_tokens.clone();
         self.publish(move |s| apply(&mut s.api, &api, &pending, true));
     }
@@ -585,6 +643,7 @@ impl Worker {
             }
         }
         if !edit(&mut settings.api) {
+            self.api.revoked_deadlines = token_purge_deadlines(&settings.api.tokens);
             return Ok(false);
         }
         if let Err(e) = settings.save(&path) {
@@ -594,6 +653,7 @@ impl Worker {
         self.api.used_unsaved = false;
         self.api.used_saved_at = Some(Instant::now());
         let api = settings.api;
+        self.api.revoked_deadlines = token_purge_deadlines(&api.tokens);
         let pending = self.api.pending_tv_tokens.clone();
         self.publish(move |s| apply(&mut s.api, &api, &pending, true));
         Ok(true)
@@ -698,6 +758,13 @@ impl Worker {
             }
             Command::ApiSyncGuestTokens(incoming) => {
                 if self.is_guest() || incoming.is_empty() {
+                    return;
+                }
+                let would_change = {
+                    let st = self.state.read();
+                    guest_tokens_sync_would_change(&st.api, &incoming)
+                };
+                if !would_change {
                     return;
                 }
                 let at = nikgob_library::now_ms();
@@ -1074,19 +1141,31 @@ impl Worker {
         let now = nikgob_library::now_ms();
         self.mcp_pair_expire(now);
         self.mcp_approval_expire(now);
-        let revoked: Vec<(String, bool)> = {
+        let due_revoked: Option<Vec<(String, bool)>> = if self.api.revoked_deadlines.is_empty() {
+            None
+        } else {
             let st = self.state.read();
-            st.api
-                .tokens
-                .iter()
-                .filter(|t| t.revoked)
-                .map(|t| {
-                    let up = st.toasts.iter().any(|toast| matches!(&toast.action, Some((_, Command::ApiRestoreToken(id))) if *id == t.id));
-                    (t.id.clone(), up)
+            let undo_up = |id: &str| {
+                st.toasts.iter().any(|toast| {
+                    matches!(&toast.action, Some((_, Command::ApiRestoreToken(tid))) if tid == id)
                 })
-                .collect()
+            };
+            if has_due_token_purge(&self.api.revoked_deadlines, now, undo_up) {
+                Some(
+                    st.api
+                        .tokens
+                        .iter()
+                        .filter(|t| t.revoked)
+                        .map(|t| (t.id.clone(), undo_up(&t.id)))
+                        .collect(),
+                )
+            } else {
+                None
+            }
         };
-        if !revoked.is_empty() {
+        if let Some(revoked) = due_revoked
+            && !revoked.is_empty()
+        {
             self.api_edit(move |a| {
                 let gone = purgeable(&a.tokens, now, |id| revoked.iter().any(|(r, up)| r == id && *up));
                 // A token revoked in the file but not in the view (another
@@ -1495,5 +1574,119 @@ mod tests {
         assert!(!changed && !added_live);
         assert!(!api.tokens.iter().any(|t| t.id == "mcp_remote"));
         assert!(api.tokens.iter().find(|t| t.id == "mcp_local").unwrap().revoked_ms.is_none());
+    }
+
+    #[test]
+    fn api_tick_skips_disk_reads_until_revoked_deadline_and_sync_skips_noops() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings_path = dir.path().join("settings.toml");
+        let now = nikgob_library::now_ms();
+        let hash = nikgob_core::api_token::hash("nk_tv_tombstone_secret");
+
+        let mut settings = Settings::default();
+        settings.api.tokens.push(ApiTokenRecord {
+            id: "tv_revoked".into(),
+            name: "LG webOS TV".into(),
+            preset: nikgob_core::settings::ApiPreset::Full,
+            actor: ApiActor::Guest,
+            hash: hash.clone(),
+            created_ms: now - 10_000,
+            last_used_ms: None,
+            revoked_ms: Some(now - 1_000),
+        });
+        settings.save(&settings_path).unwrap();
+
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        let mut worker = Worker::new(
+            crate::RuntimeConfig {
+                library: nikgob_library::Library::open_in_memory().unwrap(),
+                streams: Vec::new(),
+                library_dir: dir.path().to_path_buf(),
+                prefs: nikgob_view::Prefs::default(),
+                prefs_path: None,
+                settings_path: Some(settings_path.clone()),
+                import: None,
+            },
+            Box::new(crate::NullPlayback),
+            std::sync::Arc::new(parking_lot::RwLock::new(nikgob_view::ViewState::default())),
+            std::sync::Arc::new(|| {}),
+            tx,
+        );
+        worker.api_load();
+        assert_eq!(worker.api.revoked_deadlines.len(), 1);
+        assert!(
+            !has_due_token_purge(&worker.api.revoked_deadlines, now, |_| false),
+            "30-day Guest TV tombstone is not due yet"
+        );
+
+        // Corrupt settings.toml on disk: any unnecessary synchronous Settings::load
+        // from `api_tick()` or a no-op `ApiSyncGuestTokens` would log an error and
+        // push an error toast into ViewState.
+        std::fs::write(&settings_path, b"not = [valid toml").unwrap();
+
+        worker.api_tick();
+        assert!(
+            worker.state.read().toasts.is_empty(),
+            "api_tick must not read settings.toml while tombstones have not reached purge deadline"
+        );
+
+        // Same already-known revoked Guest TV token from Mesh gossip: must skip disk I/O.
+        let noop_gossip = vec![nikgob_view::SyncedGuestToken {
+            id: "tv_revoked".into(),
+            name: "LG webOS TV".into(),
+            hash: hash.clone(),
+            preset: nikgob_core::settings::ApiPreset::Full,
+            created_ms: now - 10_000,
+            revoked: true,
+        }];
+        assert!(!guest_tokens_sync_would_change(&worker.state.read().api, &noop_gossip));
+        worker.api_command(Command::ApiSyncGuestTokens(noop_gossip));
+        assert!(
+            worker.state.read().toasts.is_empty(),
+            "no-op ApiSyncGuestTokens must not touch settings.toml"
+        );
+
+        // Restore valid settings.toml with an active token, revoke it (which
+        // pops an undo toast), and verify `api_tick()` skips disk reads while
+        // the undo toast is still visible — then purges once the toast closes
+        // and the deadline has elapsed.
+        let mut settings2 = Settings::default();
+        settings2.api.tokens.push(ApiTokenRecord {
+            id: "owner_old".into(),
+            name: "CLI".into(),
+            preset: nikgob_core::settings::ApiPreset::Full,
+            actor: ApiActor::Owner,
+            hash,
+            created_ms: now - REVOKED_KEPT_MS - 20_000,
+            last_used_ms: None,
+            revoked_ms: None,
+        });
+        settings2.save(&settings_path).unwrap();
+        worker.api_load();
+        worker.api_command(Command::ApiRevokeToken("owner_old".into()));
+        assert_eq!(worker.state.read().toasts.len(), 1, "undo toast visible");
+
+        // Even with the deadline elapsed, an active undo toast suppresses disk I/O.
+        worker.api.revoked_deadlines = vec![("owner_old".into(), now - 1)];
+        std::fs::write(&settings_path, b"not = [valid toml").unwrap();
+        worker.api_tick();
+        assert_eq!(
+            worker.state.read().toasts.len(),
+            1,
+            "api_tick must not touch settings.toml while undo toast is still up"
+        );
+
+        // Once the undo toast is dismissed and the token's revoked_ms is past
+        // REVOKED_KEPT_MS, api_tick purges it from settings.toml.
+        settings2.api.tokens[0].revoked_ms = Some(now - REVOKED_KEPT_MS - 1_000);
+        settings2.save(&settings_path).unwrap();
+        worker.publish(|s| s.toasts.clear());
+        worker.api_tick();
+        let reloaded = Settings::load(&settings_path).unwrap();
+        assert!(
+            !reloaded.api.tokens.iter().any(|t| t.id == "owner_old"),
+            "expired revoked token must be purged once undo toast closes and deadline elapses"
+        );
+        assert!(worker.api.revoked_deadlines.is_empty());
     }
 }

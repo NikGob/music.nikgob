@@ -21,7 +21,7 @@ default = ["mimalloc"]
 mimalloc = ["dep:mimalloc", "nikgob-runtime/mimalloc"]
 
 [dependencies]
-mimalloc = { version = "0.1", default-features = false, optional = true }
+mimalloc = { version = "0.1", default-features = false, features = ["override"], optional = true }
 nikgob-core.workspace = true
 nikgob-view.workspace = true
 nikgob-runtime = { path = "../runtime", default-features = false }

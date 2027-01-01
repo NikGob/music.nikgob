@@ -81,6 +81,30 @@ fn cache_budget_bytes(mb: u32) -> u64 {
     }
 }
 
+const fn model_satisfies_pref(used: v::StemModelUsed, pref: v::StemModelPref) -> bool {
+    match pref {
+        v::StemModelPref::Auto => true,
+        v::StemModelPref::RoFormerOnly => matches!(used, v::StemModelUsed::RoFormer),
+        v::StemModelPref::KimOnly => matches!(used, v::StemModelUsed::KimVocal2),
+    }
+}
+
+fn localize_offload_error(loc: nikgob_core::i18n::Locale, message: String) -> String {
+    let k = karaoke_in(loc);
+    match message.as_str() {
+        "peer_timeout" => k.err_peer_timeout.to_owned(),
+        "peer_stalled" => k.err_peer_stalled.to_owned(),
+        m if m.contains("HTTP 504")
+            || m.contains("HTTP 503")
+            || m.contains("HTTP 502")
+            || m.contains("timed out") =>
+        {
+            k.err_peer_timeout.to_owned()
+        }
+        _ => message,
+    }
+}
+
 fn write_meta_atomic(dir: &Path, meta: &StemMeta) -> std::io::Result<()> {
     fs::create_dir_all(dir)?;
     let tmp = dir.join("meta.json.tmp");
@@ -108,7 +132,7 @@ impl RemoteStemCache {
             root,
             entries: HashMap::new(),
         };
-        c.scan();
+        c.scan_with(true);
         c
     }
 
@@ -116,7 +140,7 @@ impl RemoteStemCache {
         self.root.join(track_id)
     }
 
-    fn scan(&mut self) {
+    fn scan_with(&mut self, sweep_incomplete: bool) {
         self.entries.clear();
         let Ok(rd) = fs::read_dir(&self.root) else {
             return;
@@ -126,8 +150,11 @@ impl RemoteStemCache {
             if !dir.is_dir() {
                 continue;
             }
-            // Sweep leftover `.part` / `.tmp` staging files from interrupted transfers.
-            if let Ok(inner) = fs::read_dir(&dir) {
+            // Sweep leftover `.part` / `.tmp` staging files only on cold startup
+            // (never while a live Mesh offload may be writing into the dir).
+            if sweep_incomplete
+                && let Ok(inner) = fs::read_dir(&dir)
+            {
                 for f in inner.flatten() {
                     let p = f.path();
                     if p.extension()
@@ -145,17 +172,29 @@ impl RemoteStemCache {
             let vocals_path = dir.join(VOCALS_FILE);
             let meta_path = dir.join(META_FILE);
             if !inst_path.is_file() || !vocals_path.is_file() || !meta_path.is_file() {
+                if sweep_incomplete {
+                    let _ = fs::remove_dir_all(&dir);
+                }
                 continue;
             }
             let Ok(bytes) = fs::read(&meta_path) else {
+                if sweep_incomplete {
+                    let _ = fs::remove_dir_all(&dir);
+                }
                 continue;
             };
             let Ok(mut meta) = serde_json::from_slice::<StemMeta>(&bytes) else {
+                if sweep_incomplete {
+                    let _ = fs::remove_dir_all(&dir);
+                }
                 continue;
             };
             let inst_len = fs::metadata(&inst_path).map_or(0, |m| m.len());
             let voc_len = fs::metadata(&vocals_path).map_or(0, |m| m.len());
             if inst_len == 0 || voc_len == 0 {
+                if sweep_incomplete {
+                    let _ = fs::remove_dir_all(&dir);
+                }
                 continue;
             }
             meta.size_bytes = inst_len.saturating_add(voc_len);
@@ -185,13 +224,20 @@ impl RemoteStemCache {
         s
     }
 
-    fn get(&mut self, track_id: &str) -> Option<CachedEntry> {
-        let valid = self
+    fn get(&mut self, track_id: &str, pref: v::StemModelPref) -> Option<CachedEntry> {
+        let files_ok = self
             .entries
             .get(track_id)
             .is_some_and(|e| e.inst_path.is_file() && e.vocals_path.is_file());
-        if !valid {
+        if !files_ok {
             self.entries.remove(track_id);
+            return None;
+        }
+        if !self
+            .entries
+            .get(track_id)
+            .is_some_and(|e| model_satisfies_pref(e.meta.model_used, pref))
+        {
             return None;
         }
         let now = now_unix_ms();
@@ -268,7 +314,12 @@ impl RemoteStemCache {
             .filter(|e| !e.meta.saved && !keep_track_ids.contains(&e.track_id.as_str()))
             .map(|e| (e.track_id.clone(), e.meta.last_used_ms, e.meta.size_bytes))
             .collect();
-        let mut total: u64 = self.entries.values().map(|e| e.meta.size_bytes).sum();
+        let mut total: u64 = self
+            .entries
+            .values()
+            .filter(|e| !e.meta.saved)
+            .map(|e| e.meta.size_bytes)
+            .sum();
         if total <= budget_bytes {
             return;
         }
@@ -377,6 +428,7 @@ pub(crate) struct KaraokeState {
     attached_track: Option<TrackId>,
     fg_save_pending: bool,
     prefetch_in_flight: Option<(u64, TrackId)>,
+    prepare_in_flight: Option<(u64, TrackId)>,
     stats: CacheStats,
     fg_gen: Arc<AtomicU64>,
     bg_gen: Arc<AtomicU64>,
@@ -406,6 +458,7 @@ impl KaraokeState {
             attached_track: None,
             fg_save_pending: false,
             prefetch_in_flight: None,
+            prepare_in_flight: None,
             stats,
             fg_gen: Arc::new(AtomicU64::new(0)),
             bg_gen: Arc::new(AtomicU64::new(0)),
@@ -580,7 +633,8 @@ impl Worker {
         {
             return None;
         }
-        let hit = self.karaoke.cache.get(&e.track.to_string())?;
+        let pref = self.state.read().prefs.karaoke_model;
+        let hit = self.karaoke.cache.get(&e.track.to_string(), pref)?;
         Some(PlayStems::new(hit.inst_path, hit.vocals_path))
     }
 
@@ -650,9 +704,12 @@ impl Worker {
         self.karaoke.scope = scope;
         match scope {
             v::KaraokeScope::SingleTrack => {
-                self.karaoke.bump_bg();
-                self.karaoke.cancel_offload(true);
-                self.karaoke.prefetch_in_flight = None;
+                if self.karaoke.prefetch_in_flight.take().is_some()
+                    && self.karaoke.prepare_in_flight.is_none()
+                {
+                    self.karaoke.bump_bg();
+                    self.karaoke.cancel_offload(true);
+                }
                 self.karaoke.next = v::KaraokeNext::None;
                 self.playback.clear_next_stems();
             }
@@ -668,9 +725,11 @@ impl Worker {
 
     pub(crate) fn karaoke_off(&mut self) {
         self.karaoke.bump_fg();
-        self.karaoke.bump_bg();
         self.karaoke.cancel_offload(false);
-        self.karaoke.cancel_offload(true);
+        if self.karaoke.prepare_in_flight.is_none() {
+            self.karaoke.bump_bg();
+            self.karaoke.cancel_offload(true);
+        }
         self.karaoke.active = false;
         self.karaoke.vocal_level = 1.0;
         self.karaoke.solo_vocal = false;
@@ -729,7 +788,7 @@ impl Worker {
     }
 
     pub(crate) fn karaoke_refresh_cache_stats(&mut self) {
-        self.karaoke.cache.scan();
+        self.karaoke.cache.scan_with(false);
         self.karaoke.refresh_stats();
         self.karaoke.saved = self
             .playing
@@ -816,12 +875,21 @@ impl Worker {
         let key = e.track.to_string();
         let loc = self.locale();
         if self.karaoke.cache.set_saved(&key, saved) {
+            if !saved && self.karaoke.active_entry == Some(e.id) {
+                self.karaoke.fg_save_pending = false;
+            }
             self.karaoke.saved = saved;
             self.karaoke.refresh_stats();
             self.publish_karaoke();
             if saved {
                 self.toast_ok(karaoke_in(loc).saved_karaoke, None);
             }
+            return;
+        }
+        if !saved && self.karaoke.fg_save_pending && self.karaoke.active_entry == Some(e.id) {
+            self.karaoke.fg_save_pending = false;
+            self.karaoke.saved = false;
+            self.publish_karaoke();
             return;
         }
         if saved
@@ -839,13 +907,26 @@ impl Worker {
     pub(crate) fn karaoke_prepare_track(&mut self, track: TrackId) {
         let key = track.to_string();
         let loc = self.locale();
-        if self.karaoke.cache.set_saved(&key, true) {
+        let pref = self.state.read().prefs.karaoke_model;
+        if self.karaoke.cache.get(&key, pref).is_some() && self.karaoke.cache.set_saved(&key, true) {
             self.karaoke.refresh_stats();
             if self.playing.is_some_and(|e| e.track == track) {
                 self.karaoke.saved = true;
             }
             self.publish_karaoke();
             self.toast_ok(karaoke_in(loc).saved_karaoke, None);
+            return;
+        }
+        // If foreground is already separating this exact track, mark it to be
+        // saved on completion instead of launching a colliding `bg` job.
+        if self.karaoke.active
+            && self.playing.is_some_and(|e| e.track == track)
+            && matches!(self.karaoke.phase, v::KaraokePhase::Separating { .. })
+        {
+            self.karaoke.fg_save_pending = true;
+            self.karaoke.saved = true;
+            self.publish_karaoke();
+            self.toast_info(karaoke_in(loc).saved_karaoke, None);
             return;
         }
         let peer = {
@@ -860,8 +941,13 @@ impl Worker {
             self.toast_err(karaoke_in(loc).status_needs_peer, None);
             return;
         };
-        let pref = self.state.read().prefs.karaoke_model;
         let audio_path = self.karaoke_local_audio_path(track, None);
+        // Explicit prepare preempts any session prefetch on the single `bg` lane;
+        // clear prefetch UI state so `KaraokeNext::Preparing` never strands.
+        let cleared_prefetch = self.karaoke.prefetch_in_flight.take().is_some();
+        if cleared_prefetch && self.karaoke.next == v::KaraokeNext::Preparing {
+            self.karaoke.next = v::KaraokeNext::None;
+        }
         let gen_id = self.karaoke.bump_bg();
         let job = v::StemOffloadJob {
             gen_id,
@@ -876,6 +962,10 @@ impl Worker {
             background: true,
         };
         if link(StemOffloadAction::Run(Box::new(job))) {
+            self.karaoke.prepare_in_flight = Some((gen_id, track));
+            if cleared_prefetch {
+                self.publish_karaoke();
+            }
             let title = self
                 .lib
                 .get_track_row(track)
@@ -883,6 +973,8 @@ impl Worker {
                 .flatten()
                 .map_or_else(|| karaoke_in(loc).title.to_owned(), |t| t.title);
             self.toast_work(KaraokeStrings::preparing_track_in(loc, &title), None);
+        } else if cleared_prefetch {
+            self.publish_karaoke();
         }
     }
 
@@ -891,7 +983,10 @@ impl Worker {
             return;
         }
         if let Some(track) = self.karaoke.attached_track
-            && let Some(hit) = self.karaoke.cache.get(&track.to_string())
+            && let Some(hit) = self
+                .karaoke
+                .cache
+                .get(&track.to_string(), v::StemModelPref::Auto)
         {
             self.playback
                 .attach_stems(entry_id, hit.inst_path, hit.vocals_path);
@@ -924,7 +1019,31 @@ impl Worker {
         (self.karaoke.stats.entries, self.karaoke.stats.total_bytes) != prev
     }
 
-    pub(crate) fn karaoke_prefs_changed(&mut self, _model_changed: bool, _gpu_changed: bool) {}
+    pub(crate) fn karaoke_prefs_changed(&mut self, model_changed: bool, _gpu_changed: bool) {
+        if !model_changed || !self.karaoke.active {
+            return;
+        }
+        let pref = self.state.read().prefs.karaoke_model;
+        let restart_needed = match self.karaoke.phase {
+            v::KaraokePhase::Ready { model, .. } => !model_satisfies_pref(model, pref),
+            v::KaraokePhase::Separating { .. } | v::KaraokePhase::Error(_) => true,
+            _ => false,
+        };
+        if self.karaoke.prepare_in_flight.is_none() {
+            if self.karaoke.prefetch_in_flight.take().is_some() {
+                self.karaoke.bump_bg();
+                self.karaoke.cancel_offload(true);
+            }
+            self.karaoke.next = v::KaraokeNext::None;
+            self.playback.clear_next_stems();
+        }
+        if restart_needed {
+            self.karaoke_activate_current();
+        } else if self.karaoke.scope == v::KaraokeScope::Session {
+            self.karaoke_sync_next();
+        }
+        self.publish_karaoke();
+    }
 
     pub(crate) fn karaoke_on_track_changed(&mut self, e: Entry, had_stems: bool) {
         let same_track = self.karaoke.active_track == Some(e.track);
@@ -963,7 +1082,7 @@ impl Worker {
             self.karaoke_prune_if_cache_off();
             self.playback.set_vocal_level(self.karaoke.vocal_level);
             self.playback.set_vocal_solo(self.karaoke.solo_vocal);
-            if let Some(hit) = self.karaoke.cache.get(&key) {
+            if let Some(hit) = self.karaoke.cache.get(&key, v::StemModelPref::Auto) {
                 self.karaoke.phase = v::KaraokePhase::Ready {
                     model: hit.meta.model_used,
                     fallback: hit.meta.fallback,
@@ -1004,6 +1123,7 @@ impl Worker {
         self.karaoke.cancel_offload(true);
         self.karaoke.fg_save_pending = false;
         self.karaoke.prefetch_in_flight = None;
+        self.karaoke.prepare_in_flight = None;
         self.karaoke.attached_entry = None;
         self.karaoke.attached_track = None;
         self.karaoke.active_entry = None;
@@ -1039,12 +1159,31 @@ impl Worker {
         self.karaoke.active_entry = Some(e.id);
         self.karaoke.active_track = Some(e.track);
         let key = e.track.to_string();
+        let pref = self.state.read().prefs.karaoke_model;
 
-        // 1. Offline-first instant cache hit on phone.
-        if let Some(hit) = self.karaoke.cache.get(&key) {
+        // 1. Offline-first instant cache hit on phone (respecting model pref).
+        if let Some(hit) = self.karaoke.cache.get(&key, pref) {
             self.karaoke.cancel_offload(false);
             self.karaoke_attach_cached(e.id, e.track, hit, true);
             return;
+        }
+
+        // If a background prefetch or prepare is already running for this exact
+        // track, take ownership on `fg` so `fg` and `bg` never collide on disk.
+        let mut had_conflicting_bg = false;
+        if self.karaoke.prefetch_in_flight.is_some_and(|(_, t)| t == e.track) {
+            self.karaoke.prefetch_in_flight = None;
+            if self.karaoke.next == v::KaraokeNext::Preparing {
+                self.karaoke.next = v::KaraokeNext::None;
+            }
+            self.karaoke.bump_bg();
+            had_conflicting_bg = true;
+        }
+        if self.karaoke.prepare_in_flight.is_some_and(|(_, t)| t == e.track) {
+            self.karaoke.prepare_in_flight = None;
+            self.karaoke.fg_save_pending = true;
+            self.karaoke.bump_bg();
+            had_conflicting_bg = true;
         }
 
         // 2. Cache miss: offload separation to an online paired Mesh peer.
@@ -1055,22 +1194,30 @@ impl Worker {
         };
         let Some((peer_id, peer_name)) = peer else {
             self.karaoke.cancel_offload(false);
+            if had_conflicting_bg {
+                self.karaoke.cancel_offload(true);
+            }
+            self.karaoke.fg_save_pending = false;
             self.karaoke.phase = v::KaraokePhase::NeedsPeer;
             self.karaoke.source = None;
             self.karaoke.active_bytes = 0;
-            self.karaoke.saved = false;
+            self.karaoke.saved = self.karaoke.cache.is_saved(&key);
             self.karaoke.next = v::KaraokeNext::None;
             return;
         };
         let Some(link) = self.karaoke.link.clone() else {
+            if had_conflicting_bg {
+                self.karaoke.cancel_offload(true);
+            }
+            self.karaoke.fg_save_pending = false;
             self.karaoke.phase = v::KaraokePhase::NeedsPeer;
             self.karaoke.source = None;
             self.karaoke.active_bytes = 0;
+            self.karaoke.saved = self.karaoke.cache.is_saved(&key);
             return;
         };
 
         let gen_id = self.karaoke.bump_fg();
-        let pref = self.state.read().prefs.karaoke_model;
         let model = match pref {
             v::StemModelPref::KimOnly => v::StemModelUsed::KimVocal2,
             _ => v::StemModelUsed::RoFormer,
@@ -1085,7 +1232,7 @@ impl Worker {
             name: peer_name.clone(),
         });
         self.karaoke.active_bytes = 0;
-        self.karaoke.saved = false;
+        self.karaoke.saved = self.karaoke.fg_save_pending || self.karaoke.cache.is_saved(&key);
 
         let job = v::StemOffloadJob {
             gen_id,
@@ -1100,6 +1247,11 @@ impl Worker {
             background: false,
         };
         if !link(StemOffloadAction::Run(Box::new(job))) {
+            if had_conflicting_bg {
+                self.karaoke.cancel_offload(true);
+            }
+            self.karaoke.fg_save_pending = false;
+            self.karaoke.saved = self.karaoke.cache.is_saved(&key);
             self.karaoke.phase = v::KaraokePhase::NeedsPeer;
             self.karaoke.source = None;
         }
@@ -1155,9 +1307,12 @@ impl Worker {
             .peek_auto_next()
             .filter(|n| Some(n.id) != playing_id)
         else {
-            self.karaoke.bump_bg();
-            self.karaoke.cancel_offload(true);
-            self.karaoke.prefetch_in_flight = None;
+            if self.karaoke.prefetch_in_flight.take().is_some()
+                && self.karaoke.prepare_in_flight.is_none()
+            {
+                self.karaoke.bump_bg();
+                self.karaoke.cancel_offload(true);
+            }
             if self.karaoke.next != v::KaraokeNext::None {
                 self.karaoke.next = v::KaraokeNext::None;
                 self.publish_karaoke();
@@ -1165,7 +1320,8 @@ impl Worker {
             return;
         };
         let key = next_entry.track.to_string();
-        if let Some(hit) = self.karaoke.cache.get(&key) {
+        let pref = self.state.read().prefs.karaoke_model;
+        if let Some(hit) = self.karaoke.cache.get(&key, pref) {
             self.playback.set_next_stems(
                 next_entry.id,
                 Some(PlayStems::new(hit.inst_path, hit.vocals_path)),
@@ -1175,6 +1331,11 @@ impl Worker {
                 self.karaoke.next = v::KaraokeNext::Ready;
                 self.publish_karaoke();
             }
+            return;
+        }
+        // Do not clobber an explicit user "Prepare/Save track" offload on `bg`;
+        // `stem_offload_report` will re-call `karaoke_sync_next` once it ends.
+        if self.karaoke.prepare_in_flight.is_some() {
             return;
         }
         if self.karaoke.prefetch_in_flight == Some((next_entry.id, next_entry.track)) {
@@ -1194,7 +1355,6 @@ impl Worker {
             return;
         };
         let gen_id = self.karaoke.bump_bg();
-        let pref = self.state.read().prefs.karaoke_model;
         let src = self.pick_source(next_entry, &[]);
         let audio_path = self.karaoke_local_audio_path(next_entry.track, src.as_ref());
         self.karaoke.prefetch_in_flight = Some((next_entry.id, next_entry.track));
@@ -1264,7 +1424,11 @@ impl Worker {
                     && self.karaoke.active
                     && self.karaoke.fg_current() == gen_id
                     && self.playing.map(|e| e.id) == entry_id;
-                let want_save = save_after || (fg_matches && self.karaoke.fg_save_pending);
+                let want_save = if fg_matches {
+                    self.karaoke.fg_save_pending
+                } else {
+                    save_after
+                };
 
                 // If the user cancelled/switched away while `karaoke_cache_mb == Off`,
                 // drop the downloaded stems immediately instead of leaking them into cache.
@@ -1292,18 +1456,22 @@ impl Worker {
                         && (self.playing.map(|e| e.id) == entry_id
                             || (self.karaoke.scope == v::KaraokeScope::Session
                                 && self.queue.peek_auto_next().map(|e| e.id) == entry_id)));
-                let keep_active = self.karaoke.attached_track.map(|t| t.to_string());
-                let mut keep: Vec<&str> = Vec::with_capacity(2);
-                if will_use_now || want_save {
-                    keep.push(key.as_str());
+                let mut keep_owned = self.karaoke_protected_keys();
+                if (will_use_now || want_save) && !keep_owned.contains(&key) {
+                    keep_owned.push(key.clone());
                 }
-                if let Some(a) = keep_active.as_deref() {
-                    keep.push(a);
-                }
+                let keep: Vec<&str> = keep_owned.iter().map(String::as_str).collect();
                 self.karaoke.cache.enforce_budget(budget, &keep);
                 self.karaoke.refresh_stats();
 
                 if background {
+                    let was_prepare = self
+                        .karaoke
+                        .prepare_in_flight
+                        .is_some_and(|(g, _)| g == gen_id);
+                    if was_prepare {
+                        self.karaoke.prepare_in_flight = None;
+                    }
                     if self.karaoke.bg_current() == gen_id {
                         self.karaoke.prefetch_in_flight = None;
                     }
@@ -1315,6 +1483,14 @@ impl Worker {
                             .flatten()
                             .map_or_else(|| karaoke_in(self.locale()).title.to_owned(), |t| t.title);
                         self.toast_ok(KaraokeStrings::saved_track_in(self.locale(), &title), None);
+                        if let Some(cur) = self.playing
+                            && cur.track == track
+                        {
+                            self.karaoke.saved = true;
+                            if self.karaoke.active && self.karaoke.attached_track != Some(track) {
+                                self.karaoke_attach_cached(cur.id, track, hit.clone(), false);
+                            }
+                        }
                     }
                     if self.karaoke.active
                         && let Some(eid) = entry_id
@@ -1331,6 +1507,11 @@ impl Worker {
                             Some(PlayStems::new(hit.inst_path, hit.vocals_path)),
                         );
                         self.karaoke.next = v::KaraokeNext::Ready;
+                    } else if was_prepare
+                        && self.karaoke.active
+                        && self.karaoke.scope == v::KaraokeScope::Session
+                    {
+                        self.karaoke_sync_next();
                     }
                     self.publish_karaoke();
                     return;
@@ -1349,10 +1530,23 @@ impl Worker {
             v::StemOffloadReport::Unavailable {
                 gen_id,
                 entry_id,
+                track,
                 background,
-                ..
             } => {
                 if background {
+                    let was_prepare = self
+                        .karaoke
+                        .prepare_in_flight
+                        .is_some_and(|(g, _)| g == gen_id);
+                    if was_prepare {
+                        self.karaoke.prepare_in_flight = None;
+                        self.toast_err(karaoke_in(self.locale()).status_unavailable, None);
+                        if self.karaoke.active && self.karaoke.scope == v::KaraokeScope::Session {
+                            self.karaoke_sync_next();
+                        }
+                        self.publish_karaoke();
+                        return;
+                    }
                     if self.karaoke.bg_current() == gen_id {
                         self.karaoke.prefetch_in_flight = None;
                         self.karaoke.next = v::KaraokeNext::None;
@@ -1366,17 +1560,33 @@ impl Worker {
                 {
                     return;
                 }
+                self.karaoke.fg_save_pending = false;
+                self.karaoke.saved = self.karaoke.cache.is_saved(&track.to_string());
                 self.karaoke.phase = v::KaraokePhase::Unavailable;
                 self.publish_karaoke();
             }
             v::StemOffloadReport::Failed {
                 gen_id,
                 entry_id,
+                track,
                 message,
                 background,
-                ..
             } => {
+                let localized = localize_offload_error(self.locale(), message);
                 if background {
+                    let was_prepare = self
+                        .karaoke
+                        .prepare_in_flight
+                        .is_some_and(|(g, _)| g == gen_id);
+                    if was_prepare {
+                        self.karaoke.prepare_in_flight = None;
+                        self.toast_err(localized, None);
+                        if self.karaoke.active && self.karaoke.scope == v::KaraokeScope::Session {
+                            self.karaoke_sync_next();
+                        }
+                        self.publish_karaoke();
+                        return;
+                    }
                     if self.karaoke.bg_current() == gen_id {
                         self.karaoke.prefetch_in_flight = None;
                         self.karaoke.next = v::KaraokeNext::None;
@@ -1390,19 +1600,8 @@ impl Worker {
                 {
                     return;
                 }
-                let k = karaoke_in(self.locale());
-                let localized = match message.as_str() {
-                    "peer_timeout" => k.err_peer_timeout.to_owned(),
-                    "peer_stalled" => k.err_peer_stalled.to_owned(),
-                    m if m.contains("HTTP 504")
-                        || m.contains("HTTP 503")
-                        || m.contains("HTTP 502")
-                        || m.contains("timed out") =>
-                    {
-                        k.err_peer_timeout.to_owned()
-                    }
-                    _ => message,
-                };
+                self.karaoke.fg_save_pending = false;
+                self.karaoke.saved = self.karaoke.cache.is_saved(&track.to_string());
                 self.karaoke.phase = v::KaraokePhase::Error(localized);
                 self.publish_karaoke();
             }
@@ -1465,10 +1664,18 @@ mod tests {
         cache.entries.get_mut("t2").unwrap().meta.last_used_ms = 10;
         cache.entries.get_mut("t3").unwrap().meta.last_used_ms = 20;
 
+        // Saved t1 (1000 B) is excluded from the LRU quota: unsaved bytes are
+        // 2000 B (t2 + t3), so a 2000 B budget must keep all three.
         cache.enforce_budget(2000, &[]);
-        assert!(cache.get("t1").is_some(), "saved entry must never be evicted");
-        assert!(cache.get("t2").is_none(), "oldest unsaved entry must be evicted");
-        assert!(cache.get("t3").is_some(), "newer unsaved entry fits budget");
+        assert!(cache.get("t1", v::StemModelPref::Auto).is_some(), "saved entry must stay");
+        assert!(cache.get("t2", v::StemModelPref::Auto).is_some(), "saved bytes must not count against LRU budget");
+        assert!(cache.get("t3", v::StemModelPref::Auto).is_some(), "unsaved entries fit within 2000 B budget");
+
+        // Tightening budget to 1500 B evicts oldest unsaved (t2) while keeping saved t1 and newer t3.
+        cache.enforce_budget(1500, &[]);
+        assert!(cache.get("t1", v::StemModelPref::Auto).is_some(), "saved entry must never be evicted");
+        assert!(cache.get("t2", v::StemModelPref::Auto).is_none(), "oldest unsaved entry must be evicted");
+        assert!(cache.get("t3", v::StemModelPref::Auto).is_some(), "newer unsaved entry fits budget");
 
         let stats = cache.stats();
         assert_eq!(stats.entries, 2);
@@ -1479,6 +1686,38 @@ mod tests {
         assert!(reloaded.is_saved("t1"));
         assert!(!reloaded.is_saved("t3"));
         assert_eq!(reloaded.stats().entries, 2);
+    }
+
+    #[test]
+    fn remote_stem_cache_scan_sweeps_incomplete_dirs_and_get_checks_model_pref() {
+        let tmp = tempfile::tempdir().unwrap();
+        // Create an orphan dir with only `inst.opus` and no `meta.json`.
+        let orphan = tmp.path().join("orphan");
+        fs::create_dir_all(&orphan).unwrap();
+        fs::write(orphan.join(INST_FILE), vec![7u8; 512]).unwrap();
+
+        let mut cache = RemoteStemCache::new(tmp.path().to_path_buf());
+        assert!(!orphan.exists(), "startup scan must remove incomplete dirs missing meta.json");
+
+        let (i1, v1) = write_dummy_stems(tmp.path(), "kim_track", 1000);
+        cache.register(
+            "kim_track".into(),
+            i1,
+            v1,
+            v::StemModelUsed::KimVocal2,
+            None,
+            Some("PC".into()),
+            1000,
+            false,
+        );
+        assert!(cache.get("kim_track", v::StemModelPref::Auto).is_some());
+        assert!(cache.get("kim_track", v::StemModelPref::KimOnly).is_some());
+        assert!(
+            cache.get("kim_track", v::StemModelPref::RoFormerOnly).is_none(),
+            "KimVocal2 entry must not satisfy RoFormerOnly"
+        );
+        // Entry remains intact on disk/RAM for Auto/KimOnly even after RoFormerOnly miss.
+        assert!(cache.get("kim_track", v::StemModelPref::Auto).is_some());
     }
 
     #[test]

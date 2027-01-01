@@ -9,7 +9,7 @@
 Made by **[NikGob](https://github.com/NikGob)**
 
 [![Русский](https://img.shields.io/badge/README-Русский-2b6cb0?style=for-the-badge)](README.ru.md)
-[![Version](https://img.shields.io/badge/version-0.2.9-d97706?style=for-the-badge)](https://github.com/NikGob/music.nikgob/releases)
+[![Version](https://img.shields.io/badge/version-0.3.0-d97706?style=for-the-badge)](https://github.com/NikGob/music.nikgob/releases)
 [![License](https://img.shields.io/badge/license-PolyForm%20Strict%201.0.0-4b5563?style=for-the-badge)](LICENSE.md)
 
 <br />
@@ -21,7 +21,7 @@ Made by **[NikGob](https://github.com/NikGob)**
 ---
 
 > [!WARNING]
-> **Early Public Release (`v0.2.9`) — Real-World Testing Welcome**
+> **Early Public Release (`v0.3.0`) — Real-World Testing Welcome**
 >
 > `music.nikgob` is a daily-driver personal player developed in the open. Expect rough edges in newer areas:
 > - **Spotify & SoundCloud** work across desktop, Android, and `nikgobd`, but have seen **limited real-world testing** across different account tiers, regional restrictions, rate limits, and multi-device handoffs.
@@ -107,13 +107,13 @@ sh -c 'd=$(mktemp -d) && trap "rm -rf -- \"$d\"" EXIT && curl -fsSL https://musi
 ```
 
 ### Prebuilt Binaries
-Grab the latest `v0.2.9` release from [**GitHub Releases**](https://github.com/NikGob/music.nikgob/releases):
-- **Windows (`x86_64`)**: `music.nikgob-0.2.9.exe` — standalone portable `.exe` (static CRT, zero installer needed; system WebView2 is only used if signing into YouTube Music / SoundCloud).
-- **Android (`arm64-v8a`, Android 8.0+)**: `music.nikgob-0.2.9-android-arm64.apk` — sideload it (allow installs from unknown sources).
-- **Linux (`x86_64`)**: `music.nikgob-0.2.9-linux-x86_64.tar.gz` and Arch `music.nikgob-0.2.9-1-x86_64.pkg.tar.zst`.
-- **NixOS (`x86_64`)**: zero-compile flake install (`nix profile add github:NikGob/music.nikgob`, or NixOS module `inputs.music-nikgob.nixosModules.default` with `programs.music-nikgob.enable = true`; `.#nikgob` builds from source, `.#nikgobd` provides the headless daemon), or the lean release archive `music.nikgob-0.2.9-nixos-x86_64.tar.gz`.
-- **Linux headless server (`x86_64` & `aarch64` / Raspberry Pi 4/5)**: `nikgobd-0.2.9-linux-x86_64.tar.gz` and `nikgobd-0.2.9-linux-aarch64.tar.gz` — standalone headless daemon (zero GUI deps) with `systemd` user & system units and Docker/Compose files.
-- **LG webOS TV**: `music.nikgob-0.2.9-webos.ipk` — experimental thin LAN client.
+Grab the latest `v0.3.0` release from [**GitHub Releases**](https://github.com/NikGob/music.nikgob/releases):
+- **Windows (`x86_64`)**: `music.nikgob-0.3.0.exe` — standalone portable `.exe` (static CRT, zero installer needed; system WebView2 is only used if signing into YouTube Music / SoundCloud).
+- **Android (`arm64-v8a`, Android 8.0+)**: `music.nikgob-0.3.0-android-arm64.apk` — sideload it (allow installs from unknown sources).
+- **Linux (`x86_64`)**: `music.nikgob-0.3.0-linux-x86_64.tar.gz` and Arch `music.nikgob-0.3.0-1-x86_64.pkg.tar.zst`.
+- **NixOS (`x86_64`)**: zero-compile flake install (`nix profile add github:NikGob/music.nikgob`, or NixOS module `inputs.music-nikgob.nixosModules.default` with `programs.music-nikgob.enable = true`; `.#nikgob` builds from source, `.#nikgobd` provides the headless daemon), or the lean release archive `music.nikgob-0.3.0-nixos-x86_64.tar.gz`.
+- **Linux headless server (`x86_64` & `aarch64` / Raspberry Pi 4/5)**: `nikgobd-0.3.0-linux-x86_64.tar.gz` and `nikgobd-0.3.0-linux-aarch64.tar.gz` — standalone headless daemon (zero GUI deps) with `systemd` user & system units and Docker/Compose files.
+- **LG webOS TV**: `music.nikgob-0.3.0-webos.ipk` — experimental thin LAN client.
 
 ### Build from Source
 
@@ -132,10 +132,10 @@ cargo run --release -p nikgob-mobile --bin nikgob-phone
 
 **Release packaging scripts:**
 ```powershell
-# Windows standalone .exe -> releases\music.nikgob-0.2.9.exe
+# Windows standalone .exe -> releases\music.nikgob-0.3.0.exe
 .\scripts\release.ps1
 
-# Windows build with developer & demo tools -> releases\music.nikgob-0.2.9-dev.exe
+# Windows build with developer & demo tools -> releases\music.nikgob-0.3.0-dev.exe
 .\scripts\release.ps1 -Dev
 ```
 ```bash

@@ -125,7 +125,13 @@ pub fn track(ui: &mut Ui, rect: Rect, id: Id, t: &TrackRow, look: Look, state: &
     let theme = Theme::get(&ctx);
     let s = theme.scheme;
     let body = rect;
-    let g = gesture::row(ui, body, id, look.swipe_next, look.swipe_remove);
+    let gesture_rect = if look.handle {
+        let trailing = 4.0 + (usize::from(look.more) + 1) as f32 * MORE;
+        Rect::from_min_max(body.min, pos2((body.right() - trailing).max(body.left()), body.bottom()))
+    } else {
+        body
+    };
+    let g = gesture::row(ui, gesture_rect, id, look.swipe_next, look.swipe_remove);
     let mut out = RowOut { tap: g.tap, menu: g.long, play_next: g.swiped, remove: g.swiped_left, handle: None };
     let live = (g.offset != 0.0).then_some(g.offset);
     let dx = gesture::follow(&ctx, id.with("x"), live, theme.motion.fast_spatial);

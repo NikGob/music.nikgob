@@ -847,9 +847,12 @@ impl Chrome {
             let zone = self.vol.popover.map_or(a, |p| a.union(p)).expand(2.0);
             let inside = ptr.is_some_and(|p| zone.contains(p));
             if self.vol.pinned.is_some() {
+                let pop = self.vol.popover;
                 let press_out = ctx.input(|i| {
                     i.pointer.any_pressed()
-                        && i.pointer.interact_pos().is_some_and(|p| !zone.contains(p))
+                        && pop.is_some_and(|r| {
+                            i.pointer.interact_pos().is_some_and(|p| !r.expand(2.0).contains(p))
+                        })
                 });
                 let esc = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
                 if press_out || esc {
@@ -890,6 +893,24 @@ impl Chrome {
         let y = if above >= screen.top() { above } else { a.bottom() + 8.0 };
         let rect = Rect::from_min_size(pos2(x, y + (1.0 - alpha) * 8.0), size);
         self.vol.popover = Some(rect);
+
+        if self.vol.pinned.is_some() {
+            let full = ctx.content_rect();
+            let scrim = Area::new(Id::new("md3e-volume-scrim"))
+                .fade_in(false)
+                .order(Order::Foreground)
+                .fixed_pos(full.min)
+                .constrain(false)
+                .interactable(true)
+                .show(ctx, |ui| {
+                    ui.allocate_exact_size(full.size(), Sense::click_and_drag());
+                });
+            let area_layer = egui::LayerId::new(Order::Foreground, Id::new("md3e-volume-area"));
+            ctx.move_to_top(scrim.response.layer_id);
+            ctx.set_sublayer(scrim.response.layer_id, area_layer);
+            crate::components::slider::note_dismissible(ctx, rect);
+            crate::components::slider::note_dismissible(ctx, a);
+        }
 
         let max_vol = state.prefs.volume_boost.max_volume();
         let volume = if state.player.muted { 0.0 } else { self.volume_now(ctx, state) };

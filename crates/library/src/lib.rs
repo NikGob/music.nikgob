@@ -59,7 +59,7 @@ mod util;
 #[cfg(test)]
 mod tests;
 
-pub use db::{Library, register_functions};
+pub use db::{Library, PoolProfile, register_functions};
 pub use lyrics::{AlignCounts, AlignedLyrics, LyricsPhraseHit, StoredLyrics};
 pub use masters::{WishlistPublishMeta, WishlistTrackMeta};
 pub use error::{LibraryError, Result};

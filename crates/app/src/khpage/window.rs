@@ -105,6 +105,7 @@ impl App {
             .with_skip_taskbar(true)
             .with_visible(true);
         let window = el.create_window(attrs).map_err(|e| e.to_string())?;
+        crate::scwidget::hide_from_switcher(&window);
         let title = self.title.clone();
         let proxy = self.proxy.clone();
         let loaded = Arc::new(AtomicBool::new(false));

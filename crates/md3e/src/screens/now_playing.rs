@@ -1386,7 +1386,9 @@ fn info(
                     if let (Some(a), Some(w)) = (&t.album, album_w) {
                         crate::components::link_label(ui, "np-sep", " · ", &[], format.clone());
                         ui.allocate_ui(vec2(w - widths.sep, h), |ui| {
-                            let album = crate::components::link_label(ui, "np-album", a, &[0..a.len()], format.clone());
+                            let full = 0..a.len();
+                            let ranges = if t.release_id.is_some() { std::slice::from_ref(&full) } else { &[] };
+                            let album = crate::components::link_label(ui, "np-album", a, ranges, format.clone());
                             if album.clicked.is_some() {
                                 chrome.nav = t.release_id.map(nikgob_view::Route::Release);
                             }

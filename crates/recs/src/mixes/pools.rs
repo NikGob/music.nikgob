@@ -477,6 +477,9 @@ impl<'a> Builder<'a> {
             }
             MixKey::Calm | MixKey::Lively => Pool { cross: true, ..plain(self.side(key == MixKey::Calm)) },
             MixKey::Background { profile, card, cards } => {
+                if cards == 0 {
+                    return None;
+                }
                 let j = self.profile_index(profile)?;
                 let mut suited: Vec<(usize, f32)> =
                     self.profile_tracks(j).into_iter().filter(|&i| (self.suits)(i)).map(|i| (i, self.model.energy_at(i).unwrap_or(0.0))).collect();

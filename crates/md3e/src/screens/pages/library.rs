@@ -249,6 +249,7 @@ fn tabs(ui: &mut Ui, pages: &mut PageState, track_sort: TrackSort, out: &mut Vec
 fn open_tab(pages: &mut PageState, tab: LibraryTab, track_sort: TrackSort, out: &mut Vec<Command>) {
     pages.library_tab = tab;
     if tab == LibraryTab::Tracks {
+        pages.track_window = (0, 0);
         out.push(Command::LoadTracks { offset: 0, limit: 200, sort: track_sort });
     }
     if tab == LibraryTab::Trash {
@@ -1442,10 +1443,15 @@ fn tracks(ui: &mut Ui, state: &ViewState, pages: &mut PageState, out: &mut Vec<C
     let have = offset..offset + rows.len();
     let need_prev = have.start > 0 && first < have.start + 25;
     let need_next = have.end < total && last + 40 > have.end;
-    if hits.is_none() && first < last && (first < have.start || last > have.end || need_prev || need_next) && pages.track_window != (first, last) {
-        pages.track_window = (first, last);
-        let req_off = first.saturating_sub(60);
-        out.push(Command::LoadTracks { offset: req_off, limit: (last - req_off) + 180, sort: lib.track_sort });
+    let need_load = hits.is_none() && first < last && (first < have.start || last > have.end || need_prev || need_next);
+    if need_load {
+        if pages.track_window != (first, last) {
+            pages.track_window = (first, last);
+            let req_off = first.saturating_sub(60);
+            out.push(Command::LoadTracks { offset: req_off, limit: (last - req_off) + 180, sort: lib.track_sort });
+        }
+    } else {
+        pages.track_window = (0, 0);
     }
     // Warm off-thread cover decodes one screen ahead & just behind the viewport.
     for prefetch_i in last..last.saturating_add(16).min(total) {

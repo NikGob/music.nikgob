@@ -18,7 +18,6 @@ use axum::response::{IntoResponse, Redirect, Response};
 use tokio::io::{AsyncReadExt as _, AsyncSeekExt as _};
 
 use nikgob_core::model::{ReleaseId, SourceId, SourceKind, TrackId};
-use nikgob_runtime::Resolver;
 
 use crate::Shared;
 use crate::auth::Caller;
@@ -175,13 +174,17 @@ pub(crate) async fn serve_file(file: std::fs::File, path: &FsPath, headers: &Hea
     Ok(r)
 }
 
+fn resolve_locator(root: &FsPath, locator: &str) -> PathBuf {
+    let p = FsPath::new(locator);
+    if p.is_absolute() { p.to_owned() } else { root.join(p) }
+}
+
 /// The song's best local file inside the served folders, open: own real file
 /// first, else a linked twin's real file, else own temporary file, else a
 /// linked twin's temporary file.
 fn best_file(shared: &Shared, track: TrackId) -> Result<Option<(std::fs::File, PathBuf)>, ApiError> {
     let sources = shared.lib.sources_of_track(track).map_err(db)?;
     let root = shared.rt.state().prefs.library_dir.clone();
-    let resolver = Resolver::new(shared.lib.clone(), root);
     let roots = roots(shared);
     let saved = nikgob_core::model::score::SAVED_STREAM;
     let mut local: Vec<_> = sources
@@ -192,7 +195,7 @@ fn best_file(shared: &Shared, track: TrackId) -> Result<Option<(std::fs::File, P
     if let Some(found) = local
         .iter()
         .filter(|s| s.quality_score > saved)
-        .find_map(|s| open_inside(&resolver.path(&s.locator), &roots))
+        .find_map(|s| open_inside(&resolve_locator(&root, &s.locator), &roots))
     {
         return Ok(Some(found));
     }
@@ -200,18 +203,18 @@ fn best_file(shared: &Shared, track: TrackId) -> Result<Option<(std::fs::File, P
     if let Some(found) = twin
         .as_ref()
         .filter(|s| s.quality_score > saved)
-        .and_then(|s| open_inside(&resolver.path(&s.locator), &roots))
+        .and_then(|s| open_inside(&resolve_locator(&root, &s.locator), &roots))
     {
         return Ok(Some(found));
     }
     if let Some(found) = local
         .iter()
         .filter(|s| s.quality_score <= saved)
-        .find_map(|s| open_inside(&resolver.path(&s.locator), &roots))
+        .find_map(|s| open_inside(&resolve_locator(&root, &s.locator), &roots))
     {
         return Ok(Some(found));
     }
-    Ok(twin.and_then(|s| open_inside(&resolver.path(&s.locator), &roots)))
+    Ok(twin.and_then(|s| open_inside(&resolve_locator(&root, &s.locator), &roots)))
 }
 
 /// The song's local file whose BLAKE3 the library knows as `hash`, inside
@@ -219,13 +222,12 @@ fn best_file(shared: &Shared, track: TrackId) -> Result<Option<(std::fs::File, P
 fn file_of_hash(shared: &Shared, track: TrackId, hash: &str) -> Result<Option<(std::fs::File, PathBuf, SourceId)>, ApiError> {
     let sources = shared.lib.sources_of_track(track).map_err(db)?;
     let root = shared.rt.state().prefs.library_dir.clone();
-    let resolver = Resolver::new(shared.lib.clone(), root);
     let roots = roots(shared);
     Ok(sources
         .into_iter()
         .filter(|s| s.kind == SourceKind::LocalFile && s.available && s.trashed_at.is_none())
         .filter(|s| s.file_hash.as_deref().is_some_and(|h| h.eq_ignore_ascii_case(hash)))
-        .find_map(|s| open_inside(&resolver.path(&s.locator), &roots).map(|(f, p)| (f, p, s.id))))
+        .find_map(|s| open_inside(&resolve_locator(&root, &s.locator), &roots).map(|(f, p)| (f, p, s.id))))
 }
 
 /// The BLAKE3 (hex) of the file at `path`.
@@ -395,6 +397,66 @@ fn wav_header(sample_rate: u32, channels: u16, data_bytes: u32) -> [u8; 44] {
     h
 }
 
+/// Streams decoded 16-bit PCM chunks into `tx`. On a mid-track decode error,
+/// forwards `Err` immediately and aborts the stream rather than padding the
+/// remaining `Content-Length` with silence.
+fn pump_wav_pcm<F>(
+    tx: &tokio::sync::mpsc::Sender<Result<axum::body::Bytes, std::io::Error>>,
+    mut remaining: u64,
+    total_known: bool,
+    mut lead_skip: usize,
+    mut read_chunk: F,
+) where
+    F: FnMut(&mut Vec<u8>) -> Result<bool, String>,
+{
+    let mut pcm_buf = Vec::with_capacity(64 * 1024);
+    let mut out_chunk = Vec::with_capacity(32 * 1024);
+    while remaining > 0 {
+        pcm_buf.clear();
+        match read_chunk(&mut pcm_buf) {
+            Ok(true) => {
+                let mut slice = pcm_buf.as_slice();
+                if lead_skip > 0 {
+                    if lead_skip >= slice.len() {
+                        lead_skip -= slice.len();
+                        continue;
+                    }
+                    slice = &slice[lead_skip..];
+                    lead_skip = 0;
+                }
+                let take = (slice.len() as u64).min(remaining) as usize;
+                out_chunk.extend_from_slice(&slice[..take]);
+                remaining = remaining.saturating_sub(take as u64);
+                if out_chunk.len() >= 32 * 1024 || remaining == 0 {
+                    let bytes = axum::body::Bytes::from(std::mem::take(&mut out_chunk));
+                    if tx.blocking_send(Ok(bytes)).is_err() {
+                        return;
+                    }
+                }
+            }
+            Ok(false) => break,
+            Err(e) => {
+                log::warn!("media: wav stream decode error: {e}");
+                let _ = tx.blocking_send(Err(std::io::Error::other(e)));
+                return;
+            }
+        }
+    }
+    if !out_chunk.is_empty() && tx.blocking_send(Ok(axum::body::Bytes::from(out_chunk))).is_err() {
+        return;
+    }
+    // Pad any tiny container frame-count rounding difference so Content-Length stays exact.
+    if total_known {
+        while remaining > 0 {
+            let take = remaining.min(16 * 1024) as usize;
+            if tx.blocking_send(Ok(axum::body::Bytes::from(vec![0u8; take]))).is_err() {
+                return;
+            }
+            remaining -= take as u64;
+        }
+    }
+}
+
 /// Progressively decodes `path` (Opus/FLAC/MP3/AAC/...) into a 16-bit PCM WAV
 /// stream with HTTP Range seek support so TV browsers (e.g. LG webOS) start
 /// playback in <500ms without buffering or decoding the entire track in RAM.
@@ -474,7 +536,7 @@ pub(crate) async fn serve_wav_stream(
         // 2. Seek to exact requested PCM frame when starting mid-track.
         let pcm_offset = cursor.saturating_sub(44);
         let seek_frame = pcm_offset / block_align;
-        let mut lead_skip = (pcm_offset % block_align) as usize;
+        let lead_skip = (pcm_offset % block_align) as usize;
         if seek_frame > 0 && let Err(e) = decoder.seek(seek_frame) {
             log::warn!("media: wav stream seek to frame {seek_frame} failed: {e}");
             let _ = tx.blocking_send(Err(std::io::Error::other(e.to_string())));
@@ -482,51 +544,9 @@ pub(crate) async fn serve_wav_stream(
         }
 
         // 3. Stream decoded 16-bit PCM progressively in ~32 KiB chunks.
-        let mut pcm_buf = Vec::with_capacity(64 * 1024);
-        let mut out_chunk = Vec::with_capacity(32 * 1024);
-        while remaining > 0 {
-            pcm_buf.clear();
-            match decoder.read_i16_le(&mut pcm_buf) {
-                Ok(true) => {
-                    let mut slice = pcm_buf.as_slice();
-                    if lead_skip > 0 {
-                        if lead_skip >= slice.len() {
-                            lead_skip -= slice.len();
-                            continue;
-                        }
-                        slice = &slice[lead_skip..];
-                        lead_skip = 0;
-                    }
-                    let take = (slice.len() as u64).min(remaining) as usize;
-                    out_chunk.extend_from_slice(&slice[..take]);
-                    remaining = remaining.saturating_sub(take as u64);
-                    if out_chunk.len() >= 32 * 1024 || remaining == 0 {
-                        let bytes = axum::body::Bytes::from(std::mem::take(&mut out_chunk));
-                        if tx.blocking_send(Ok(bytes)).is_err() {
-                            return;
-                        }
-                    }
-                }
-                Ok(false) => break,
-                Err(e) => {
-                    log::warn!("media: wav stream decode error: {e}");
-                    break;
-                }
-            }
-        }
-        if !out_chunk.is_empty() && tx.blocking_send(Ok(axum::body::Bytes::from(out_chunk))).is_err() {
-            return;
-        }
-        // Pad any tiny container frame-count rounding difference so Content-Length stays exact.
-        if total_size.is_some() {
-            while remaining > 0 {
-                let take = remaining.min(16 * 1024) as usize;
-                if tx.blocking_send(Ok(axum::body::Bytes::from(vec![0u8; take]))).is_err() {
-                    return;
-                }
-                remaining -= take as u64;
-            }
-        }
+        pump_wav_pcm(&tx, remaining, total_size.is_some(), lead_skip, |buf| {
+            decoder.read_i16_le(buf).map_err(|e| e.to_string())
+        });
     });
 
     let stream = futures_util::stream::poll_fn(move |cx| rx.poll_recv(cx));
@@ -578,10 +598,8 @@ pub async fn cover(State(sh): State<Arc<Shared>>, Path(id): Path<String>, header
     let id: ReleaseId = id.parse().map_err(|_| ApiError::bad_request("Invalid id"))?;
     let shared = sh.clone();
     let at = blocking(move || {
-        let root = shared.rt.state().prefs.library_dir.clone();
-        let mut resolver = Resolver::new(shared.lib.clone(), root);
         let roots = roots(&shared);
-        Ok(resolver.release_cover(id).and_then(|c| match c.web_url() {
+        Ok(shared.resolve_release_cover(id).and_then(|c| match c.web_url() {
             Some(url) => Some(CoverAt::Web(url.to_owned())),
             None => c.file().and_then(|p| open_inside(p, &roots)).map(|(f, p)| CoverAt::File(f, p)),
         }))
@@ -687,5 +705,51 @@ mod tests {
             std::os::unix::fs::symlink(&secret, &link).unwrap();
             assert!(open_inside(&link, &roots).is_none(), "a link to outside");
         }
+    }
+
+    #[tokio::test]
+    async fn wav_stream_aborts_with_error_instead_of_padding_silence_on_decode_error() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        let worker = tokio::task::spawn_blocking(move || {
+            let mut step = 0usize;
+            pump_wav_pcm(&tx, 1024 * 1024, true, 0, |buf| {
+                step += 1;
+                if step == 1 {
+                    buf.extend_from_slice(&vec![0x55u8; 32 * 1024]);
+                    Ok(true)
+                } else {
+                    Err("corrupt audio frame".to_owned())
+                }
+            });
+        });
+        let first = rx.recv().await.expect("first decoded chunk");
+        assert_eq!(first.expect("first chunk ok").len(), 32 * 1024);
+        let second = rx.recv().await.expect("decode error must propagate");
+        assert!(second.is_err(), "mid-track decode error must fail stream instead of zero-padding");
+        assert!(rx.recv().await.is_none(), "no silence padding after decode error");
+        worker.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn wav_stream_pads_small_clean_eof_rounding_slack() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        let worker = tokio::task::spawn_blocking(move || {
+            let mut step = 0usize;
+            pump_wav_pcm(&tx, 16, true, 0, |buf| {
+                step += 1;
+                if step == 1 {
+                    buf.extend_from_slice(&[1, 2, 3, 4]);
+                    Ok(true)
+                } else {
+                    Ok(false)
+                }
+            });
+        });
+        let mut out = Vec::new();
+        while let Some(item) = rx.recv().await {
+            out.extend_from_slice(&item.unwrap());
+        }
+        worker.await.unwrap();
+        assert_eq!(out, vec![1, 2, 3, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
     }
 }

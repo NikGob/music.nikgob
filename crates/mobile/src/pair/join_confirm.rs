@@ -13,7 +13,7 @@ use nikgob_view::{
 
 use super::{
     JOIN_STARTUP_TIMEOUT_S, JoinAction, JoinStartup, TvPairSheet, action, awaiting_key_block,
-    banner, heading, paragraph, pill, spinner,
+    banner, heading, paragraph, peer_version_older_than, pill, spinner,
 };
 
 impl TvPairSheet {
@@ -201,27 +201,39 @@ impl TvPairSheet {
                 heading(ui, m.qr_already_paired_title);
                 paragraph(ui, &m.merge_networks_body.replace("{n}", &state.mesh.nodes.len().to_string()));
                 let old_peer = state.mesh.nodes.iter().any(|n| {
-                    n.version.as_deref().is_some_and(|v| {
-                        let raw = v.trim().trim_start_matches('v');
-                        let mut it = raw.split('.').filter_map(|x| x.parse::<u32>().ok());
-                        match (it.next(), it.next(), it.next()) {
-                            (Some(0), Some(major), Some(patch)) => (major, patch) < (2, 6),
-                            (Some(major), ..) => major < 1,
-                            _ => true,
-                        }
-                    })
+                    n.version
+                        .as_deref()
+                        .is_some_and(|v| peer_version_older_than(v, (0, 2, 6)))
                 });
                 if old_peer {
                     ui.add_space(8.0);
                     paragraph(ui, m.merge_old_version_warning);
                 }
-                ui.add_space(16.0);
-                if action(ui, m.merge_networks, Style::Filled) {
-                    self.start_join_action(ui.ctx(), state, JoinAction::Merge, out);
-                }
-                ui.add_space(8.0);
-                if action(ui, m.switch_device_only, Style::Tonal) {
-                    self.join_confirm_leave = true;
+                if working {
+                    ui.add_space(16.0);
+                    let (row, _) =
+                        ui.allocate_exact_size(vec2(ui.available_width(), 48.0), Sense::hover());
+                    spinner(ui, row);
+                    ui.ctx().request_repaint_after(Duration::from_millis(100));
+                } else {
+                    if let Some(error) = self.join_error(state, loc) {
+                        ui.add_space(12.0);
+                        banner(ui, Icon::Error, &error);
+                    }
+                    ui.add_space(16.0);
+                    if action(ui, m.merge_networks, Style::Filled) {
+                        self.start_join_action(ui.ctx(), state, JoinAction::Merge, out);
+                    }
+                    ui.add_space(8.0);
+                    if action(ui, m.switch_device_only, Style::Tonal) {
+                        self.join_confirm_leave = true;
+                        self.join_startup = JoinStartup::Idle;
+                        if self.join_pairing_active {
+                            self.join_pairing_active = false;
+                            self.join_last_pairing.clone_from(&state.mesh.pairing);
+                            out.push(Command::MeshClearPairing);
+                        }
+                    }
                 }
                 ui.add_space(8.0);
                 if action(ui, c.close, Style::Text) {

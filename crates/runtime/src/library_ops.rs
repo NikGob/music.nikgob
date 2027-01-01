@@ -428,8 +428,16 @@ impl Worker {
         for &t in &tracks {
             self.push_like(t, on);
         }
-        // An album like downloads the whole album (one wishlist item).
-        let wished = on && self.wish_for_album(id, &tracks, nikgob_core::model::WishlistOrigin::Like);
+        // An album like downloads the whole album (one wishlist item),
+        // including missing stream-only tracks on partially downloaded albums.
+        let all_tracks: Vec<TrackId> = self
+            .lib
+            .tracks_of_release_all(id)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|r| r.id)
+            .collect();
+        let wished = on && self.wish_for_album(id, &all_tracks, nikgob_core::model::WishlistOrigin::Like);
         if !on {
             self.wish_drop_album(id);
             for &t in &tracks {
@@ -463,9 +471,13 @@ impl Worker {
             return;
         }
         let wished = if on {
-            let rows = self.lib.tracks_of_release_all(id).unwrap_or_default();
-            let local: Vec<TrackId> = rows.iter().filter(|r| r.has_local).map(|r| r.id).collect();
-            let tracks = if local.is_empty() { rows.iter().map(|r| r.id).collect() } else { local };
+            let tracks: Vec<TrackId> = self
+                .lib
+                .tracks_of_release_all(id)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|r| r.id)
+                .collect();
             self.wish_for_album(id, &tracks, nikgob_core::model::WishlistOrigin::Like)
         } else {
             self.wish_drop_album(id);

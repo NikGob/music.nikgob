@@ -181,7 +181,13 @@ fn song_offer(item: &SongItem) -> Option<Offer> {
     let title = unescape_html(&item.title);
     let artist = first_artist(item.more_info.artist_map.as_ref(), &item.subtitle);
     let album = (!item.more_info.album.trim().is_empty()).then(|| unescape_html(&item.more_info.album));
-    let duration_ms = item.more_info.duration.trim().parse::<u32>().ok().map(|s| s * 1000);
+    let duration_ms = item
+        .more_info
+        .duration
+        .trim()
+        .parse::<u32>()
+        .ok()
+        .and_then(|s| s.checked_mul(1000));
     let bitrate = if is_320 { 320 } else { 160 };
     Some(Offer {
         source: SourceKey::JioSaavn,

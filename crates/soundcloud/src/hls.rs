@@ -59,6 +59,8 @@ const HEAD_AHEAD: usize = 4;
 /// are still unprobed, so fragmented MP4 demuxers do not truncate at the
 /// initial probed prefix.
 const UNKNOWN_END: u64 = i64::MAX as u64;
+/// Maximum accepted byte length of a single HLS segment (64 MiB).
+const MAX_SEGMENT_LEN: u64 = 64 * 1024 * 1024;
 /// Attempts without progress before a network error is final.
 const MAX_ATTEMPTS: u32 = 5;
 /// Re-resolves without progress before a refusal is final.
@@ -181,7 +183,7 @@ pub(crate) fn query_param<'a>(url: &'a str, name: &str) -> Option<&'a str> {
 /// segment's start to `free` (see the module docs). `buf` may be cut short.
 pub(crate) fn patch_segment(buf: &mut [u8]) {
     let mut at = 0usize;
-    while at + 8 <= buf.len() {
+    while buf.len().saturating_sub(at) >= 8 {
         let size = u32::from_be_bytes([buf[at], buf[at + 1], buf[at + 2], buf[at + 3]]) as usize;
         match &buf[at + 4..at + 8] {
             b"moof" | b"mdat" => return,
@@ -191,7 +193,8 @@ pub(crate) fn patch_segment(buf: &mut [u8]) {
         if size < 8 {
             return;
         }
-        at += size;
+        let Some(next) = at.checked_add(size) else { return };
+        at = next;
     }
 }
 
@@ -451,16 +454,19 @@ impl Read for HlsStream {
             }
             let i = layout.segment_at(pos).expect("inside the probed prefix");
             let seg = &layout.segments[i];
-            let off = (pos - seg.start) as usize;
+            let off = usize::try_from(pos - seg.start).unwrap_or(usize::MAX);
             let bytes = match &seg.data {
                 Some(d) => Some(&d[..]),
                 None if off < seg.head.len() => Some(&seg.head[..]),
                 None => None,
             };
             if let Some(bytes) = bytes {
-                let avail = (bytes.len().min(seg.len as usize)).saturating_sub(off);
+                let seg_len = usize::try_from(seg.len).unwrap_or(usize::MAX);
+                let avail = bytes.len().min(seg_len).saturating_sub(off);
                 let n = avail.min(buf.len());
-                buf[..n].copy_from_slice(&bytes[off..off + n]);
+                if n > 0 {
+                    buf[..n].copy_from_slice(&bytes[off..off + n]);
+                }
                 // The download follows the reader along the track.
                 let moved = st.want != i;
                 if moved {
@@ -622,8 +628,56 @@ fn transient(e: &StreamError) -> bool {
     }
 }
 
+fn parse_content_range_total(header: Option<&str>) -> Option<u64> {
+    header?
+        .rsplit('/')
+        .next()?
+        .trim()
+        .parse::<u64>()
+        .ok()
+}
+
 fn now_secs() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
+/// Reads an HTTP response body incrementally via `resp.chunk().await`,
+/// rejecting upfront when `Content-Length > limit` and aborting as soon as
+/// buffered bytes would exceed `limit` (or `closed()` becomes true).
+async fn read_body_capped(
+    mut resp: reqwest::Response,
+    limit: u64,
+    closed: impl Fn() -> bool,
+) -> Result<Vec<u8>, StreamError> {
+    if let Some(cl) = resp.content_length()
+        && cl > limit
+    {
+        return Err(StreamError::Parse(format!(
+            "HLS response Content-Length ({cl}) exceeds limit ({limit})"
+        )));
+    }
+    let cap = resp
+        .content_length()
+        .and_then(|cl| usize::try_from(cl.min(limit)).ok())
+        .map_or(0, |n| n.min(256 * 1024));
+    let mut body = Vec::with_capacity(cap);
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| StreamError::Network(e.without_url().to_string()))?
+    {
+        if closed() {
+            return Err(StreamError::Network("stream closed".into()));
+        }
+        let next_len = (body.len() as u64).saturating_add(chunk.len() as u64);
+        if next_len > limit {
+            return Err(StreamError::Parse(format!(
+                "HLS response body exceeds limit ({limit} bytes)"
+            )));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
 }
 
 impl Download {
@@ -664,18 +718,39 @@ impl Download {
                     }
                     if (200..300).contains(&status) {
                         // `Content-Range: bytes 0-8191/202075`
-                        let total = resp
-                            .headers()
-                            .get("content-range")
-                            .and_then(|v| v.to_str().ok())
-                            .and_then(|v| v.rsplit('/').next())
-                            .and_then(|v| v.trim().parse::<u64>().ok());
-                        match resp.bytes().await {
-                            Ok(b) => {
-                                let total = if status == 206 { total } else { Some(b.len() as u64) };
-                                return Ok(Got::Bytes(b.to_vec(), total));
+                        let cr_total = parse_content_range_total(
+                            resp.headers().get("content-range").and_then(|v| v.to_str().ok()),
+                        );
+                        if status == 206 {
+                            if let Some(t) = cr_total
+                                && (t == 0 || t > MAX_SEGMENT_LEN)
+                            {
+                                return Err(StreamError::Parse(format!(
+                                    "invalid HLS Content-Range total: {t}"
+                                )));
                             }
-                            Err(e) => StreamError::Network(e.without_url().to_string()),
+                            if range.is_none() && cr_total.is_none() {
+                                return Err(StreamError::Parse(
+                                    "HLS 206 response missing Content-Range total".into(),
+                                ));
+                            }
+                        }
+                        let byte_limit = if status == 206 {
+                            cr_total.map_or(MAX_SEGMENT_LEN, |t| t.min(MAX_SEGMENT_LEN))
+                        } else {
+                            MAX_SEGMENT_LEN
+                        };
+                        match read_body_capped(resp, byte_limit, || self.closed()).await {
+                            Ok(body) => {
+                                let total = if status == 206 {
+                                    cr_total
+                                } else {
+                                    Some(body.len() as u64)
+                                };
+                                return Ok(Got::Bytes(body, total));
+                            }
+                            Err(e @ StreamError::Parse(_)) => return Err(e),
+                            Err(e) => e,
                         }
                     } else if status == 429 {
                         let retry_after = resp
@@ -743,13 +818,17 @@ impl Download {
         let mut segments = Vec::with_capacity(count);
         let mut at = init.len() as u64;
         for (head, len, whole) in heads {
+            let next_at = at
+                .checked_add(len)
+                .filter(|&end| end < UNKNOWN_END)
+                .ok_or_else(|| StreamError::Parse("HLS stream size overflow".into()))?;
             segments.push(Segment {
                 start: at,
                 len,
                 data: whole.then(|| head.clone()),
                 head,
             });
-            at += len;
+            at = next_at;
         }
         {
             let mut st = self.shared.lock();
@@ -809,6 +888,13 @@ impl Download {
                 {
                     let mut st = self.shared.lock();
                     let layout = st.layout.as_mut().expect("set above");
+                    let mut end = layout.known_end;
+                    for &(_, len, _) in &heads {
+                        end = end
+                            .checked_add(len)
+                            .filter(|&e| e < UNKNOWN_END)
+                            .ok_or_else(|| StreamError::Parse("HLS stream size overflow".into()))?;
+                    }
                     let mut at = layout.known_end;
                     for (head, len, whole) in heads {
                         layout.segments.push(Segment {
@@ -819,7 +905,7 @@ impl Download {
                         });
                         at += len;
                     }
-                    layout.known_end = at;
+                    layout.known_end = end;
                 }
                 self.shared.ready.notify_all();
                 continue;
@@ -952,10 +1038,21 @@ impl Download {
                     if me.closed() {
                         break;
                     }
-                    match me.get(&url, Some(HEAD)).await {
+                    let got = match me.get(&url, Some(HEAD)).await {
+                        Ok(Got::Bytes(_, None)) => {
+                            log::debug!("soundcloud: 206 head without Content-Range total; falling back to full GET");
+                            me.get(&url, None).await
+                        }
+                        other => other,
+                    };
+                    match got {
                         Ok(got) => return (i - base, Ok(got)),
-                        // Asked to wait long: asking again makes it worse.
-                        Err(e @ StreamError::RateLimited { .. }) => return (i - base, Err(e)),
+                        // Asked to wait long or malformed/gone segment: asking again makes it worse.
+                        Err(
+                            e @ (StreamError::RateLimited { .. }
+                            | StreamError::Parse(_)
+                            | StreamError::Unavailable),
+                        ) => return (i - base, Err(e)),
                         Err(e) => last = e,
                     }
                     tokio::time::sleep(Duration::from_secs(u64::from(round) + 1)).await;
@@ -972,8 +1069,19 @@ impl Download {
             let (idx, r) = joined.map_err(|e| StreamError::Network(format!("task failed: {e}")))?;
             match r? {
                 Got::Bytes(mut b, total) => {
-                    let seg_len = total.unwrap_or(b.len() as u64);
-                    let whole = b.len() as u64 >= seg_len;
+                    let Some(seg_len) = total.filter(|&len| len > 0 && len <= MAX_SEGMENT_LEN) else {
+                        set.abort_all();
+                        return Err(StreamError::Parse(
+                            "HLS segment missing or out-of-range length".into(),
+                        ));
+                    };
+                    if (b.len() as u64) > seg_len {
+                        set.abort_all();
+                        return Err(StreamError::Parse(
+                            "HLS segment head exceeds reported length".into(),
+                        ));
+                    }
+                    let whole = b.len() as u64 == seg_len;
                     patch_segment(&mut b);
                     out[idx] = Some((b, seg_len, whole));
                 }
@@ -1273,6 +1381,191 @@ mod tests {
             .unwrap();
             assert_eq!(rest.len(), (count - 1) * 100);
             assert_eq!(&rest[rest.len() - 100..], &[39u8; 100][..]);
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn ranged_206_without_content_range_total_falls_back_to_full_get() {
+            for header in [None, Some("bytes 0-8191/*")] {
+                let server = MockServer::start().await;
+                serve(&server, "/init.mp4", 1, 200, vec![1u8; 50], None).await;
+                let mut partial = ResponseTemplate::new(206).set_body_bytes(vec![5u8; HEAD as usize]);
+                if let Some(h) = header {
+                    partial = partial.insert_header("Content-Range", h);
+                }
+                Mock::given(method("GET"))
+                    .and(path("/data0.m4s"))
+                    .and(header_exists("Range"))
+                    .respond_with(partial)
+                    .with_priority(1)
+                    .expect(1)
+                    .mount(&server)
+                    .await;
+                Mock::given(method("GET"))
+                    .and(path("/data0.m4s"))
+                    .respond_with(ResponseTemplate::new(200).set_body_bytes(vec![5u8; 10_000]))
+                    .with_priority(2)
+                    .expect(1)
+                    .mount(&server)
+                    .await;
+                let s = stream(&server, 1, Arc::new(AtomicU32::new(0)));
+                let bytes = tokio::task::spawn_blocking(move || read_all(s)).await.unwrap().unwrap();
+                assert_eq!(bytes.len(), 10_050, "must not truncate to 8 KiB (header={header:?})");
+                assert_eq!(&bytes[50..], &vec![5u8; 10_000][..]);
+            }
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn ranged_206_with_invalid_or_unbounded_content_range_fails_parse() {
+            let huge = format!("bytes 0-8191/{}", MAX_SEGMENT_LEN + 1);
+            for bad_header in [Some("bytes 0-0/0"), Some(huge.as_str()), None] {
+                let server = MockServer::start().await;
+                serve(&server, "/init.mp4", 1, 200, vec![1u8; 50], None).await;
+                let mut resp = ResponseTemplate::new(206).set_body_bytes(vec![5u8; 16]);
+                if let Some(h) = bad_header {
+                    resp = resp.insert_header("Content-Range", h);
+                }
+                Mock::given(method("GET"))
+                    .and(path("/data0.m4s"))
+                    .respond_with(resp)
+                    .mount(&server)
+                    .await;
+                let s = stream(&server, 1, Arc::new(AtomicU32::new(0)));
+                let err = tokio::task::spawn_blocking(move || read_all(s)).await.unwrap().unwrap_err();
+                let inner = err.into_inner().and_then(|b| b.downcast::<StreamError>().ok()).map(|b| *b);
+                assert!(
+                    matches!(inner, Some(StreamError::Parse(_))),
+                    "expected Parse error for {bad_header:?}, got {inner:?}"
+                );
+            }
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn oversized_content_length_is_rejected_upfront_without_reading_body() {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            use tokio::net::TcpListener;
+
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server_task = tokio::spawn(async move {
+                while let Ok((mut sock, _)) = listener.accept().await {
+                    tokio::spawn(async move {
+                        let mut req = [0u8; 2048];
+                        let n = sock.read(&mut req).await.unwrap_or(0);
+                        let head = String::from_utf8_lossy(&req[..n]);
+                        if head.starts_with("GET /init.mp4") {
+                            let body = [1u8; 50];
+                            let hdr = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                body.len()
+                            );
+                            let _ = sock.write_all(hdr.as_bytes()).await;
+                            let _ = sock.write_all(&body).await;
+                            let _ = sock.shutdown().await;
+                        } else {
+                            // Claim a body larger than MAX_SEGMENT_LEN and send zero body bytes,
+                            // keeping the socket open briefly so reading the body would stall.
+                            let hdr = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                MAX_SEGMENT_LEN + 1
+                            );
+                            let _ = sock.write_all(hdr.as_bytes()).await;
+                            let _ = sock.flush().await;
+                            tokio::time::sleep(Duration::from_secs(10)).await;
+                        }
+                    });
+                }
+            });
+
+            let base = format!("http://{addr}");
+            let resolve: ResolveFn = Arc::new(move || {
+                let base = base.clone();
+                Box::pin(async move {
+                    Ok(Plan {
+                        init: format!("{base}/init.mp4"),
+                        segments: vec![(format!("{base}/data0.m4s"), 10.0)],
+                        expires: None,
+                    })
+                })
+            });
+            let _ = rustls::crypto::ring::default_provider().install_default();
+            let s = HlsStream::new(
+                Handle::current(),
+                reqwest::Client::new(),
+                resolve,
+                Arc::new(AtomicU64::new(160)),
+                MediaCooldown::default(),
+            );
+            let started = std::time::Instant::now();
+            let err = tokio::task::spawn_blocking(move || read_all(s)).await.unwrap().unwrap_err();
+            server_task.abort();
+            assert!(
+                started.elapsed() < Duration::from_secs(5),
+                "must reject oversized Content-Length upfront: {:?}",
+                started.elapsed()
+            );
+            let inner = err.into_inner().and_then(|b| b.downcast::<StreamError>().ok()).map(|b| *b);
+            assert!(matches!(inner, Some(StreamError::Parse(_))), "expected Parse error, got {inner:?}");
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn read_body_capped_aborts_unbounded_chunked_stream_incrementally() {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            use tokio::net::TcpListener;
+
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server_task = tokio::spawn(async move {
+                while let Ok((mut sock, _)) = listener.accept().await {
+                    tokio::spawn(async move {
+                        let mut req = [0u8; 1024];
+                        let n = sock.read(&mut req).await.unwrap_or(0);
+                        let head = String::from_utf8_lossy(&req[..n]);
+                        let _ = sock
+                            .write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n")
+                            .await;
+                        if head.starts_with("GET /small") {
+                            let payload = vec![9u8; 512];
+                            let chunk = format!("{:x}\r\n", payload.len());
+                            let _ = sock.write_all(chunk.as_bytes()).await;
+                            let _ = sock.write_all(&payload).await;
+                            let _ = sock.write_all(b"\r\n0\r\n\r\n").await;
+                            let _ = sock.shutdown().await;
+                        } else {
+                            // Stream chunks continuously until the client enforces the cap and closes.
+                            let payload = vec![7u8; 256];
+                            let chunk_hdr = format!("{:x}\r\n", payload.len());
+                            for _ in 0..10_000 {
+                                if sock.write_all(chunk_hdr.as_bytes()).await.is_err()
+                                    || sock.write_all(&payload).await.is_err()
+                                    || sock.write_all(b"\r\n").await.is_err()
+                                {
+                                    break;
+                                }
+                            }
+                        }
+                    });
+                }
+            });
+
+            let _ = rustls::crypto::ring::default_provider().install_default();
+            let client = reqwest::Client::new();
+
+            // Within cap: reads cleanly.
+            let resp = client.get(format!("http://{addr}/small")).send().await.unwrap();
+            let ok = read_body_capped(resp, 512, || false).await.unwrap();
+            assert_eq!(ok.len(), 512);
+
+            // Exceeding cap on chunked stream: fails Parse incrementally without reading the whole stream.
+            let started = std::time::Instant::now();
+            let resp = client.get(format!("http://{addr}/unbounded")).send().await.unwrap();
+            let err = read_body_capped(resp, 512, || false).await.unwrap_err();
+            server_task.abort();
+            assert!(
+                started.elapsed() < Duration::from_secs(5),
+                "chunked cap should abort immediately: {:?}",
+                started.elapsed()
+            );
+            assert!(matches!(err, StreamError::Parse(_)), "expected Parse error, got {err:?}");
         }
     }
 

@@ -43,6 +43,102 @@ const MAX_UPLOAD_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_STEM_BYTES: u64 = 64 * 1024 * 1024;
 const JSON_MAX: usize = 256 * 1024;
 
+static PART_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn part_path_for(dst: &Path, gen_id: u64, background: bool, seq: u64) -> PathBuf {
+    let lane = if background { "bg" } else { "fg" };
+    PathBuf::from(format!("{}.{gen_id}.{lane}.{seq}.part", dst.display()))
+}
+
+/// RAII guard for a staged `.part`/backup file that removes it synchronously on
+/// `Drop` unless disarmed via [`Self::disarm`], so `JoinHandle::abort()` mid-`.await`
+/// never leaks orphan `.part` files.
+struct PartGuard {
+    path: Option<PathBuf>,
+}
+
+impl PartGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+
+    fn path(&self) -> &Path {
+        self.path.as_deref().expect("PartGuard already disarmed")
+    }
+
+    fn disarm(&mut self) {
+        self.path = None;
+    }
+}
+
+impl Drop for PartGuard {
+    fn drop(&mut self) {
+        if let Some(p) = self.path.take() {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
+
+async fn rename_replacing(src: &Path, dst: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    if dst.exists() {
+        let _ = tokio::fs::remove_file(dst).await;
+    }
+    tokio::fs::rename(src, dst).await
+}
+
+/// Atomically installs staged `(p_inst, p_voc)` over `(inst_dst, vocals_dst)`:
+/// backs up any prior `inst.opus` before replacing it and restores it (or removes
+/// `meta.json` if rollback fails) if renaming `vocals.opus` fails, preventing
+/// mismatched `inst.opus`/`vocals.opus` pairs.
+async fn commit_stem_pair(
+    mut p_inst: PartGuard,
+    inst_dst: &Path,
+    mut p_voc: PartGuard,
+    vocals_dst: &Path,
+    dest_dir: &Path,
+    gen_id: u64,
+    background: bool,
+) -> Result<(), String> {
+    let mut inst_backup: Option<PartGuard> = None;
+    if inst_dst.is_file() {
+        let bak_seq = PART_SEQ.fetch_add(1, Ordering::Relaxed);
+        let bak_path = part_path_for(inst_dst, gen_id, background, bak_seq);
+        tokio::fs::rename(inst_dst, &bak_path)
+            .await
+            .map_err(|e| e.to_string())?;
+        inst_backup = Some(PartGuard::new(bak_path));
+    }
+
+    if let Err(e) = rename_replacing(p_inst.path(), inst_dst).await {
+        if let Some(mut bak) = inst_backup
+            && rename_replacing(bak.path(), inst_dst).await.is_ok()
+        {
+            bak.disarm();
+        }
+        return Err(e.to_string());
+    }
+    p_inst.disarm();
+
+    if let Err(e) = rename_replacing(p_voc.path(), vocals_dst).await {
+        let mut restored = false;
+        if let Some(mut bak) = inst_backup
+            && rename_replacing(bak.path(), inst_dst).await.is_ok()
+        {
+            bak.disarm();
+            restored = true;
+        }
+        if !restored {
+            let _ = tokio::fs::remove_file(inst_dst).await;
+            let _ = tokio::fs::remove_file(dest_dir.join("meta.json")).await;
+        }
+        return Err(e.to_string());
+    }
+    p_voc.disarm();
+    // `inst_backup` drops here and removes the superseded backup file cleanly.
+    Ok(())
+}
+
 #[derive(Debug)]
 enum CallErr {
     /// Transient timeout / gateway error (502/503/504) worth retrying with backoff.
@@ -198,12 +294,12 @@ impl Ctx {
             .map_err(|e| CallErr::Fatal(format!("Invalid stem status JSON: {e}")))
     }
 
-    async fn download_stem(
+    async fn download_stem_part(
         &self,
         job: &StemOffloadJob,
         uri: &str,
         dst: &Path,
-    ) -> Result<u64, String> {
+    ) -> Result<(PartGuard, u64), String> {
         let req = http::Request::builder()
             .method(http::Method::GET)
             .uri(uri)
@@ -226,8 +322,12 @@ impl Ctx {
         tokio::fs::create_dir_all(parent)
             .await
             .map_err(|e| e.to_string())?;
-        let part = PathBuf::from(format!("{}.part", dst.display()));
-        let mut file = tokio::fs::File::create(&part)
+        let seq = PART_SEQ.fetch_add(1, Ordering::Relaxed);
+        // Declare `part` BEFORE `file` so on abort/early return Rust drops
+        // `file` first (closing the OS handle on Windows) before `PartGuard`
+        // unlinks the `.part` file.
+        let part = PartGuard::new(part_path_for(dst, job.gen_id, job.background, seq));
+        let mut file = tokio::fs::File::create(part.path())
             .await
             .map_err(|e| e.to_string())?;
         let mut hasher = blake3::Hasher::new();
@@ -236,8 +336,6 @@ impl Ctx {
 
         loop {
             if self.cancelled(job) {
-                drop(file);
-                let _ = tokio::fs::remove_file(&part).await;
                 return Err("cancelled".to_owned());
             }
             let next = tokio::time::timeout(DL_STALL, stream.next()).await;
@@ -245,22 +343,16 @@ impl Ctx {
                 Ok(Some(Ok(chunk))) => {
                     total = total.saturating_add(chunk.len() as u64);
                     if total > MAX_STEM_BYTES {
-                        drop(file);
-                        let _ = tokio::fs::remove_file(&part).await;
                         return Err("Stem file exceeds size limit".to_owned());
                     }
                     hasher.update(&chunk);
                     file.write_all(&chunk).await.map_err(|e| e.to_string())?;
                 }
                 Ok(Some(Err(e))) => {
-                    drop(file);
-                    let _ = tokio::fs::remove_file(&part).await;
                     return Err(format!("Stem stream error: {e}"));
                 }
                 Ok(None) => break,
                 Err(_) => {
-                    drop(file);
-                    let _ = tokio::fs::remove_file(&part).await;
                     return Err("Stem download stalled".to_owned());
                 }
             }
@@ -269,24 +361,18 @@ impl Ctx {
         drop(file);
 
         if total == 0 {
-            let _ = tokio::fs::remove_file(&part).await;
             return Err("Empty stem download".to_owned());
         }
         if let Some(exp) = expected_hash {
             let got = hasher.finalize().to_hex().to_string();
             if !got.eq_ignore_ascii_case(&exp) {
-                let _ = tokio::fs::remove_file(&part).await;
                 return Err("Stem integrity check failed".to_owned());
             }
         }
-        #[cfg(windows)]
-        if dst.exists() {
-            let _ = tokio::fs::remove_file(dst).await;
+        if self.cancelled(job) {
+            return Err("cancelled".to_owned());
         }
-        tokio::fs::rename(&part, dst)
-            .await
-            .map_err(|e| e.to_string())?;
-        Ok(total)
+        Ok((part, total))
     }
 }
 
@@ -365,6 +451,19 @@ async fn dispatch(ctx: Ctx, mut actions: mpsc::Receiver<StemOffloadAction>) {
                             && (old_track != track || old_peer != peer)
                             && !slot_holds(&active_bg, &old_peer, old_track)
                         {
+                            spawn_cancel(&mut pending_cancels, &ctx, old_peer, old_track);
+                        }
+                    }
+                    // If a background prefetch/prepare is already downloading
+                    // the exact same track, abort it so both tasks cannot race
+                    // on the same destination directory; keep the peer job alive
+                    // when `fg` targets the same peer.
+                    if active_bg.as_ref().is_some_and(|(_, _, t)| *t == track)
+                        && let Some((h, old_peer, old_track)) = active_bg.take()
+                    {
+                        let was_running = !h.is_finished();
+                        h.abort();
+                        if was_running && old_peer != peer {
                             spawn_cancel(&mut pending_cancels, &ctx, old_peer, old_track);
                         }
                     }
@@ -597,18 +696,45 @@ async fn run_job(
         return;
     }
 
-    // Download both Opus stems in parallel into `<dest_dir>/`.
+    // Download both Opus stems in parallel into unique staged `.part` files
+    // wrapped in `PartGuard`s, then commit both renames atomically (with backup
+    // rollback on failure) only after both succeed and job is still live.
     let inst_dst = job.dest_dir.join("inst.opus");
     let vocals_dst = job.dest_dir.join("vocals.opus");
     let (r_inst, r_voc) = tokio::join!(
-        ctx.download_stem(&job, &inst_uri, &inst_dst),
-        ctx.download_stem(&job, &vocals_uri, &vocals_dst),
+        ctx.download_stem_part(&job, &inst_uri, &inst_dst),
+        ctx.download_stem_part(&job, &vocals_uri, &vocals_dst),
     );
     if ctx.cancelled(&job) {
         return;
     }
     match (r_inst, r_voc) {
-        (Ok(sz_i), Ok(sz_v)) => {
+        (Ok((p_inst, sz_i)), Ok((p_voc, sz_v))) => {
+            if ctx.cancelled(&job) {
+                return;
+            }
+            if let Err(e) = commit_stem_pair(
+                p_inst,
+                &inst_dst,
+                p_voc,
+                &vocals_dst,
+                &job.dest_dir,
+                job.gen_id,
+                job.background,
+            )
+            .await
+            {
+                if !ctx.cancelled(&job) {
+                    ctx.report(StemOffloadReport::Failed {
+                        gen_id: job.gen_id,
+                        entry_id: job.entry_id,
+                        track: job.track,
+                        message: e,
+                        background: job.background,
+                    });
+                }
+                return;
+            }
             ctx.report(StemOffloadReport::Ready {
                 gen_id: job.gen_id,
                 entry_id: job.entry_id,
@@ -655,5 +781,76 @@ mod tests {
         assert!(transient_backoff(2) < transient_backoff(3));
         assert!(transient_backoff(3) < transient_backoff(4));
         assert_eq!(transient_backoff(4), transient_backoff(9));
+    }
+
+    #[test]
+    fn part_path_for_is_unique_across_lanes_gens_and_attempts() {
+        let dst = Path::new("/tmp/stems/42/inst.opus");
+        let fg1 = part_path_for(dst, 1, false, 10);
+        let bg1 = part_path_for(dst, 1, true, 10);
+        let fg2 = part_path_for(dst, 1, false, 11);
+        let fg_next = part_path_for(dst, 2, false, 10);
+        assert_ne!(fg1, bg1);
+        assert_ne!(fg1, fg2);
+        assert_ne!(fg1, fg_next);
+        assert_eq!(fg1.extension().and_then(|e| e.to_str()), Some("part"));
+    }
+
+    #[test]
+    fn part_guard_removes_file_on_drop_unless_disarmed() {
+        let dir = tempfile::tempdir().unwrap();
+        let leaked = dir.path().join("aborted.part");
+        std::fs::write(&leaked, b"partial").unwrap();
+        {
+            let _g = PartGuard::new(leaked.clone());
+        }
+        assert!(!leaked.exists(), "PartGuard drop must remove aborted .part file");
+
+        let kept = dir.path().join("committed.part");
+        std::fs::write(&kept, b"done").unwrap();
+        {
+            let mut g = PartGuard::new(kept.clone());
+            g.disarm();
+        }
+        assert!(kept.exists(), "disarmed PartGuard must not remove file");
+    }
+
+    #[tokio::test]
+    async fn commit_stem_pair_restores_prior_inst_if_vocals_rename_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let inst_dst = dir.path().join("inst.opus");
+        let vocals_dst = dir.path().join("vocals.opus");
+        let meta_dst = dir.path().join("meta.json");
+        std::fs::write(&inst_dst, b"old-inst").unwrap();
+        std::fs::write(&meta_dst, b"{\"version\":1}").unwrap();
+        // Make `vocals.opus` a non-empty directory so renaming over it fails on all OSes.
+        std::fs::create_dir_all(&vocals_dst).unwrap();
+        std::fs::write(vocals_dst.join("blocker"), b"x").unwrap();
+
+        let p_inst_path = dir.path().join("inst.new.part");
+        let p_voc_path = dir.path().join("vocals.new.part");
+        std::fs::write(&p_inst_path, b"new-inst").unwrap();
+        std::fs::write(&p_voc_path, b"new-vocals").unwrap();
+
+        let err = commit_stem_pair(
+            PartGuard::new(p_inst_path.clone()),
+            &inst_dst,
+            PartGuard::new(p_voc_path.clone()),
+            &vocals_dst,
+            dir.path(),
+            1,
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert!(!err.is_empty());
+        assert_eq!(
+            std::fs::read(&inst_dst).unwrap(),
+            b"old-inst",
+            "prior inst.opus must be restored when vocals rename fails"
+        );
+        assert!(meta_dst.is_file());
+        assert!(!p_inst_path.exists());
+        assert!(!p_voc_path.exists());
     }
 }

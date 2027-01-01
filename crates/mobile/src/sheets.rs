@@ -701,7 +701,7 @@ impl LyricsSheet {
                     // syllable-only fallback, and timing lead offset.
                     let prefs = &state.prefs;
                     section_label(ui, m.lyrics_display);
-                    let style_at = (prefs.lyrics_style as usize).min(2);
+                    let (style_at, unit_at) = crate::settings::lyrics_indices(prefs);
                     if let Some(idx) = sheet_segmented_row(
                         ui,
                         Id::new("phone-lyr-quick-style"),
@@ -714,7 +714,6 @@ impl LyricsSheet {
                     {
                         out.push(Command::SetPref(PrefPatch::LyricsStyle(idx as u8)));
                     }
-                    let unit_at = (prefs.lyrics_unit as usize).min(2);
                     if let Some(idx) = sheet_segmented_row(
                         ui,
                         Id::new("phone-lyr-quick-unit"),
@@ -725,7 +724,12 @@ impl LyricsSheet {
                         unit_at,
                     ) && !suppress_clicks
                     {
-                        out.push(Command::SetPref(PrefPatch::LyricsUnit(idx as u8)));
+                        if prefs.lyrics_style == 3 {
+                            out.push(Command::SetPref(PrefPatch::LyricsStyle(2)));
+                        }
+                        if prefs.lyrics_unit != idx as u8 {
+                            out.push(Command::SetPref(PrefPatch::LyricsUnit(idx as u8)));
+                        }
                     }
                     if let Some(on) = sheet_switch_row(
                         ui,
@@ -758,6 +762,7 @@ impl LyricsSheet {
                         5,
                         m.lyrics_lead_label,
                         prefs.lyrics_lead,
+                        loc,
                     ) && !suppress_clicks
                     {
                         out.push(Command::SetPref(PrefPatch::LyricsLead(next_lead)));
@@ -1037,27 +1042,16 @@ fn sheet_switch_row(ui: &mut Ui, id: Id, i: usize, n: usize, label: &str, sub: O
     }
 }
 
-fn fmt_lead(lead: f32) -> String {
-    let tenths = (lead * 10.0).round() as i32;
-    if tenths == 0 {
-        "0.0s".to_owned()
-    } else if tenths > 0 {
-        format!("+{:.1}s", tenths as f32 * 0.1)
-    } else {
-        format!("−{:.1}s", (-tenths) as f32 * 0.1)
-    }
-}
-
-fn sheet_lead_row(ui: &mut Ui, id: Id, i: usize, n: usize, label: &str, lead: f32) -> Option<f32> {
+fn sheet_lead_row(ui: &mut Ui, id: Id, i: usize, n: usize, label: &str, lead: f32, loc: Locale) -> Option<f32> {
     let theme = Theme::get(ui.ctx());
     let s = theme.scheme;
     let (slot, _) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_H + ROW_GAP), Sense::hover());
     let card = Rect::from_min_size(slot.min, vec2(slot.width(), ROW_H));
     paint::container(ui.painter(), card, row_radii(i, n), s.surface_container_high, Stroke::NONE);
 
-    let tenths = (lead * 10.0).round() as i32;
+    let steps = (lead.clamp(crate::settings::LEAD_MIN, crate::settings::LEAD_MAX) * 20.0).round() as i32;
     let btn_d = 34.0;
-    let val_w = 54.0;
+    let val_w = 64.0;
     let stepper_w = btn_d * 2.0 + val_w + 8.0;
     let stepper_l = card.right() - 12.0 - stepper_w;
 
@@ -1076,13 +1070,19 @@ fn sheet_lead_row(ui: &mut Ui, id: Id, i: usize, n: usize, label: &str, lead: f3
     let val_r = Rect::from_min_max(pos2(minus_r.right() + 4.0, card.top()), pos2(plus_r.left() - 4.0, card.bottom()));
 
     let mut next = None;
-    if step_circle_btn(ui, minus_r, id.with("minus"), "−", tenths > -6) {
-        next = Some(((tenths - 1) as f32 * 0.1).clamp(-0.6, 0.6));
+    if step_circle_btn(ui, minus_r, id.with("minus"), "−", steps > -10) {
+        next = crate::settings::step_lyrics_lead(lead, -1);
     }
-    let vg = text::line(ui, fmt_lead(lead), TypeRole::LabelLarge.emphasized(), s.primary, val_r.width());
+    let vg = text::line(
+        ui,
+        crate::settings::format_lyrics_lead(lead, loc),
+        TypeRole::LabelLarge.emphasized(),
+        s.primary,
+        val_r.width(),
+    );
     ui.painter().galley(pos2(val_r.center().x - vg.size().x * 0.5, val_r.center().y - vg.size().y * 0.5), vg, s.primary);
-    if step_circle_btn(ui, plus_r, id.with("plus"), "+", tenths < 6) {
-        next = Some(((tenths + 1) as f32 * 0.1).clamp(-0.6, 0.6));
+    if step_circle_btn(ui, plus_r, id.with("plus"), "+", steps < 10) {
+        next = crate::settings::step_lyrics_lead(lead, 1);
     }
     next
 }

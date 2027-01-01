@@ -28,6 +28,15 @@ const EPHEMERAL_CACHE_PREFIXES: &[&str] = &[
     "cache.niche.",
 ];
 
+/// SQLite connection pool profile.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PoolProfile {
+    /// Adapts reader count and per-connection page cache to system RAM.
+    Adaptive,
+    /// Compact fixed profile for headless daemons (2 readers x 4 MiB + 4 MiB writer).
+    Headless,
+}
+
 /// Adaptive SQLite connection pool and page cache budget sized to system RAM.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct PoolTuning {
@@ -71,6 +80,17 @@ const fn pool_tuning_for(ram_mib: u64, is_android: bool) -> PoolTuning {
 
 fn pool_tuning() -> PoolTuning {
     pool_tuning_for(system_ram_mib(), cfg!(target_os = "android"))
+}
+
+fn pool_tuning_for_profile(profile: PoolProfile) -> PoolTuning {
+    match profile {
+        PoolProfile::Adaptive => pool_tuning(),
+        PoolProfile::Headless => PoolTuning {
+            readers: 2,
+            writer_cache_kib: 4_000,
+            reader_cache_kib: 4_000,
+        },
+    }
 }
 
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -259,10 +279,11 @@ fn configure(conn: &Connection, writer: bool, cache_kib: i64) -> Result<()> {
 /// existing rows once so `track_facts()` and `lyrics_stamp()` never scan
 /// `lyrics` or `lyrics_text` text/JSON overflow pages.
 fn ensure_lyrics_text_meta(conn: &mut Connection) -> Result<()> {
-    // v3 adds `fetched_at` so `lyrics_stamp()` reads only tiny metadata rows
-    // instead of scanning `lyrics_text` overflow pages; keeps v2's `DELETE` +
-    // `INSERT` trigger pattern so `ON CONFLICT DO UPDATE` never collides.
-    const TEXT_META_KEY: &str = "lyrics_text_meta.v3";
+    // v4 fires `_au` on all column updates (including `track_id` merges),
+    // cleans up `OLD` keys on rename/merge, and evaluates `has_lines`/`has_words`
+    // using JSON array/object `$.lines` + `$.weak = 0` checks so plain Genius
+    // and weak recognized lyrics are not misclassified as synced.
+    const TEXT_META_KEY: &str = "lyrics_text_meta.v4";
     if meta_get(conn, TEXT_META_KEY)?.is_none() {
         let tx = conn.transaction()?;
         tx.execute_batch(
@@ -290,21 +311,36 @@ fn ensure_lyrics_text_meta(conn: &mut Connection) -> Result<()> {
                  VALUES (
                      NEW.track_id,
                      NEW.source,
-                     CASE WHEN NEW.body IS NOT NULL AND instr(NEW.body, '\"words\":[{') > 0 THEN 1 ELSE 0 END,
-                     CASE WHEN NEW.body IS NOT NULL AND NEW.body != '[]' THEN 1 ELSE 0 END,
+                     CASE WHEN NEW.body IS NOT NULL AND instr(NEW.body, '\"words\":[{') > 0
+                               AND (NOT json_valid(NEW.body) OR json_type(NEW.body) != 'object'
+                                    OR COALESCE(json_extract(NEW.body, '$.weak'), 0) = 0)
+                          THEN 1 ELSE 0 END,
+                     CASE WHEN NEW.body IS NOT NULL AND json_valid(NEW.body)
+                               AND ((json_type(NEW.body) = 'array' AND json_array_length(NEW.body) > 0)
+                                    OR (json_type(NEW.body) = 'object' AND json_array_length(NEW.body, '$.lines') > 0
+                                        AND COALESCE(json_extract(NEW.body, '$.weak'), 0) = 0))
+                          THEN 1 ELSE 0 END,
                      NEW.fetched_at
                  );
              END;
-             CREATE TRIGGER lyrics_text_meta_au AFTER UPDATE OF body, fetched_at ON lyrics_text
+             CREATE TRIGGER lyrics_text_meta_au AFTER UPDATE ON lyrics_text
              BEGIN
                  DELETE FROM lyrics_text_meta
-                  WHERE track_id = NEW.track_id AND source = NEW.source;
+                  WHERE (track_id = OLD.track_id AND source = OLD.source)
+                     OR (track_id = NEW.track_id AND source = NEW.source);
                  INSERT INTO lyrics_text_meta(track_id, source, has_words, has_lines, fetched_at)
                  VALUES (
                      NEW.track_id,
                      NEW.source,
-                     CASE WHEN NEW.body IS NOT NULL AND instr(NEW.body, '\"words\":[{') > 0 THEN 1 ELSE 0 END,
-                     CASE WHEN NEW.body IS NOT NULL AND NEW.body != '[]' THEN 1 ELSE 0 END,
+                     CASE WHEN NEW.body IS NOT NULL AND instr(NEW.body, '\"words\":[{') > 0
+                               AND (NOT json_valid(NEW.body) OR json_type(NEW.body) != 'object'
+                                    OR COALESCE(json_extract(NEW.body, '$.weak'), 0) = 0)
+                          THEN 1 ELSE 0 END,
+                     CASE WHEN NEW.body IS NOT NULL AND json_valid(NEW.body)
+                               AND ((json_type(NEW.body) = 'array' AND json_array_length(NEW.body) > 0)
+                                    OR (json_type(NEW.body) = 'object' AND json_array_length(NEW.body, '$.lines') > 0
+                                        AND COALESCE(json_extract(NEW.body, '$.weak'), 0) = 0))
+                          THEN 1 ELSE 0 END,
                      NEW.fetched_at
                  );
              END;
@@ -317,8 +353,15 @@ fn ensure_lyrics_text_meta(conn: &mut Connection) -> Result<()> {
             "INSERT OR REPLACE INTO lyrics_text_meta(track_id, source, has_words, has_lines, fetched_at)
              SELECT track_id,
                     source,
-                    CASE WHEN body IS NOT NULL AND instr(body, '\"words\":[{') > 0 THEN 1 ELSE 0 END,
-                    CASE WHEN body IS NOT NULL AND body != '[]' THEN 1 ELSE 0 END,
+                    CASE WHEN body IS NOT NULL AND instr(body, '\"words\":[{') > 0
+                              AND (NOT json_valid(body) OR json_type(body) != 'object'
+                                   OR COALESCE(json_extract(body, '$.weak'), 0) = 0)
+                         THEN 1 ELSE 0 END,
+                    CASE WHEN body IS NOT NULL AND json_valid(body)
+                              AND ((json_type(body) = 'array' AND json_array_length(body) > 0)
+                                   OR (json_type(body) = 'object' AND json_array_length(body, '$.lines') > 0
+                                       AND COALESCE(json_extract(body, '$.weak'), 0) = 0))
+                         THEN 1 ELSE 0 END,
                     fetched_at
                FROM lyrics_text",
             [],
@@ -327,11 +370,12 @@ fn ensure_lyrics_text_meta(conn: &mut Connection) -> Result<()> {
         tx.commit()?;
     }
 
-    const LYRICS_META_KEY: &str = "lyrics_meta.v1";
+    const LYRICS_META_KEY: &str = "lyrics_meta.v2";
     if meta_get(conn, LYRICS_META_KEY)?.is_none() {
         let tx = conn.transaction()?;
         tx.execute_batch(
-            "CREATE TABLE IF NOT EXISTS lyrics_meta (
+            "DROP TABLE IF EXISTS lyrics_meta;
+             CREATE TABLE lyrics_meta (
                  track_id     TEXT PRIMARY KEY,
                  instrumental INTEGER NOT NULL DEFAULT 0,
                  has_synced   INTEGER NOT NULL DEFAULT 0,
@@ -353,9 +397,9 @@ fn ensure_lyrics_text_meta(conn: &mut Connection) -> Result<()> {
                      NEW.fetched_at
                  );
              END;
-             CREATE TRIGGER lyrics_meta_au AFTER UPDATE OF synced, plain, instrumental, fetched_at ON lyrics
+             CREATE TRIGGER lyrics_meta_au AFTER UPDATE ON lyrics
              BEGIN
-                 DELETE FROM lyrics_meta WHERE track_id = NEW.track_id;
+                 DELETE FROM lyrics_meta WHERE track_id = OLD.track_id OR track_id = NEW.track_id;
                  INSERT INTO lyrics_meta(track_id, instrumental, has_synced, has_plain, fetched_at)
                  VALUES (
                      NEW.track_id,
@@ -410,15 +454,23 @@ fn ensure_lyrics_text_meta(conn: &mut Connection) -> Result<()> {
 }
 
 impl Library {
-    /// Opens (creating and migrating if needed) the database at `path`.
+    /// Opens (creating and migrating if needed) the database at `path` using
+    /// the adaptive system-RAM connection pool profile.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        Self::open_with_profile(path, PoolProfile::Adaptive)
+    }
+
+    /// Opens (creating and migrating if needed) the database at `path` with an
+    /// explicit [`PoolProfile`] (e.g. [`PoolProfile::Headless`] for compact
+    /// daemon RSS).
+    pub fn open_with_profile(path: impl AsRef<Path>, profile: PoolProfile) -> Result<Self> {
         let path = path.as_ref();
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {
             std::fs::create_dir_all(parent)?;
         }
-        let tuning = pool_tuning();
+        let tuning = pool_tuning_for_profile(profile);
         let mut writer = Connection::open(path)?;
         // Set INCREMENTAL auto_vacuum before the first table on brand-new databases.
         if migrations::user_version(&writer)? == 0 {
@@ -775,6 +827,24 @@ impl Library {
         Ok((before.saturating_sub(after), partial))
     }
 
+    /// Releases idle SQLite page-cache memory (`PRAGMA shrink_memory`) across
+    /// the writer and every idle pooled reader connection and clears cached
+    /// listening events. Safe to call periodically from background daemon
+    /// maintenance loops.
+    pub fn release_memory(&self) {
+        *lock(&self.inner.listening) = None;
+        {
+            let conn = lock(&self.inner.writer);
+            let _ = conn.execute_batch("PRAGMA shrink_memory;");
+        }
+        if let Some(pool) = &self.inner.readers {
+            let conns = lock(&pool.conns);
+            for conn in conns.iter() {
+                let _ = conn.execute_batch("PRAGMA shrink_memory;");
+            }
+        }
+    }
+
     /// Releases idle SQLite page-cache memory across the writer and every
     /// currently idle pooled reader connection (`PRAGMA shrink_memory`),
     /// reclaims a small slice of freelist pages, and clears cached listening
@@ -1024,11 +1094,81 @@ mod hygiene_tests {
             assert_eq!(perm.as_deref(), Some("1"));
 
             lib.shrink_memory();
+            lib.release_memory();
         }
         // After dropping `Library`, pooled readers were closed first and WAL was truncated.
         let wal = dir.path().join("library.sqlite-wal");
         if wal.exists() {
             assert_eq!(std::fs::metadata(&wal).unwrap().len(), 0);
         }
+    }
+
+    #[test]
+    fn headless_profile_uses_compact_pool_and_cache_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("headless.sqlite");
+        let lib = Library::open_with_profile(&db_path, PoolProfile::Headless).unwrap();
+        let writer_cache: i64 = lib
+            .with_writer(|c| Ok(c.query_row("PRAGMA cache_size", [], |r| r.get(0))?))
+            .unwrap();
+        let reader_cache: i64 = lib
+            .read_one(|c| Ok(c.query_row("PRAGMA cache_size", [], |r| r.get(0))?))
+            .unwrap();
+        assert_eq!(writer_cache, -4_000);
+        assert_eq!(reader_cache, -4_000);
+        let reader_count = lib
+            .inner
+            .readers
+            .as_ref()
+            .map(|p| lock(&p.conns).len())
+            .unwrap_or(0);
+        assert_eq!(reader_count, 2);
+        lib.release_memory();
+    }
+
+    #[test]
+    fn lyrics_meta_updates_on_track_merge_and_rejects_plain_or_weak_json() {
+        use nikgob_core::model::{ArtistCredit, Track};
+        let lib = Library::open_in_memory().unwrap();
+        let credit = ArtistCredit::single("Artist", None);
+        let from = lib.upsert_track(&Track::new("Song A", credit.clone())).unwrap().id;
+        let into = lib.upsert_track(&Track::new("Song B", credit)).unwrap().id;
+
+        lib.put_lyrics(from, Some("[00:01.00] hello"), Some("hello"), false).unwrap();
+        lib.put_lyrics_text(from, "genius", Some(r#"{"lines":[],"weak":false,"plain":"plain only"}"#)).unwrap();
+        lib.put_lyrics_text(from, "whisper", Some(r#"{"lines":[{"text":"a","words":[{"text":"a"}]}],"weak":true}"#)).unwrap();
+        lib.put_lyrics_text(from, "lrclib", Some(r#"[{"text":"synced line"}]"#)).unwrap();
+
+        // Plain Genius and weak whisper JSON must not set has_lines/has_words; lrclib array must.
+        let before: Vec<(String, i64, i64)> = lib
+            .read(|c| {
+                let mut stmt = c.prepare("SELECT source, has_words, has_lines FROM lyrics_text_meta WHERE track_id = ?1 ORDER BY source")?;
+                let rows = stmt.query_map([from.to_string()], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+                Ok(rows.collect::<rusqlite::Result<_>>()?)
+            })
+            .unwrap();
+        assert_eq!(
+            before,
+            vec![
+                ("genius".into(), 0, 0),
+                ("lrclib".into(), 0, 1),
+                ("whisper".into(), 0, 0),
+            ]
+        );
+
+        lib.merge_track_into(from, into).unwrap();
+
+        // Merged `into` inherits lyrics_meta and lyrics_text_meta; `from` has zero orphan rows.
+        let (old_lm, new_lm, old_tm, new_tm): (i64, i64, i64, i64) = lib
+            .read(|c| {
+                Ok((
+                    c.query_row("SELECT COUNT(*) FROM lyrics_meta WHERE track_id = ?1", [from.to_string()], |r| r.get(0))?,
+                    c.query_row("SELECT COUNT(*) FROM lyrics_meta WHERE track_id = ?1 AND has_synced = 1", [into.to_string()], |r| r.get(0))?,
+                    c.query_row("SELECT COUNT(*) FROM lyrics_text_meta WHERE track_id = ?1", [from.to_string()], |r| r.get(0))?,
+                    c.query_row("SELECT COUNT(*) FROM lyrics_text_meta WHERE track_id = ?1 AND has_lines = 1", [into.to_string()], |r| r.get(0))?,
+                ))
+            })
+            .unwrap();
+        assert_eq!((old_lm, new_lm, old_tm, new_tm), (0, 1, 0, 1));
     }
 }

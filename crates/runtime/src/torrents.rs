@@ -150,6 +150,10 @@ pub(crate) struct Torrents {
     stalls: TorrentStallTracker,
     /// In-flight `add_payload_inner` calls for wishlist items (refcounted).
     pending_adds: HashMap<WishlistId, u32>,
+    /// All in-flight `c.add()` calls (wishlist, manual magnets, Inbox `.torrent`s).
+    in_flight_adds: usize,
+    /// In-flight async `c.remove()` calls from `drop_torrent`.
+    in_flight_removals: usize,
 }
 
 impl Torrents {
@@ -181,6 +185,8 @@ impl Torrents {
             inbox: Default::default(),
             stalls: TorrentStallTracker::default(),
             pending_adds: HashMap::new(),
+            in_flight_adds: 0,
+            in_flight_removals: 0,
         }
     }
 
@@ -349,6 +355,8 @@ impl Worker {
         if self.torrents.shutting_down
             || !self.torrents.pending.is_empty()
             || !self.torrents.pending_adds.is_empty()
+            || self.torrents.in_flight_adds > 0
+            || self.torrents.in_flight_removals > 0
             || !self.torrents.cleanup.is_empty()
             || self.torrents.cleaning
             || !self.torrents.cleanup_retry.is_empty()
@@ -362,7 +370,9 @@ impl Worker {
         if has_incomplete {
             return;
         }
-        if let (Some(client), Some(svc)) = (self.torrents.client.take(), self.import.as_ref()) {
+        if self.import.is_some()
+            && let Some(client) = self.torrents.client.take()
+        {
             log::info!("torrents: shutting down idle/seeding client for quiet network mode");
             self.torrents.shutting_down = true;
             self.torrents.idle_since = None;
@@ -370,13 +380,22 @@ impl Worker {
             self.torrents.last_had_active = false;
             self.torrents.last_view = None;
             self.torrents.last_shape = None;
-            let later = self.later_tx.clone();
-            svc.spawn(async move {
-                client.shutdown().await;
-                let _ = later.send(crate::Later::new("torrent quiet shutdown", |w| {
-                    w.torrent_idle_shutdown_done();
-                }));
+            self.share_no_torrents();
+            let mut old_seeding = None;
+            self.publish(|s| {
+                old_seeding = Some(std::mem::take(&mut s.downloads.seeding));
+                s.downloads.seeded_bytes = 0;
             });
+            drop(old_seeding);
+            let later = self.later_tx.clone();
+            if let Some(svc) = self.import.as_ref() {
+                svc.spawn(async move {
+                    client.shutdown().await;
+                    let _ = later.send(crate::Later::new("torrent quiet shutdown", |w| {
+                        w.torrent_idle_shutdown_done();
+                    }));
+                });
+            }
         }
     }
 
@@ -430,6 +449,7 @@ impl Worker {
             Err(e) => {
                 log::error!("torrent client: {e}");
                 self.torrents.pending.clear();
+                self.torrents.in_flight_adds = 0;
                 let failed_wishes: Vec<WishlistId> = self.torrents.pending_adds.drain().map(|(id, _)| id).collect();
                 for id in failed_wishes {
                     self.wish_torrent_failed(id, None);
@@ -687,11 +707,13 @@ impl Worker {
         wish: Option<WishlistId>,
         consume: Option<std::path::PathBuf>,
     ) {
+        self.torrents.in_flight_adds = self.torrents.in_flight_adds.saturating_add(1);
         if let Some(id) = wish {
             *self.torrents.pending_adds.entry(id).or_default() += 1;
         }
         self.with_client(Box::new(move |w, c| {
             let Some(svc) = &w.import else {
+                w.torrents.in_flight_adds = w.torrents.in_flight_adds.saturating_sub(1);
                 if let Some(id) = wish {
                     w.torrents.dec_pending_add(id);
                 }
@@ -722,6 +744,7 @@ impl Worker {
     }
 
     pub(crate) fn torrent_added(&mut self, r: Result<Added, NotAdded>) {
+        self.torrents.in_flight_adds = self.torrents.in_flight_adds.saturating_sub(1);
         match r {
             Ok(Added {
                 hash,
@@ -806,6 +829,8 @@ impl Worker {
         let active_watch = self.torrents.last_had_active
             || !self.torrents.pending.is_empty()
             || !self.torrents.pending_adds.is_empty()
+            || self.torrents.in_flight_adds > 0
+            || self.torrents.in_flight_removals > 0
             || (self.torrents.shown && self.window_visible());
         if !active_watch
             && self
@@ -1009,6 +1034,8 @@ impl Worker {
         let idle = list.is_empty()
             && self.torrents.pending.is_empty()
             && self.torrents.pending_adds.is_empty()
+            && self.torrents.in_flight_adds == 0
+            && self.torrents.in_flight_removals == 0
             && self.torrents.cleanup.is_empty()
             && !self.torrents.cleaning
             && self.torrents.cleanup_retry.is_empty()
@@ -1178,9 +1205,26 @@ impl Worker {
         let _ = self.lib.delete_download(hash);
         let Some(t) = c.list().into_iter().find(|t| t.info_hash == hash) else { return };
         log::info!("{}: leaves the client, its files go once nothing needs them", t.name);
-        self.torrents.cleanup.push((t.info_hash, t.selected_files));
-        let (tid, c) = (t.id, c.clone());
-        self.spawn_torrent_op(async move { c.remove(tid, false).await.map_err(|e| e.to_string()) });
+        let (tid, info_hash, selected_files, c) = (t.id, t.info_hash, t.selected_files, c.clone());
+        let Some(svc) = &self.import else { return };
+        self.torrents.in_flight_removals = self.torrents.in_flight_removals.saturating_add(1);
+        let later = self.later_tx.clone();
+        let tx = svc.internal();
+        svc.spawn(async move {
+            let res = c.remove(tid, false).await.map_err(|e| e.to_string());
+            let _ = later.send(crate::Later::new("torrent removed", move |w| {
+                w.torrents.in_flight_removals = w.torrents.in_flight_removals.saturating_sub(1);
+                match res {
+                    Ok(()) => {
+                        w.torrents.cleanup.push((info_hash, selected_files));
+                        w.run_cleanup();
+                    }
+                    Err(e) => {
+                        let _ = tx.send(Internal::TorrentError(e));
+                    }
+                }
+            }));
+        });
     }
 
     /// Deletes stopped payloads once the importer has taken what it wants:

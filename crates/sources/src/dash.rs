@@ -14,7 +14,10 @@ use futures_util::{StreamExt, stream};
 use nikgob_core::source::{Progress, SourceError};
 use tokio::io::AsyncWriteExt as _;
 
-use crate::http::{BOT_CHECK, PAGE_TIMEOUT, is_bot_check, is_daily_limit, unreachable, until_utc_midnight};
+use crate::http::{
+    BOT_CHECK, MAX_FILE, MAX_SEGMENT_BYTES, MAX_TEXT_BYTES, PAGE_TIMEOUT, is_bot_check, is_daily_limit,
+    read_bytes_capped, read_text_capped, unreachable, until_utc_midnight,
+};
 
 /// A track's manifest is a few hundred segments; a timeline that names
 /// more than this is not one.
@@ -459,8 +462,11 @@ pub async fn write_flac(http: &reqwest::Client, plan: &Plan, dest: &Path, progre
         while let Some(segment) = media.next().await {
             let segment = segment?;
             let payload = frames(&segment)?;
+            done = done.saturating_add(payload.len() as u64);
+            if done > MAX_FILE {
+                return Err(SourceError::Parse("the file is too large".into()));
+            }
             file.write_all(payload).await.map_err(io)?;
-            done += payload.len() as u64;
             progress(done, plan.total);
         }
         file.flush().await.map_err(io)?;
@@ -492,6 +498,9 @@ pub async fn write_flac_segments(
     if media.is_empty() {
         return Err(SourceError::Parse("DASH segment list has no media segments".into()));
     }
+    if media.len() as u64 > MOST_SEGMENTS {
+        return Err(SourceError::Parse("a timeline of too many segments".into()));
+    }
     let io = |e: std::io::Error| SourceError::Io(e.to_string());
     let retries = AtomicU32::new(MAX_SEGMENT_RETRIES);
     let init = fetch_segment_with_token(http, init_url, init_tok.as_deref(), &retries).await?;
@@ -515,8 +524,11 @@ pub async fn write_flac_segments(
         while let Some(segment) = pending.next().await {
             let segment = segment?;
             let payload = frames(&segment)?;
+            done = done.saturating_add(payload.len() as u64);
+            if done > MAX_FILE {
+                return Err(SourceError::Parse("the file is too large".into()));
+            }
             file.write_all(payload).await.map_err(io)?;
-            done += payload.len() as u64;
             progress(done, total);
         }
         file.flush().await.map_err(io)?;
@@ -562,10 +574,10 @@ pub(crate) async fn read_bytes(http: &reqwest::Client, url: &str, token: Option<
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.trim().parse::<u64>().ok())
             .map(Duration::from_secs);
-        let body = resp.text().await.unwrap_or_default();
+        let body = read_text_capped(resp, MAX_TEXT_BYTES).await.unwrap_or_default();
         return Err(classify(status, &body, retry_after));
     }
-    resp.bytes().await.map_err(unreachable)
+    read_bytes_capped(resp, MAX_SEGMENT_BYTES).await
 }
 
 #[cfg(test)]

@@ -727,7 +727,7 @@ impl Library {
                 "INSERT INTO likes(target_kind, target_id, updated_at, updated_by, deleted)
                  VALUES (?1, ?2, ?3, ?4, ?5)
                  ON CONFLICT(target_kind, target_id) DO UPDATE SET
-                    updated_at = excluded.updated_at, updated_by = excluded.updated_by,
+                    updated_at = max(excluded.updated_at, likes.updated_at + 1), updated_by = excluded.updated_by,
                     deleted = excluded.deleted
                   WHERE likes.deleted != excluded.deleted",
             )?;

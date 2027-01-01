@@ -377,7 +377,7 @@ fn saved_from_youtube_is_a_low_quality_file_of_the_same_track() {
         wish_status(&lib, track) == Some(WishlistStatus::Done)
     });
     let item = lib.get_wishlist_item(item.id).unwrap().unwrap();
-    assert_eq!(item.note.as_deref(), Some("done"));
+    assert_eq!(item.note.as_deref(), Some(nikgob_core::i18n::status::NOTE_DONE));
     assert!(!r.cfg.downloads_dir.join(".youtube").join("yt-gruppa-2.wav").exists(), "temp file gone");
 }
 

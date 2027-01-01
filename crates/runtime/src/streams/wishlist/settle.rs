@@ -185,7 +185,7 @@ impl Worker {
             self.set_item(i.id, |i| {
                 i.status = WishlistStatus::Done;
                 i.next_try_at = None;
-                i.note = Some(nikgob_core::i18n::status::NOTE_DONE.to_owned());
+                i.note = Some(note_code(WishNote::Done));
             });
             {
                 let w = &mut self.streaming.wish;

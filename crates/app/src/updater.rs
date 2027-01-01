@@ -80,9 +80,8 @@ pub fn apply(req: &InstallUpdateRequest) -> ApplyOutcome {
             return ApplyOutcome::Failed(msg);
         }
         let Some(expected_sha256) = req.sha256.as_deref().filter(|h| is_valid_sha256_hex(h)) else {
-            let msg = format!("{}: missing or invalid SHA-256 digest", nikgob_core::i18n::update().swap_spawn_failed);
-            log::warn!("updater: {msg}");
-            return ApplyOutcome::Failed(msg);
+            log::warn!("updater: missing or invalid SHA-256 digest for {}", new_exe.display());
+            return ApplyOutcome::Failed(nikgob_core::i18n::update().invalid_checksum.to_owned());
         };
         match spawn_windows_swap(new_exe, expected_sha256) {
             Ok(()) => ApplyOutcome::Restarting,
@@ -181,7 +180,7 @@ fn dir_is_writable(dir: &Path, pid: u32) -> bool {
 fn protected_dir_error_in(work_dir: &Path, loc: nikgob_core::i18n::Locale) -> String {
     match loc {
         nikgob_core::i18n::Locale::Ru => format!(
-            "Папка установки ({}) защищена от записи — обновите приложение через установщик со страницы релиза",
+            "Папка установки ({}) защищена от записи — обнови приложение через установщик со страницы релиза",
             work_dir.display()
         ),
         nikgob_core::i18n::Locale::En => format!(
@@ -655,7 +654,13 @@ mod tests {
             fallback_url: "https://github.com/NikGob/music.nikgob/releases".to_owned(),
             sha256: None,
         };
-        assert!(matches!(apply(&no_sha), ApplyOutcome::Failed(_)));
+        match apply(&no_sha) {
+            ApplyOutcome::Failed(msg) => {
+                assert_eq!(msg, nikgob_core::i18n::update().invalid_checksum);
+                assert!(!msg.contains("SHA-256"));
+            }
+            other => panic!("expected ApplyOutcome::Failed, got {other:?}"),
+        }
     }
 
     #[test]

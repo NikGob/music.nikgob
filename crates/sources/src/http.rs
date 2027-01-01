@@ -20,16 +20,118 @@ pub const PAGE_TIMEOUT: Duration = Duration::from_secs(30);
 /// No byte of a download for this long: it stalled.
 const READ_TIMEOUT: Duration = Duration::from_secs(60);
 /// Bigger downloads are refused (a track, or a hi-res album's track).
-const MAX_FILE: u64 = 2 << 30;
+pub(crate) const MAX_FILE: u64 = 2 << 30;
+/// Cap on HTML/JSON/manifest text bodies read into RAM from untrusted sources.
+pub(crate) const MAX_TEXT_BYTES: u64 = 16 * 1024 * 1024;
+/// Cap on a single DASH/audio segment buffered in RAM.
+pub(crate) const MAX_SEGMENT_BYTES: u64 = 64 * 1024 * 1024;
 
 static CLIENT: OnceLock<Client> = OnceLock::new();
 static NO_REDIRECT: OnceLock<Client> = OnceLock::new();
+
+fn is_public_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let [a, b, ..] = v4.octets();
+            !v4.is_loopback()
+                && !v4.is_private()
+                && !v4.is_link_local()
+                && !v4.is_broadcast()
+                && !v4.is_documentation()
+                && !v4.is_unspecified()
+                && !v4.is_multicast()
+                && a != 0
+                && !(a == 100 && (64..=127).contains(&b))
+        }
+        std::net::IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_public_ip(std::net::IpAddr::V4(v4));
+            }
+            let seg0 = v6.segments()[0];
+            !v6.is_loopback()
+                && !v6.is_unspecified()
+                && !v6.is_multicast()
+                && (seg0 & 0xfe00) != 0xfc00
+                && (seg0 & 0xffc0) != 0xfe80
+        }
+    }
+}
+
+fn is_public_host(url: &url::Url) -> bool {
+    match url.host() {
+        Some(url::Host::Ipv4(v4)) => is_public_ip(std::net::IpAddr::V4(v4)),
+        Some(url::Host::Ipv6(v6)) => is_public_ip(std::net::IpAddr::V6(v6)),
+        Some(url::Host::Domain(d)) => {
+            let h = d.trim_end_matches('.').to_ascii_lowercase();
+            !h.is_empty()
+                && h != "localhost"
+                && !h.ends_with(".localhost")
+                && !h.ends_with(".local")
+                && !h.ends_with(".internal")
+        }
+        None => false,
+    }
+}
+
+/// Whether two URLs share scheme, host, and effective port.
+pub(crate) fn same_origin(a: &str, b: &str) -> bool {
+    let (Ok(ua), Ok(ub)) = (url::Url::parse(a), url::Url::parse(b)) else {
+        return false;
+    };
+    ua.scheme() == ub.scheme()
+        && ua.host_str().zip(ub.host_str()).is_some_and(|(ha, hb)| ha.eq_ignore_ascii_case(hb))
+        && ua.port_or_known_default() == ub.port_or_known_default()
+}
+
+/// Whether `raw` is a public `https://` URL (non-loopback, non-private, non-link-local).
+pub(crate) fn is_public_https_url(raw: &str) -> bool {
+    url::Url::parse(raw)
+        .ok()
+        .is_some_and(|u| u.scheme() == "https" && is_public_host(&u))
+}
+
+/// Validates a remote-supplied URL (from a third-party proxy, mirror, or MPD):
+/// allowed when it shares origin with an explicitly configured base URL (or test
+/// mock), or when it is a public `https://` URL.
+pub(crate) fn check_remote_url(raw: &str, allowed_bases: &[&str]) -> Result<(), SourceError> {
+    if allowed_bases.iter().any(|base| same_origin(raw, base)) || is_public_https_url(raw) {
+        Ok(())
+    } else {
+        Err(SourceError::Parse("disallowed remote URL".into()))
+    }
+}
+
+fn safe_redirect_policy() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= 10 {
+            return attempt.error("too many redirects");
+        }
+        let target = attempt.url();
+        if !matches!(target.scheme(), "https" | "http") {
+            return attempt.error("disallowed redirect scheme");
+        }
+        if is_public_host(target) {
+            return attempt.follow();
+        }
+        // Only allow redirecting to a non-public host when the initial request
+        // already targeted that exact host (e.g. local Subsonic or test mock).
+        if let Some(first) = attempt.previous().first()
+            && !is_public_host(first)
+            && first.host_str() == target.host_str()
+            && first.port_or_known_default() == target.port_or_known_default()
+        {
+            return attempt.follow();
+        }
+        attempt.error("disallowed redirect to private or loopback host")
+    })
+}
 
 fn client_builder() -> reqwest::ClientBuilder {
     let _ = rustls::crypto::ring::default_provider().install_default();
     Client::builder()
         .connect_timeout(CONNECT_TIMEOUT)
         .read_timeout(READ_TIMEOUT)
+        .redirect(safe_redirect_policy())
         .tcp_nodelay(true)
         .tcp_keepalive(Some(Duration::from_secs(30)))
         .http2_adaptive_window(true)
@@ -344,13 +446,34 @@ async fn exchange(http: &Client, url: &str, cookies: Option<&Cookies>, nav: Opti
     reply_of(resp, cookies).await
 }
 
+/// Reads an HTTP response body into memory with a hard upper bound in bytes.
+pub(crate) async fn read_bytes_capped(mut resp: Response, limit: u64) -> Result<Vec<u8>, SourceError> {
+    if resp.content_length().is_some_and(|n| n > limit) {
+        return Err(SourceError::Parse("response body is too large".into()));
+    }
+    let mut out = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(unreachable)? {
+        if (out.len() as u64).saturating_add(chunk.len() as u64) > limit {
+            return Err(SourceError::Parse("response body is too large".into()));
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok(out)
+}
+
+/// Reads an HTTP response body as UTF-8 text (lossy) with a hard upper bound.
+pub(crate) async fn read_text_capped(resp: Response, limit: u64) -> Result<String, SourceError> {
+    let bytes = read_bytes_capped(resp, limit).await?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
 async fn reply_of(resp: Response, cookies: Option<&Cookies>) -> Result<Reply, SourceError> {
     if let Some(c) = cookies {
         c.keep(&resp);
     }
     let status = resp.status().as_u16();
     let retry_after = retry_after(&resp);
-    let body = resp.text().await.map_err(unreachable)?;
+    let body = read_text_capped(resp, MAX_TEXT_BYTES).await?;
     Ok(Reply { status, body, retry_after })
 }
 
@@ -412,7 +535,7 @@ pub async fn post_json<B: serde::Serialize, T: serde::de::DeserializeOwned>(
             s => SourceError::Http { status: s.as_u16() },
         });
     }
-    let text = resp.text().await.map_err(unreachable)?;
+    let text = read_text_capped(resp, MAX_TEXT_BYTES).await?;
     serde_json::from_str(&text).map_err(|e| SourceError::Parse(e.to_string()))
 }
 
@@ -570,7 +693,8 @@ pub fn track_file_name(disc: u32, no: u32, title: &str) -> String {
 }
 
 /// A file name of `s` that Windows takes: no `<>:"/\|?*` or control
-/// characters, no dot or space at the end, not too long.
+/// characters, no dot or space at the end, no Windows reserved device name,
+/// not too long.
 pub fn safe_name(s: &str) -> String {
     let mut out: String = s
         .chars()
@@ -580,7 +704,78 @@ pub fn safe_name(s: &str) -> String {
         out = out.chars().take(120).collect();
     }
     let out = out.trim_end_matches(['.', ' ']).trim().to_owned();
-    if out.is_empty() { "track".into() } else { out }
+    if out.is_empty() {
+        return "track".into();
+    }
+    let stem = out.split('.').next().unwrap_or(&out);
+    if is_windows_reserved(stem) {
+        format!("_{out}")
+    } else {
+        out
+    }
+}
+
+fn is_windows_reserved(stem: &str) -> bool {
+    let u = stem.to_ascii_uppercase();
+    matches!(
+        u.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
+/// Sanitizes an untrusted audio file extension to 1..=5 ASCII alphanumeric chars.
+pub(crate) fn safe_ext(raw: &str, fallback: &str) -> String {
+    let clean: String = raw
+        .trim()
+        .trim_start_matches('.')
+        .chars()
+        .take_while(char::is_ascii_alphanumeric)
+        .take(5)
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    if clean.is_empty() { fallback.to_owned() } else { clean }
+}
+
+/// Sanitizes a full filename (`stem.ext` or `stem`) from a deserialized handle
+/// so it is guaranteed to be a single safe child filename inside `dest`.
+pub(crate) fn safe_handle_file(raw: &str, default_ext: &str) -> String {
+    let base = raw.rsplit(['/', '\\']).next().unwrap_or(raw);
+    match base.rsplit_once('.') {
+        Some((stem, ext)) if !ext.is_empty() && ext.len() <= 5 && ext.bytes().all(|b| b.is_ascii_alphanumeric()) => {
+            format!("{}.{}", safe_name(stem), safe_ext(ext, default_ext))
+        }
+        _ => format!("{}.{}", safe_name(base), safe_ext(default_ext, "flac")),
+    }
+}
+
+/// Joins a single sanitized filename onto `dest`, asserting no traversal.
+pub(crate) fn safe_child_path(dest: &Path, filename: &str) -> Result<PathBuf, SourceError> {
+    let mut comps = Path::new(filename).components();
+    match (comps.next(), comps.next()) {
+        (Some(std::path::Component::Normal(_)), None) => Ok(dest.join(filename)),
+        _ => Err(SourceError::Parse("unsafe destination filename".into())),
+    }
 }
 
 #[cfg(test)]
@@ -820,5 +1015,28 @@ mod tests {
     fn names_are_safe_for_windows() {
         assert_eq!(safe_name("AC/DC: Back?"), "AC_DC_ Back_");
         assert_eq!(safe_name("Title. "), "Title");
+        assert_eq!(safe_name("NUL"), "_NUL");
+        assert_eq!(safe_name("con.txt"), "_con.txt");
+        assert_eq!(safe_name("COM1"), "_COM1");
+        assert_eq!(safe_name("lpt9.flac"), "_lpt9.flac");
+    }
+
+    #[test]
+    fn handle_paths_and_remote_urls_block_traversal_and_ssrf() {
+        assert_eq!(safe_ext("/../../evil.mp3", "mp3"), "mp3");
+        assert_eq!(safe_ext(".FLAC", "mp3"), "flac");
+        assert_eq!(safe_handle_file("../../evil.flac", "flac"), "evil.flac");
+        assert_eq!(safe_handle_file("C:\\Windows\\system32\\cmd.exe", "flac"), "cmd.exe");
+        let dir = Path::new("/tmp/dest");
+        assert!(safe_child_path(dir, "01 - song.flac").is_ok());
+        assert!(safe_child_path(dir, "../escape.flac").is_err());
+        assert!(safe_child_path(dir, "/abs/path.flac").is_err());
+
+        assert!(check_remote_url("https://cdn.example.com/a.flac", &[]).is_ok());
+        assert!(check_remote_url("http://127.0.0.1:47210/v1/state", &[]).is_err());
+        assert!(check_remote_url("https://169.254.169.254/latest", &[]).is_err());
+        assert!(check_remote_url("https://localhost/a.flac", &[]).is_err());
+        assert!(check_remote_url("file:///etc/passwd", &[]).is_err());
+        assert!(check_remote_url("http://127.0.0.1:8080/f.flac", &["http://127.0.0.1:8080"]).is_ok());
     }
 }

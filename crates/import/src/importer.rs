@@ -125,6 +125,8 @@ struct CueJob {
     segments: HashMap<PathBuf, Arc<Segment>>,
     /// Track files that turned out to be duplicates.
     duplicates: HashSet<PathBuf>,
+    /// Track files that were imported cleanly.
+    imported: HashSet<PathBuf>,
 }
 
 impl Ctx {
@@ -663,14 +665,19 @@ impl Importer {
         let cfg = &self.inner.cfg;
         let mut sheets: BTreeMap<PathBuf, (usize, Vec<cue_import::ImageEnd>)> = BTreeMap::new();
         for (image, dir, paths, hash) in cut {
-            let all_duplicates = {
+            let (all_duplicates, all_handled) = {
                 let mut job = lock(&ctx.cue);
-                let all = paths.iter().all(|p| job.duplicates.contains(p));
+                let dup = paths.iter().all(|p| job.duplicates.contains(p));
+                let handled = !paths.is_empty()
+                    && paths
+                        .iter()
+                        .all(|p| job.duplicates.contains(p) || job.imported.contains(p));
                 for p in &paths {
                     job.segments.remove(p);
                     job.duplicates.remove(p);
+                    job.imported.remove(p);
                 }
-                all
+                (dup, handled)
             };
             let _ = std::fs::remove_dir_all(long_path(&dir));
             if image.path.starts_with(&cfg.inbox_dir) {
@@ -684,6 +691,14 @@ impl Importer {
                             }
                             Err(e) => {
                                 log::warn!("cannot trash duplicate {}: {e}", image.path.display());
+                                ImageEnd::Stayed
+                            }
+                        }
+                    } else if cfg.skip_masters && all_handled && !self.is_cancelled(ctx.job) {
+                        match fsutil::remove_file(&image.path) {
+                            Ok(()) => ImageEnd::Kept,
+                            Err(e) => {
+                                log::warn!("cannot remove imported {}: {e}", image.path.display());
                                 ImageEnd::Stayed
                             }
                         }
@@ -1148,6 +1163,9 @@ impl Importer {
         match committed {
             Committed::Duplicate { kept } => Ok((self.report_duplicate(ctx, &analyzed, kept), false)),
             Committed::Imported(mut done) => {
+                if analyzed.cue.is_some() {
+                    lock(&ctx.cue).imported.insert(path.clone());
+                }
                 // Kept while the job runs: a cancel takes it back.
                 let (keep_active, remove_now) = if let Some(undo) = done.undo.take() {
                     let deferred = undo.deferred_inbox_remove.clone();

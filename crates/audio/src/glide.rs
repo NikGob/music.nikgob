@@ -44,7 +44,13 @@ impl Glide {
     /// Glides to the linear gain `gain` (0..1) over `frames` frames, from
     /// wherever it is now; zero frames jumps there.
     pub(crate) fn set(&mut self, gain: f32, frames: u64) {
-        self.target = level_of(gain);
+        self.set_level(level_of(gain), frames);
+    }
+
+    /// Glides to the perceptual level `level` (0..1; gain is its cube) over
+    /// `frames` frames, from wherever it is now; zero frames jumps there.
+    pub(crate) fn set_level(&mut self, level: f32, frames: u64) {
+        self.target = if level.is_finite() { level.clamp(0.0, 1.0) } else { 1.0 };
         self.start = self.level;
         self.frames = frames;
         self.done = 0;

@@ -688,7 +688,8 @@ impl McpPairDialog {
                     });
                 });
 
-            if !open && !Dialog::is_animating(ctx, "md3e-mcp-pair-dialog") && head.is_none() {
+            let pair_animating = Dialog::is_animating(ctx, "md3e-mcp-pair-dialog");
+            if !open && !pair_animating && head.is_none() {
                 self.last_shown = None;
             }
 
@@ -706,13 +707,15 @@ impl McpPairDialog {
                     out.push(Command::DenyMcpPair { id: client.id.clone() });
                 }
             }
-            live_client.is_some()
+            live_client.is_some() || head.is_some() || pair_animating
         } else {
             false
         };
 
         if pair_visible {
             set_active_approval(ctx, None);
+            self.approval_active_id = None;
+            self.approval_opened_at = None;
             return;
         }
 

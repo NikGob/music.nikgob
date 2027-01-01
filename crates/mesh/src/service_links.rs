@@ -65,7 +65,7 @@ impl Drop for PairPeerGuard {
     }
 }
 
-struct HandshakeIpGuard {
+pub(super) struct HandshakeIpGuard {
     sh: Arc<Shared>,
     ip: IpAddr,
 }
@@ -649,7 +649,9 @@ impl Shared {
             let conn = connect(&node.ep, id, &addrs, ALPN_CTL).await.map_err(DialErr::Other)?;
             let (mut send, mut recv) = conn.open_bi().await.map_err(|e| DialErr::Other(e.to_string()))?;
             let hello = self.hello(&id).ok_or_else(|| DialErr::Other("in no ring".to_owned()))?;
-            write_frame(&mut send, &hello).await.map_err(|e| DialErr::Other(e.to_string()))?;
+            if !write_ctl(&mut send, &hello).await {
+                return Err(DialErr::Other("write hello timed out".to_owned()));
+            }
             let reply: Ctl = match tokio::time::timeout(HANDSHAKE, read_frame(&mut recv)).await {
                 Ok(r) => r.map_err(|e| DialErr::Other(e.to_string()))?,
                 Err(_) => return Err(DialErr::Other("timed out".to_owned())),
@@ -712,7 +714,15 @@ impl Shared {
         }
     }
 
-    pub(super) async fn accept_link(self: Arc<Self>, node: Arc<Node>, conn: Connection, peer: PublicKey, permit: OwnedSemaphorePermit, from: Option<SocketAddr>) {
+    pub(super) async fn accept_link(
+        self: Arc<Self>,
+        node: Arc<Node>,
+        conn: Connection,
+        peer: PublicKey,
+        permit: OwnedSemaphorePermit,
+        ip_guard: Option<HandshakeIpGuard>,
+        from: Option<SocketAddr>,
+    ) {
         let Ok(Ok((mut send, mut recv))) = tokio::time::timeout(HANDSHAKE, conn.accept_bi()).await else {
             conn.close(VarInt::from_u32(0), b"timeout");
             return;
@@ -739,17 +749,17 @@ impl Shared {
                     wind_down(&conn, &mut send, &mut recv).await;
                     return;
                 }
-                let _ = write_frame(&mut send, &refusal).await;
+                let _ = write_ctl(&mut send, &refusal).await;
                 wind_down(&conn, &mut send, &mut recv).await;
                 return;
             }
         };
         self.remember_addr(&peer, from);
         let Some(mine) = self.hello(&peer) else { return };
-        if write_frame(&mut send, &mine).await.is_err() {
+        if !write_ctl(&mut send, &mine).await {
             return;
         }
-        drop(permit);
+        drop((permit, ip_guard));
         self.run_link(node, conn, peer, ring_pub, send, recv, false).await;
     }
 
@@ -981,20 +991,27 @@ impl Shared {
     /// being set up, held until its handshake is done.
     /// `from`: the address it came from (kept for a ring member as where
     /// it can be dialled).
-    pub(super) async fn incoming(self: Arc<Self>, node: Arc<Node>, conn: Connection, permit: OwnedSemaphorePermit, from: Option<SocketAddr>) {
+    pub(super) async fn incoming(
+        self: Arc<Self>,
+        node: Arc<Node>,
+        conn: Connection,
+        permit: OwnedSemaphorePermit,
+        ip_guard: Option<HandshakeIpGuard>,
+        from: Option<SocketAddr>,
+    ) {
         let peer = conn.remote_id();
         let alpn = conn.alpn().to_vec();
         if alpn == ALPN_PAIR {
-            // Release the shared handshake permit immediately so unauthenticated
+            // Release the shared handshake permits immediately so unauthenticated
             // pairing traffic can never starve `ALPN_CTL` or `ALPN_HTTP`.
-            drop(permit);
+            drop((permit, ip_guard));
             self.clone().serve_pair(conn, peer).await;
             self.remember_addr(&peer, from);
         } else if alpn == ALPN_CTL {
-            self.accept_link(node, conn, peer, permit, from).await;
+            self.accept_link(node, conn, peer, permit, ip_guard, from).await;
         } else if alpn == ALPN_HTTP {
             self.remember_addr(&peer, from);
-            self.serve_http(conn, peer, permit).await;
+            self.serve_http(conn, peer, permit, ip_guard).await;
         } else {
             conn.close(VarInt::from_u32(1), b"alpn");
         }
@@ -1045,7 +1062,13 @@ impl Shared {
         }
     }
 
-    pub(super) async fn serve_http(self: Arc<Self>, conn: Connection, peer: PublicKey, permit: OwnedSemaphorePermit) {
+    pub(super) async fn serve_http(
+        self: Arc<Self>,
+        conn: Connection,
+        peer: PublicKey,
+        permit: OwnedSemaphorePermit,
+        ip_guard: Option<HandshakeIpGuard>,
+    ) {
         let Some(api) = self.api.clone() else {
             conn.close(VarInt::from_u32(2), b"no api");
             return;
@@ -1054,7 +1077,7 @@ impl Shared {
             conn.close(VarInt::from_u32(3), b"not a member");
             return;
         };
-        drop(permit);
+        drop((permit, ip_guard));
         let Some(n) = self.track_http(&peer, &conn, first.scope) else {
             log::debug!("mesh: too many HTTP tunnel connections from {}", peer.fmt_short());
             conn.close(VarInt::from_u32(4), b"too many http conns");
@@ -1151,11 +1174,9 @@ pub(super) async fn accept_loop(sh: Arc<Shared>, node: Arc<Node>) {
         };
         let (sh, node) = (sh.clone(), node.clone());
         tokio::spawn(async move {
-            let _ip_guard = ip_guard;
             match tokio::time::timeout(HANDSHAKE, incoming).await {
                 Ok(Ok(conn)) => {
-                    drop(_ip_guard);
-                    sh.incoming(node, conn, permit, from).await;
+                    sh.incoming(node, conn, permit, ip_guard, from).await;
                 }
                 Ok(Err(e)) => log::debug!("mesh: an incoming connection failed: {e}"),
                 Err(_) => log::debug!("mesh: an incoming connection timed out"),

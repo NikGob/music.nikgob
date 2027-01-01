@@ -169,15 +169,30 @@ pub fn row(ui: &Ui, rect: Rect, id: Id, right: bool, left: bool) -> RowGesture {
         ctx.data_mut(|d| d.remove::<Press>(key));
         return RowGesture { tap: false, long: false, offset: 0.0, swiped: false, swiped_left: false, response };
     }
+    let layer_id = ui.layer_id();
+    let covered = |p: Pos2| {
+        ctx.layer_id_at(p)
+            .is_some_and(|top| top != layer_id && top.order >= layer_id.order)
+    };
     let mut st: Option<Press> = ctx.data(|d| d.get_temp(key));
+    if let Some(p) = st
+        && covered(p.origin)
+    {
+        st = None;
+        ctx.data_mut(|d| d.remove::<Press>(key));
+    }
     if pressed
         && let Some(o) = origin
+        && !covered(o)
         && !nikgob_md3e::is_pointer_occluded(&ctx, o)
         && ui.clip_rect().intersect(rect).contains(o)
     {
         st = Some(Press { origin: o, t0: now, long: false, swipe: false, moved: false });
     }
-    let occluded_now = origin.or(pos).or(latest).is_some_and(|p| nikgob_md3e::is_pointer_occluded(&ctx, p));
+    let pointer_at = origin.or(pos).or(latest);
+    let occluded_now = pointer_at.is_some_and(|p| {
+        nikgob_md3e::is_pointer_occluded(&ctx, p) || covered(p)
+    });
     let mut g = RowGesture {
         tap: false,
         long: !occluded_now && response.secondary_clicked(),
@@ -400,5 +415,60 @@ mod tests {
         assert_eq!(rubber(40.0, 72.0), 40.0);
         assert!(rubber(172.0, 72.0) < 172.0);
         assert!(rubber(172.0, 72.0) > 72.0);
+    }
+
+    #[test]
+    fn row_blocks_press_long_press_and_swipe_when_covered_by_foreground_layer() {
+        use egui::{Area, Event, Order, pos2, vec2};
+        use touch_test::{button, context, frame};
+
+        let ctx = context();
+        let rect = Rect::from_min_size(pos2(0.0, 100.0), vec2(392.0, 70.0));
+        let id = Id::new("covered-row");
+        let step = |events: Vec<Event>, show_cover: bool| {
+            frame(&ctx, events, |ui| {
+                let g = row(ui, rect, id, true, true);
+                if show_cover {
+                    Area::new(Id::new("modal-cover"))
+                        .order(Order::Foreground)
+                        .fixed_pos(Pos2::ZERO)
+                        .constrain(false)
+                        .fade_in(false)
+                        .show(ui.ctx(), |ui| {
+                            ui.allocate_exact_size(vec2(392.0, 852.0), Sense::click_and_drag());
+                        });
+                }
+                (g.tap, g.long, g.offset, g.swiped, g.swiped_left)
+            })
+        };
+
+        // Warm up both the row layer and covering foreground layer.
+        step(Vec::new(), true);
+        step(Vec::new(), true);
+
+        let start = pos2(80.0, 135.0);
+        let (tap, long, off, sw_r, sw_l) = step(button(start, true), true);
+        assert!(!tap && !long && off == 0.0 && !sw_r && !sw_l);
+        for _ in 0..25 {
+            let (tap, long, off, sw_r, sw_l) = step(vec![Event::PointerMoved(start)], true);
+            assert!(!tap && !long && off == 0.0 && !sw_r && !sw_l);
+        }
+        let end = pos2(start.x + 80.0, start.y);
+        let (_, long, off, _, _) = step(vec![Event::PointerMoved(end)], true);
+        assert!(!long && off == 0.0);
+        let (tap, long, off, sw_r, sw_l) = step(button(end, false), true);
+        assert!(!tap && !long && off == 0.0 && !sw_r && !sw_l);
+
+        // Starting uncovered, then a foreground modal covers the row mid-press: drops active Press.
+        step(Vec::new(), false);
+        step(Vec::new(), false);
+        step(button(start, true), false);
+        step(vec![Event::PointerMoved(start)], true);
+        for _ in 0..25 {
+            let (tap, long, off, sw_r, sw_l) = step(vec![Event::PointerMoved(start)], true);
+            assert!(!tap && !long && off == 0.0 && !sw_r && !sw_l);
+        }
+        let (tap, long, off, sw_r, sw_l) = step(button(end, false), true);
+        assert!(!tap && !long && off == 0.0 && !sw_r && !sw_l);
     }
 }

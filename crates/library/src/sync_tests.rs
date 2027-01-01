@@ -1299,3 +1299,42 @@ fn sync_prune_tombstones_removes_expired_tombstones() {
     assert_eq!(live_count(&l), live_before);
     assert!(l.get_artist(keep.id).unwrap().is_some());
 }
+
+#[test]
+fn artist_photo_with_absolute_local_path_syncs_and_custom_replace_reindexes() {
+    let pc = lib();
+    let phone = lib();
+    let artist = pc.upsert_artist(&Artist::new("Kino")).unwrap();
+    // Sync artist first so the peer has the parent row.
+    let page = pc.sync_changes("artist", 0, 100, None).unwrap();
+    assert_eq!(phone.sync_apply(&page, "pc", false).unwrap().taken, 1);
+
+    let dir = tempfile::tempdir().unwrap();
+    let photo_dir = dir.path().join("Artists");
+    let first_bytes = b"\xff\xd8\xff\xe0first-jpeg";
+    let custom_path = pc.set_custom_artist_photo(artist.id, &photo_dir, first_bytes).unwrap();
+    assert!(custom_path.is_absolute());
+
+    // Local absolute path is scrubbed on export so peer accepts `photo_locked = 1` & `source = 'custom'`.
+    let ap_page = pc.sync_changes("artist_photo", 0, 100, None).unwrap();
+    assert_eq!(phone.sync_apply(&ap_page, "pc", false).unwrap().taken, 1);
+    assert!(phone.artist_photo_locked(artist.id).unwrap());
+
+    // Simulate indexer recording the first custom photo hash at the same path.
+    let todo = pc.pictures_to_index(10, now_ms()).unwrap();
+    assert!(todo.iter().any(|(k, id, _)| k == "artist" && id == &artist.id.to_string()));
+    pc.put_picture("artist", &artist.id.to_string(), &custom_path.display().to_string(), Some(("h1", &custom_path)))
+        .unwrap();
+    assert!(pc.pictures_to_index(10, now_ms()).unwrap().is_empty());
+
+    // Overwriting the custom photo at the identical path must invalidate `picture_src` so it re-indexes.
+    let second_bytes = b"\xff\xd8\xff\xe0second-jpeg";
+    let same_path = pc.set_custom_artist_photo(artist.id, &photo_dir, second_bytes).unwrap();
+    assert_eq!(same_path, custom_path);
+    let todo_again = pc.pictures_to_index(10, now_ms()).unwrap();
+    assert!(todo_again.iter().any(|(k, id, _)| k == "artist" && id == &artist.id.to_string()));
+
+    // Clearing the artist photo removes both `picture_src` and `picture`.
+    pc.clear_artist_photo(artist.id).unwrap();
+    assert!(pc.local_picture("artist", &artist.id.to_string()).unwrap().is_none());
+}

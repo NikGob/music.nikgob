@@ -658,57 +658,124 @@ fn member_name(member: &str) -> &str {
 
 /// Downloads `f` into `part`, going on from what it already has.
 fn fetch(client: &reqwest::blocking::Client, f: &FileSpec, part: &Path, progress: &mut dyn FnMut(u64) -> bool) -> Result<(), Error> {
-    let mut tries = 0;
+    fetch_with_backoff(client, f.url, f.name, f.size, part, Duration::from_secs(2), progress)
+}
+
+fn fetch_with_backoff(
+    client: &reqwest::blocking::Client,
+    url: &str,
+    name: &str,
+    expected_size: u64,
+    part: &Path,
+    retry_base: Duration,
+    progress: &mut dyn FnMut(u64) -> bool,
+) -> Result<(), Error> {
+    enum StepErr {
+        Stopped,
+        Oversized,
+        Retryable(Error),
+    }
+
+    const MAX_TRIES: u32 = 5;
+    let mut tries = 0u32;
     loop {
         let have = fs::metadata(part).map_or(0, |m| m.len());
-        if have >= f.size {
+        if have > expected_size {
+            let _ = fs::remove_file(part);
+            return Err(Error::Download(format!("{name} is larger than expected")));
+        }
+        if have == expected_size {
             return Ok(());
         }
-        let mut req = client.get(f.url);
+        let mut req = client.get(url);
         if have > 0 {
             req = req.header(reqwest::header::RANGE, format!("bytes={have}-"));
         }
-        let result = (|| -> Result<(), Error> {
-            let mut resp = req.send().map_err(|e| Error::Download(e.to_string()))?;
+        let result = (|| -> Result<(), StepErr> {
+            let mut resp = req
+                .send()
+                .map_err(|e| StepErr::Retryable(Error::Download(e.to_string())))?;
             let status = resp.status();
             let append = status == reqwest::StatusCode::PARTIAL_CONTENT;
             if !status.is_success() {
-                return Err(Error::Download(format!("{} answered {status}", host(f.url))));
+                return Err(StepErr::Retryable(Error::Download(format!(
+                    "{} answered {status}",
+                    host(url)
+                ))));
             }
-            let mut file = fs::OpenOptions::new().create(true).append(append).write(true).truncate(!append).open(part)?;
+            let mut file = fs::OpenOptions::new()
+                .create(true)
+                .append(append)
+                .write(true)
+                .truncate(!append)
+                .open(part)
+                .map_err(|e| StepErr::Retryable(Error::Io(e)))?;
             let mut got = if append { have } else { 0 };
             let mut buf = vec![0u8; 1 << 16];
             loop {
-                let n = resp.read(&mut buf).map_err(|e| Error::Download(e.to_string()))?;
+                let n = resp
+                    .read(&mut buf)
+                    .map_err(|e| StepErr::Retryable(Error::Download(e.to_string())))?;
                 if n == 0 {
                     break;
                 }
-                file.write_all(&buf[..n])?;
-                got += n as u64;
+                got = got.saturating_add(n as u64);
+                if got > expected_size {
+                    drop(file);
+                    let _ = fs::remove_file(part);
+                    return Err(StepErr::Oversized);
+                }
+                file.write_all(&buf[..n])
+                    .map_err(|e| StepErr::Retryable(Error::Io(e)))?;
                 if !progress(got) {
-                    return Err(Error::Stopped);
+                    return Err(StepErr::Stopped);
                 }
             }
-            file.flush()?;
+            file.flush().map_err(|e| StepErr::Retryable(Error::Io(e)))?;
             Ok(())
         })();
         match result {
-            Ok(()) => tries = 0,
-            Err(Error::Stopped) => return Err(Error::Stopped),
-            Err(e) => {
+            Ok(()) => {
+                let after = fs::metadata(part).map_or(0, |m| m.len());
+                if after > expected_size {
+                    let _ = fs::remove_file(part);
+                    return Err(Error::Download(format!("{name} is larger than expected")));
+                }
+                if after == expected_size {
+                    return Ok(());
+                }
+                // Server closed cleanly with fewer than expected bytes (e.g.
+                // truncated 200 or empty/short 206): count as a failed try so
+                // we cannot infinite-loop without progress.
+                tries += 1;
+                if tries > MAX_TRIES {
+                    return Err(Error::Download(format!(
+                        "{name} ended early ({after} of {expected_size} bytes)"
+                    )));
+                }
+                log::info!(
+                    "align: download of {name} ended early ({after}/{expected_size} bytes), retrying"
+                );
+                if !retry_base.is_zero() {
+                    std::thread::sleep(retry_base * tries);
+                }
+            }
+            Err(StepErr::Stopped) => return Err(Error::Stopped),
+            Err(StepErr::Oversized) => {
+                return Err(Error::Download(format!("{name} is larger than expected")));
+            }
+            Err(StepErr::Retryable(e)) => {
                 // Dropped connections are common on long downloads: go on
                 // from where it stopped, a few times.
                 tries += 1;
-                if tries > 5 {
+                if tries > MAX_TRIES {
                     return Err(e);
                 }
-                log::info!("align: download of {} interrupted ({e}), resuming", f.name);
-                std::thread::sleep(Duration::from_secs(2 * tries));
+                log::info!("align: download of {name} interrupted ({e}), resuming");
+                if !retry_base.is_zero() {
+                    std::thread::sleep(retry_base * tries);
+                }
             }
-        }
-        if fs::metadata(part).map_or(0, |m| m.len()) > f.size {
-            fs::remove_file(part)?;
-            return Err(Error::Download(format!("{} is larger than expected", f.name)));
         }
     }
 }
@@ -875,5 +942,95 @@ mod tests {
         assert!(check_disk_headroom_for(Some(1024 << 20), 500 << 20, 256 << 20).is_ok());
         let err = check_disk_headroom_for(Some(300 << 20), 500 << 20, 256 << 20).unwrap_err();
         assert!(matches!(err, Error::Download(ref m) if m.contains("insufficient disk space")), "{err}");
+    }
+
+    fn spawn_fixed_http_server(
+        responses: Vec<Vec<u8>>,
+    ) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>, std::thread::JoinHandle<()>) {
+        use std::net::TcpListener;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_bg = Arc::clone(&hits);
+        let handle = std::thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            for resp in responses {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let _ = stream.read(&mut buf);
+                hits_bg.fetch_add(1, Ordering::Relaxed);
+                let _ = stream.write_all(&resp);
+                let _ = stream.flush();
+            }
+        });
+        (format!("http://{addr}/model.bin"), hits, handle)
+    }
+
+    #[test]
+    fn fetch_bounds_retries_on_truncated_200_and_empty_206() {
+        use std::sync::atomic::Ordering;
+
+        let dir = tempfile::tempdir().unwrap();
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let client = reqwest::blocking::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+
+        // 1. Truncated 200 every time: must terminate after 6 attempts (1 + 5 retries).
+        let trunc_resp = b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\nabc".to_vec();
+        let (url, hits, handle) = spawn_fixed_http_server(vec![trunc_resp; 6]);
+        let part = dir.path().join("trunc.part");
+        let err = fetch_with_backoff(&client, &url, "trunc.bin", 10, &part, Duration::ZERO, &mut |_| true)
+            .unwrap_err();
+        handle.join().unwrap();
+        assert!(matches!(err, Error::Download(ref m) if m.contains("ended early")), "{err}");
+        assert_eq!(hits.load(Ordering::Relaxed), 6);
+
+        // 2. Empty 206 after existing partial bytes: must terminate without looping.
+        let part2 = dir.path().join("empty206.part");
+        fs::write(&part2, b"abcd").unwrap();
+        let empty_206 = b"HTTP/1.1 206 Partial Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec();
+        let (url2, hits2, handle2) = spawn_fixed_http_server(vec![empty_206; 6]);
+        let err2 = fetch_with_backoff(&client, &url2, "empty206.bin", 10, &part2, Duration::ZERO, &mut |_| true)
+            .unwrap_err();
+        handle2.join().unwrap();
+        assert!(matches!(err2, Error::Download(ref m) if m.contains("ended early")), "{err2}");
+        assert_eq!(hits2.load(Ordering::Relaxed), 6);
+    }
+
+    #[test]
+    fn fetch_rejects_oversized_response_while_streaming() {
+        use std::sync::atomic::Ordering;
+
+        let dir = tempfile::tempdir().unwrap();
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let client = reqwest::blocking::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+
+        let body = vec![b'x'; 200_000];
+        let mut resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        )
+        .into_bytes();
+        resp.extend_from_slice(&body);
+        let (url, hits, handle) = spawn_fixed_http_server(vec![resp]);
+        let part = dir.path().join("oversize.part");
+        let err = fetch_with_backoff(&client, &url, "oversize.bin", 10, &part, Duration::ZERO, &mut |_| true)
+            .unwrap_err();
+        handle.join().unwrap();
+        assert!(matches!(err, Error::Download(ref m) if m.contains("larger than expected")), "{err}");
+        assert_eq!(hits.load(Ordering::Relaxed), 1, "oversized response must not retry");
+        assert!(!part.exists(), "oversized .part must be removed");
     }
 }

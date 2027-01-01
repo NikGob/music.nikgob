@@ -18,6 +18,7 @@ import { isAllowedMusicCdnHost, isPrivateOrUnsafeHost, isPrivateOrUnsafeIp } fro
 export const BASELINE_SEED_ARGB = 0xff6750a4;
 export const MONOCHROME_SEED_ARGB = 0xff777777;
 const MAX_COVER_BYTES = 5 * 1024 * 1024;
+const MAX_COVER_INPUT_PIXELS = 25_000_000;
 const COVER_TIMEOUT_MS = 2500;
 const MAX_REDIRECTS = 3;
 
@@ -69,7 +70,7 @@ export function buildM3Theme(seedArgb: number): M3ThemeTokens {
 
 export async function extractSeedFromBuffer(buffer: Buffer): Promise<number> {
 	try {
-		const { data } = await sharp(buffer)
+		const { data } = await sharp(buffer, { limitInputPixels: MAX_COVER_INPUT_PIXELS })
 			.resize(64, 64, { fit: 'cover' })
 			.removeAlpha()
 			.raw()
@@ -169,8 +170,8 @@ export async function fetchCoverOncePinned(
 					finish({ kind: 'fail' });
 					return;
 				}
-				const ct = String(res.headers['content-type'] || '').toLowerCase();
-				if (ct && (!ct.startsWith('image/') || ct.startsWith('image/svg'))) {
+				const ct = String(res.headers['content-type'] || '').trim().toLowerCase();
+				if (!ct || !ct.startsWith('image/') || ct.startsWith('image/svg')) {
 					abortStream(res);
 					finish({ kind: 'fail' });
 					return;

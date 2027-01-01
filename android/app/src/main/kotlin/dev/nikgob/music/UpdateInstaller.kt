@@ -68,8 +68,8 @@ object UpdateInstaller {
         }
 
         val apk = File(path)
-        if (!apk.isFile || apk.length() <= 0L) {
-            Log.w(TAG, "APK file missing or empty at '$path'")
+        if (!isAllowedApkFile(activity.applicationContext, apk)) {
+            Log.w(TAG, "APK file missing, empty, or outside allowed update directories: '$path'")
             showToast(
                 activity.applicationContext,
                 localized(

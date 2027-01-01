@@ -15,11 +15,12 @@ use super::rows::{self, Num, child, dimmed, group, item, menu, row, segments, su
 use crate::screens::{bg_shapes, now_playing};
 use crate::{
     Icon, Theme, TypeRole,
-    components::{Button, Dialog, IconButton, Size, Style, Switch},
+    components::{Button, ConnectedGroup, Dialog, IconButton, Size, Style, Switch},
 };
 
 pub(super) fn show(ui: &mut Ui, p: &mut Prefs, out: &mut Vec<Command>) {
-    let st = i18n::settings_tabs();
+    let loc = rows::current_locale(ui.ctx());
+    let st = i18n::settings_tabs_in(loc);
     group(ui, st.g_theme);
     menu(ui, Id::Language, p);
     segments(ui, Id::Theme, p);
@@ -87,7 +88,8 @@ pub(super) fn show(ui: &mut Ui, p: &mut Prefs, out: &mut Vec<Command>) {
 /// «Экран трека», in «Подробно» under its subtitles: Обложка · Кольцо ·
 /// Фон · Полоса и громкость · Управление · Кнопки.
 fn track_screen(ui: &mut Ui, p: &mut Prefs) {
-    let st = i18n::settings_tabs();
+    let loc = rows::current_locale(ui.ctx());
+    let st = i18n::settings_tabs_in(loc);
     group(ui, st.g_track_screen);
     // Строго · Живо · Максимум · Свои: while one is under the pointer the
     // rows show what it would give (and keep none of it).
@@ -165,6 +167,7 @@ fn track_screen(ui: &mut Ui, p: &mut Prefs) {
 /// one shape; nothing for the square cover. Driven by `saved_shape` so
 /// hovering a Track preset tile never inserts or collapses the grid.
 fn shapes(ui: &mut Ui, p: &mut Prefs, saved_shape: CoverShape) {
+    let loc = rows::current_locale(ui.ctx());
     let square = p.cover_shape == CoverShape::Original;
     match saved_shape {
         CoverShape::Original => {}
@@ -175,7 +178,7 @@ fn shapes(ui: &mut Ui, p: &mut Prefs, saved_shape: CoverShape) {
                 item(ui, Id::ShapeRange, |ui| {
                     let mut every = false;
                     let picked = shape_grid(ui, Id::ShapeRange, |c| pool.contains(&c), |ui| {
-                        every = !all && ui.add(Button::new(i18n::common().all).style(Style::Outlined).id_salt("set-shapes-all")).clicked();
+                        every = !all && ui.add(Button::new(i18n::common_in(loc).all).style(Style::Outlined).id_salt("set-shapes-all")).clicked();
                     });
                     if every {
                         p.random_shapes.clear();
@@ -262,7 +265,8 @@ fn background(ui: &mut Ui, p: &mut Prefs) {
 
 /// «Главная»: what its mixes are and how they open.
 fn home(ui: &mut Ui, p: &mut Prefs, out: &mut Vec<Command>) {
-    group(ui, i18n::nav().home);
+    let loc = rows::current_locale(ui.ctx());
+    group(ui, i18n::nav_in(loc).home);
     home_sections(ui, p);
     switch(ui, Id::MixesProfiles, &mut p.mixes_profiles);
     switch(ui, Id::MixesEverything, &mut p.mixes_everything);
@@ -273,7 +277,7 @@ fn home(ui: &mut Ui, p: &mut Prefs, out: &mut Vec<Command>) {
     if !p.home_hidden_mixes.is_empty() {
         rows::titled(ui, Id::HiddenMixes, |ui| {
             for m in &p.home_hidden_mixes {
-                rows::mark_row(ui, egui::Id::new(("set-unhide-mix", m.key)), &m.title, None, i18n::settings_tabs().restore, || {
+                rows::mark_row(ui, egui::Id::new(("set-unhide-mix", m.key)), &m.title, None, i18n::settings_tabs_in(loc).restore, || {
                     out.push(Command::SetPref(PrefPatch::ShowMix(m.key)));
                 });
             }
@@ -282,16 +286,24 @@ fn home(ui: &mut Ui, p: &mut Prefs, out: &mut Vec<Command>) {
 }
 
 /// The places of «Меню трека», as [`v::TrackMenuPlace::ALL`] has them.
-pub(super) fn track_menu_places() -> [&'static str; 3] {
-    i18n::settings_tabs::track_menu_places_in(i18n::locale())
+pub(super) fn track_menu_places(loc: i18n::Locale) -> [&'static str; 3] {
+    i18n::settings_tabs::track_menu_places_in(loc)
 }
-/// The column of the items' names in the list of «Меню трека».
-const TRACK_MENU_NAME_W: f32 = 280.0;
+
+fn list_label(ui: &mut Ui, text: &str, color: egui::Color32, size: egui::Vec2) {
+    let (slot, response) = ui.allocate_exact_size(size, Sense::hover());
+    let g = crate::typography::layout_one_line(ui.painter(), text, TypeRole::BodyLarge.style(), color, Some(slot.width()));
+    if g.elided {
+        response.on_hover_text(text);
+    }
+    ui.painter().galley(slot.left_center() - vec2(0.0, g.size().y * 0.5), g, color);
+}
 
 /// «Меню трека»: a row that opens the list of the menu's items, each in
 /// the menu, in «Файл» or hidden, and «Сбросить» under it.
 fn track_menu(ui: &mut Ui, p: &mut Prefs) {
-    let st = i18n::settings_tabs();
+    let loc = rows::current_locale(ui.ctx());
+    let st = i18n::settings_tabs_in(loc);
     let open_id = egui::Id::new("set-track-menu-open");
     row(ui, Id::TrackMenu, |ui| {
         if ui.add(Button::new(st.configure).style(Style::Outlined).size(Size::S).id_salt("set-track-menu")).clicked() {
@@ -302,24 +314,44 @@ fn track_menu(ui: &mut Ui, p: &mut Prefs) {
         return;
     }
     let s = Theme::get(ui.ctx()).scheme;
+    let common = i18n::common_in(loc);
+    let places = track_menu_places(loc);
     let mut open = true;
-    let r = Dialog::new("set-track-menu-list", Id::TrackMenu.label()).max_width(640.0).action(i18n::common().close).show_with(ui.ctx(), &mut open, |ui| {
-        egui::ScrollArea::vertical().max_height(440.0).show(ui, |ui| {
+    let dialog = Dialog::new("set-track-menu-list", Id::TrackMenu.label_in(loc)).max_width(640.0).action(common.close);
+    let r = dialog.show_with(ui.ctx(), &mut open, |ui| {
+        // Leave the heading, reset and close actions outside the scrolling list.
+        let list_h = (ui.ctx().content_rect().height() - 240.0).clamp(80.0, 440.0);
+        egui::ScrollArea::vertical().max_height(list_h).show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 8.0;
+            let full = ui.available_width().max(1.0);
+            let places_w = super::super::connected_width(ui, &places).ceil();
+            let name_w = full - places_w - ui.spacing().item_spacing.x;
             for item in v::TrackMenuItem::ALL {
-                ui.horizontal(|ui| {
-                    let (name, _) = ui.allocate_exact_size(vec2(TRACK_MENU_NAME_W, 40.0), Sense::hover());
-                    ui.painter().text(name.left_center(), egui::Align2::LEFT_CENTER, item.label(), TypeRole::BodyLarge.font_id(), s.on_surface);
-                    let now = p.track_menu_place(item);
-                    let at = v::TrackMenuPlace::ALL.iter().position(|x| *x == now).unwrap_or(0);
-                    let (picked, _) = super::super::connected(ui, egui::Id::new(("set-track-menu-place", item)), &track_menu_places(), at, &[]);
-                    if let Some(i) = picked {
-                        p.set_track_menu_place(item, v::TrackMenuPlace::ALL[i.min(v::TrackMenuPlace::ALL.len() - 1)]);
+                let name = item.label_in(loc);
+                let now = p.track_menu_place(item);
+                let at = v::TrackMenuPlace::ALL.iter().position(|x| *x == now).unwrap_or(0);
+                let group = ConnectedGroup::new(("set-track-menu-place", item), &places);
+                let picked = if name_w >= 120.0 {
+                    ui.horizontal(|ui| {
+                        list_label(ui, name, s.on_surface, vec2(name_w, Size::S.height()));
+                        group.show(ui, at)
+                    }).inner
+                } else {
+                    list_label(ui, name, s.on_surface, vec2(full, TypeRole::BodyLarge.style().line_height));
+                    if places_w <= full {
+                        group.show(ui, at)
+                    } else {
+                        let button_w = ((full - 4.0) / places.len() as f32).floor().max(1.0);
+                        group.equal_width(button_w).show(ui, at)
                     }
-                });
+                };
+                if let Some(i) = picked {
+                    p.set_track_menu_place(item, v::TrackMenuPlace::ALL[i]);
+                }
             }
         });
         ui.add_space(8.0);
-        let reset = Button::new(i18n::common().reset).style(Style::Outlined).size(Size::S).enabled(!p.track_menu.is_empty());
+        let reset = Button::new(common.reset).style(Style::Outlined).size(Size::S).enabled(!p.track_menu.is_empty());
         if ui.add(reset.id_salt("set-track-menu-reset")).clicked() {
             p.track_menu.clear();
         }
@@ -333,13 +365,14 @@ fn track_menu(ui: &mut Ui, p: &mut Prefs) {
 /// / «Ниже» and its switch. While the row is shown the stage fits the
 /// whole of Главная, so a toggle is visible.
 fn home_sections(ui: &mut Ui, p: &mut Prefs) {
-    let st = i18n::settings_tabs();
+    let loc = rows::current_locale(ui.ctx());
+    let st = i18n::settings_tabs_in(loc);
     let _ = item(ui, Id::HomeSections, |ui| {
         let s = Theme::get(ui.ctx()).scheme;
         ui.add_space(8.0);
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
-            ui.label(TypeRole::BodyLarge.style().rich(Id::HomeSections.label(), s.on_surface));
+            ui.label(TypeRole::BodyLarge.style().rich(Id::HomeSections.label_in(loc), s.on_surface));
             settings_help::help_button(ui, Id::HomeSections);
         });
         ui.add_space(4.0);
@@ -347,8 +380,10 @@ fn home_sections(ui: &mut Ui, p: &mut Prefs) {
         // The arrows start on the line of the other rows' controls: the
         // name's column, the gap after it and the 16 before a control,
         // less this line's own 16 in and 4 between.
-        let full = ui.available_width();
-        let label_w = (rows::label_column(full) + ui.spacing().item_spacing.x - 4.0).min(full - 170.0);
+        let full = rows::column_room(ui);
+        let label_w = (rows::label_column(full) + ui.spacing().item_spacing.x - 4.0)
+            .min(full - 170.0)
+            .max(1.0);
         let n = order.len();
         let mut moved: Option<(usize, usize)> = None;
         let mut lines: Vec<Rect> = Vec::with_capacity(n);
@@ -360,9 +395,8 @@ fn home_sections(ui: &mut Ui, p: &mut Prefs) {
                     |ui| {
                         ui.spacing_mut().item_spacing.x = 4.0;
                         ui.add_space(16.0);
-                        let (name, _) = ui.allocate_exact_size(vec2(label_w.max(120.0), 40.0), Sense::hover());
                         let color = if sec.on { s.on_surface } else { s.on_surface_variant };
-                        ui.painter().text(name.left_center(), egui::Align2::LEFT_CENTER, sec.key.label(), TypeRole::BodyLarge.font_id(), color);
+                        list_label(ui, sec.key.label_in(loc), color, vec2(label_w, 40.0));
                         let up = IconButton::new(Icon::ExpandLess).size(Size::Xs).enabled(i > 0).tooltip(st.up);
                         if ui.add(up.id_salt(("set-home-up", sec.key))).clicked() && i > 0 {
                             moved = Some((i, i - 1));
@@ -395,6 +429,7 @@ fn home_sections(ui: &mut Ui, p: &mut Prefs) {
 /// `extra` and the row's ⓘ on the tiles' line. The hovered tile turns its
 /// shape, as it would in the player. Returns the clicked shape.
 fn shape_grid(ui: &mut Ui, id: Id, selected: impl Fn(CoverShape) -> bool, extra: impl FnOnce(&mut Ui)) -> Option<CoverShape> {
+    let loc = rows::current_locale(ui.ctx());
     let s = Theme::get(ui.ctx()).scheme;
     let time = ui.ctx().input(|i| i.time) as f32;
     let mut clicked = None;
@@ -409,7 +444,7 @@ fn shape_grid(ui: &mut Ui, id: Id, selected: impl Fn(CoverShape) -> bool, extra:
             };
             let (rect, _) = ui.allocate_exact_size(egui::vec2(56.0, 56.0), Sense::hover());
             tiles.push(rect);
-            let resp = ui.interact(rect, egui::Id::new((id, c)), Sense::click()).on_hover_text(c.label());
+            let resp = ui.interact(rect, egui::Id::new((id, c)), Sense::click()).on_hover_text(c.label_in(loc));
             let on = selected(c);
             let painter = ui.painter();
             // The tile with its hover state layer, as one opaque colour.

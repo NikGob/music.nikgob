@@ -138,7 +138,7 @@ pub fn dialog(ctx: &egui::Context, state: &ViewState, out: &mut Vec<Command>) {
     let context = SleepContext::of(&state.player);
     let has_track = state.player.current.is_some();
 
-    let height = if has_track { 424.0 } else { 366.0 };
+    let height = if has_track { 496.0 } else { 436.0 };
     let mut close = false;
     let mut picked: Option<SleepChoice> = None;
 
@@ -178,91 +178,125 @@ pub fn dialog(ctx: &egui::Context, state: &ViewState, out: &mut Vec<Command>) {
             });
         });
 
-        ui.add_space(14.0);
+        ui.add_space(12.0);
 
-        // Current duration readout + slider (5..=120 min, 5-min steps).
-        let span = f32::from(MAX_MINUTES - MIN_MINUTES);
-        let frac = (f32::from(st.minutes.saturating_sub(MIN_MINUTES)) / span).clamp(0.0, 1.0);
-        let snap = move |f: f32| -> u16 {
-            let raw = f32::from(MIN_MINUTES) + f.clamp(0.0, 1.0) * span;
-            let stepped = (raw / f32::from(STEP_MINUTES)).round() as u16 * STEP_MINUTES;
-            stepped.clamp(MIN_MINUTES, MAX_MINUTES)
-        };
-        let duration_label = fmt_minutes(loc, scr, st.minutes);
-        ui.horizontal(|ui| {
-            ui.label(TypeRole::TitleLarge.emphasized().rich(duration_label, s.primary));
-        });
-        let slider_out = Slider::new("sleep-dlg-slider", frac)
-            .value_label(move |f| {
-                let m = snap(f);
-                fmt_minutes(loc, nikgob_core::i18n::screens_in(loc), m)
-            })
-            .show(ui);
-        if let Some(f) = slider_out.dragging.or(slider_out.committed) {
-            st.minutes = snap(f);
-        }
-
-        // Quick preset chips.
-        ui.add_space(4.0);
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
-            for m in SLEEP_MINUTES {
-                let label = fmt_minutes(loc, scr, m);
-                if ui
-                    .add(FilterChip::new(label, st.minutes == m).one_of().id_salt(("sleep-preset", m)))
-                    .clicked()
-                {
-                    st.minutes = m;
+        let footer_reserve = Size::S.height() + 12.0;
+        let body_max_h = (ui.available_height() - footer_reserve).max(120.0);
+        egui::ScrollArea::vertical()
+            .id_salt("sleep-dlg-body")
+            .max_height(body_max_h)
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                // Current duration readout + slider (5..=120 min, 5-min steps).
+                let span = f32::from(MAX_MINUTES - MIN_MINUTES);
+                let frac = (f32::from(st.minutes.saturating_sub(MIN_MINUTES)) / span).clamp(0.0, 1.0);
+                let snap = move |f: f32| -> u16 {
+                    let raw = f32::from(MIN_MINUTES) + f.clamp(0.0, 1.0) * span;
+                    let stepped = (raw / f32::from(STEP_MINUTES)).round() as u16 * STEP_MINUTES;
+                    stepped.clamp(MIN_MINUTES, MAX_MINUTES)
+                };
+                let duration_label = fmt_minutes(loc, scr, st.minutes);
+                ui.horizontal(|ui| {
+                    ui.label(TypeRole::TitleLarge.emphasized().rich(duration_label, s.primary));
+                });
+                let slider_out = Slider::new("sleep-dlg-slider", frac)
+                    .smooth(true)
+                    .value_label(move |f| {
+                        let m = snap(f);
+                        fmt_minutes(loc, nikgob_core::i18n::screens_in(loc), m)
+                    })
+                    .show(ui);
+                if let Some(f) = slider_out.dragging.or(slider_out.committed) {
+                    st.minutes = snap(f);
                 }
-            }
-        });
 
-        ui.add_space(14.0);
+                // Quick preset chips.
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+                    for m in SLEEP_MINUTES {
+                        let label = fmt_minutes(loc, scr, m);
+                        if ui
+                            .add(FilterChip::new(label, st.minutes == m).one_of().id_salt(("sleep-preset", m)))
+                            .clicked()
+                        {
+                            st.minutes = m;
+                        }
+                    }
+                });
 
-        // Sleep Ramp («Плавно ко сну») toggle card.
-        let card_w = ui.available_width();
-        let card_h = 68.0;
-        let (card, _) = ui.allocate_exact_size(vec2(card_w, card_h), Sense::hover());
-        // Inside a glass dialog the card is a tonal fill.
-        let card_fill = if crate::glass::on(ui.ctx()) { crate::glass::inner_fill(&Theme::get(ui.ctx()), 0.8) } else { s.surface_container };
-        paint::container(ui.painter(), card, Radii::all(shape::LARGE), card_fill, egui::Stroke::NONE);
-        let card_inner = card.shrink2(vec2(16.0, 10.0));
-        let mut cui = ui.new_child(egui::UiBuilder::new().max_rect(card_inner).layout(egui::Layout::left_to_right(egui::Align::Center)));
-        cui.vertical(|ui| {
-            ui.set_max_width((card_inner.width() - 64.0).max(80.0));
-            ui.label(TypeRole::TitleSmall.emphasized().rich(scr.sleep_ramp_label, s.on_surface));
-            ui.label(TypeRole::BodySmall.style().rich(scr.sleep_ramp_hint, s.on_surface_variant));
-        });
-        cui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.add(Switch::new(&mut st.ramp).with_icon(true).id_salt("sleep-ramp-switch"));
-        });
+                ui.add_space(12.0);
 
-        // Quick end-of-track / end-of-context buttons when playing.
-        if has_track {
-            ui.add_space(12.0);
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
-                let active_choice = running.map(|r| r.choice);
-                if ui
-                    .add(
-                        FilterChip::new(choice_label(SleepChoice::TrackEnd, context), active_choice == Some(SleepChoice::TrackEnd))
-                            .id_salt("sleep-track-end"),
-                    )
-                    .clicked()
-                {
-                    picked = Some(SleepChoice::TrackEnd);
+                // Sleep Ramp («Плавно ко сну») toggle card (dynamically sized so wrapped hint never clips).
+                let card_fill = if crate::glass::on(ui.ctx()) {
+                    crate::glass::inner_fill(&Theme::get(ui.ctx()), 0.8)
+                } else {
+                    s.surface_container
+                };
+                egui::Frame::new()
+                    .fill(card_fill)
+                    .corner_radius(egui::CornerRadius::same(shape::LARGE as u8))
+                    .inner_margin(egui::Margin::symmetric(16, 12))
+                    .show(ui, |ui| {
+                        let inner_w = ui.available_width();
+                        ui.set_width(inner_w);
+                        ui.horizontal(|ui| {
+                            let text_w = (inner_w - 68.0).max(80.0);
+                            ui.allocate_ui_with_layout(
+                                vec2(text_w, 0.0),
+                                egui::Layout::top_down(egui::Align::Min),
+                                |ui| {
+                                    ui.set_max_width(text_w);
+                                    ui.label(TypeRole::TitleSmall.emphasized().rich(scr.sleep_ramp_label, s.on_surface));
+                                    ui.add_space(2.0);
+                                    ui.add(
+                                        egui::Label::new(
+                                            TypeRole::BodySmall.style().rich_para(scr.sleep_ramp_hint, s.on_surface_variant),
+                                        )
+                                        .wrap(),
+                                    );
+                                },
+                            );
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                ui.add(Switch::new(&mut st.ramp).with_icon(true).id_salt("sleep-ramp-switch"));
+                            });
+                        });
+                    });
+
+                // Quick end-of-track / end-of-context buttons when playing.
+                if has_track {
+                    ui.add_space(12.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+                        let active_choice = running.map(|r| r.choice);
+                        if ui
+                            .add(
+                                FilterChip::new(
+                                    choice_label(SleepChoice::TrackEnd, context),
+                                    active_choice == Some(SleepChoice::TrackEnd),
+                                )
+                                .id_salt("sleep-track-end"),
+                            )
+                            .clicked()
+                        {
+                            picked = Some(SleepChoice::TrackEnd);
+                        }
+                        if ui
+                            .add(
+                                FilterChip::new(
+                                    choice_label(SleepChoice::ContextEnd, context),
+                                    active_choice == Some(SleepChoice::ContextEnd),
+                                )
+                                .id_salt("sleep-ctx-end"),
+                            )
+                            .clicked()
+                        {
+                            picked = Some(SleepChoice::ContextEnd);
+                        }
+                    });
                 }
-                if ui
-                    .add(
-                        FilterChip::new(choice_label(SleepChoice::ContextEnd, context), active_choice == Some(SleepChoice::ContextEnd))
-                            .id_salt("sleep-ctx-end"),
-                    )
-                    .clicked()
-                {
-                    picked = Some(SleepChoice::ContextEnd);
-                }
+                ui.add_space(4.0);
             });
-        }
 
         // Footer buttons pinned at bottom.
         ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {

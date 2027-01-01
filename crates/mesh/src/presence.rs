@@ -225,9 +225,20 @@ pub fn transfer_differs(old: &Option<MeshTransfer>, new: &Option<MeshTransfer>) 
     }
 }
 
+fn clean_rate(rate: f32) -> f64 {
+    if rate.is_finite() { f64::from(rate.clamp(0.0, 4.0)) } else { 0.0 }
+}
+
 /// Where `p` puts the position at `now_ms`.
 pub fn position_at(p: &MeshPlaying, now_ms: i64) -> i64 {
-    p.position_ms + ((now_ms - p.at_ms) as f64 * f64::from(p.rate)) as i64
+    let elapsed = now_ms.saturating_sub(p.at_ms) as f64;
+    let delta = elapsed * clean_rate(p.rate);
+    let delta_i64 = if delta.is_finite() {
+        delta.clamp(i64::MIN as f64, i64::MAX as f64) as i64
+    } else {
+        0
+    };
+    p.position_ms.saturating_add(delta_i64)
 }
 
 /// Whether `new` says something `old` does not (the position moving on
@@ -257,9 +268,9 @@ pub fn differs(old: &Presence, new: &Presence) -> bool {
             a.title != b.title
                 || a.artists != b.artists
                 || a.paused != b.paused
-                || (a.rate - b.rate).abs() > 0.01
+                || (clean_rate(a.rate) - clean_rate(b.rate)).abs() > 0.01
                 || a.duration_ms != b.duration_ms
-                || (position_at(a, b.at_ms) - b.position_ms).abs() > JUMP_MS
+                || position_at(a, b.at_ms).abs_diff(b.position_ms) > JUMP_MS as u64
         }
         _ => true,
     }
@@ -542,5 +553,40 @@ mod tests {
         let p = of_view(&st, "PC", MeshKind::Pc, "0.2.6", 1);
         let ids: Vec<&str> = p.guest_tokens.iter().map(|t| t.id.as_str()).collect();
         assert_eq!(ids, vec!["tv_1"]);
+    }
+
+    #[test]
+    fn position_at_and_differs_survive_malicious_rates_and_extreme_timestamps() {
+        let extreme = MeshPlaying {
+            title: "T".into(),
+            artists: vec!["A".into()],
+            paused: false,
+            position_ms: i64::MAX - 10,
+            duration_ms: Some(180_000),
+            at_ms: i64::MIN,
+            rate: f32::INFINITY,
+        };
+        assert_eq!(position_at(&extreme, i64::MAX), i64::MAX - 10);
+
+        let huge = MeshPlaying { rate: 1e38, ..extreme.clone() };
+        let pos = position_at(&huge, i64::MAX);
+        assert_eq!(pos, i64::MAX);
+
+        let nan = MeshPlaying { rate: f32::NAN, position_ms: 5_000, at_ms: 1_000, ..extreme };
+        assert_eq!(position_at(&nan, 2_000), 5_000);
+
+        let mut p1 = Presence::default();
+        p1.playing = Some(huge);
+        let mut p2 = Presence::default();
+        p2.playing = Some(MeshPlaying {
+            title: "T".into(),
+            artists: vec!["A".into()],
+            paused: false,
+            position_ms: i64::MIN,
+            duration_ms: Some(180_000),
+            at_ms: i64::MAX,
+            rate: 1.0,
+        });
+        assert!(differs(&p1, &p2));
     }
 }

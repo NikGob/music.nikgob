@@ -139,12 +139,22 @@ pub(crate) struct Chain {
     state: Mutex<ChainState>,
 }
 
+#[derive(Clone, Copy)]
+struct Bench {
+    route: usize,
+    at: Instant,
+    /// True when the route was set aside because a stream URL it produced
+    /// returned HTTP 403/410 (metadata-only player responses must not unbench
+    /// it without verifying the stream URL tail).
+    url_refused: bool,
+}
+
 #[derive(Default)]
 struct ChainState {
     /// The route that answered last.
     preferred: Option<usize>,
     /// Routes that failed, and when.
-    benched: Vec<(usize, Instant)>,
+    benched: Vec<Bench>,
 }
 
 impl Chain {
@@ -158,11 +168,11 @@ impl Chain {
     /// costs one quick request).
     pub(crate) fn order(&self) -> Vec<usize> {
         let mut st = self.lock();
-        st.benched.retain(|(_, at)| at.elapsed() < BENCH);
+        st.benched.retain(|b| b.at.elapsed() < BENCH);
         let benched: Vec<usize> = {
             let mut b = st.benched.clone();
-            b.sort_by_key(|(_, at)| *at);
-            b.into_iter().map(|(i, _)| i).collect()
+            b.sort_by_key(|b| b.at);
+            b.into_iter().map(|b| b.route).collect()
         };
         let first = st.preferred.filter(|i| !benched.contains(i));
         let mut out: Vec<usize> = first.into_iter().collect();
@@ -171,23 +181,60 @@ impl Chain {
         out
     }
 
+    /// Whether a stream URL produced by route `i` must pass [`tail_answers`]
+    /// before being accepted: always true for clients whose URLs truncate
+    /// after ~1 MB (`android_vr`), and also true while the route is benched
+    /// because its stream URLs were refused (403).
+    pub(crate) fn needs_tail_check(&self, i: usize) -> bool {
+        if ROUTES[i].client.check_tail() {
+            return true;
+        }
+        let mut st = self.lock();
+        st.benched.retain(|b| b.at.elapsed() < BENCH);
+        st.benched.iter().any(|b| b.route == i && b.url_refused)
+    }
+
     pub(crate) fn worked(&self, i: usize) {
         let mut st = self.lock();
-        st.benched.retain(|(b, _)| *b != i);
+        st.benched.retain(|b| b.route != i);
         if st.preferred != Some(i) {
             log::info!("youtube: the player is asked via {} on {} first now", ROUTES[i].client.label(), ROUTES[i].host);
         }
         st.preferred = Some(i);
     }
 
-    pub(crate) fn bench(&self, i: usize, why: &str) {
-        log::info!("youtube: player via {} on {} set aside: {why}", ROUTES[i].client.label(), ROUTES[i].host);
+    /// Metadata-only success (e.g. captions): unbenches a host that failed on
+    /// transport/HTTP errors, but never unbenches a route whose stream URLs
+    /// were refused (403).
+    pub(crate) fn worked_host(&self, i: usize) {
         let mut st = self.lock();
-        st.benched.retain(|(b, _)| *b != i);
-        st.benched.push((i, Instant::now()));
+        st.benched.retain(|b| b.at.elapsed() < BENCH);
+        if st.benched.iter().any(|b| b.route == i && b.url_refused) {
+            return;
+        }
+        st.benched.retain(|b| b.route != i);
+        st.preferred = Some(i);
+    }
+
+    fn bench_with(&self, i: usize, why: &str, url_refused: bool) {
+        let mut st = self.lock();
+        let prev_refused = st.benched.iter().any(|b| b.route == i && b.url_refused);
+        if !prev_refused || !url_refused {
+            log::info!("youtube: player via {} on {} set aside: {why}", ROUTES[i].client.label(), ROUTES[i].host);
+        }
+        st.benched.retain(|b| b.route != i);
+        st.benched.push(Bench {
+            route: i,
+            at: Instant::now(),
+            url_refused: url_refused || prev_refused,
+        });
         if st.preferred == Some(i) {
             st.preferred = None;
         }
+    }
+
+    pub(crate) fn bench(&self, i: usize, why: &str) {
+        self.bench_with(i, why, false);
     }
 
     /// The stream URLs of `client` are refused: every route of it is
@@ -195,7 +242,7 @@ impl Chain {
     pub(crate) fn bench_client(&self, client: Client, why: &str) {
         for (i, r) in ROUTES.iter().enumerate() {
             if r.client == client {
-                self.bench(i, why);
+                self.bench_with(i, why, true);
             }
         }
     }
@@ -585,7 +632,7 @@ async fn ask_route(
         req = req.header("X-Goog-Visitor-Id", visitor_data);
     }
     let network = |e: reqwest::Error| PlayerError::Other(StreamError::Network(error_chain(e)));
-    let resp = req.body(body.to_string()).send().await.map_err(network)?;
+    let mut resp = req.body(body.to_string()).send().await.map_err(network)?;
     let status = resp.status().as_u16();
     if status == 429 {
         return Err(PlayerError::Other(StreamError::RateLimited {
@@ -595,7 +642,18 @@ async fn ask_route(
     if status != 200 {
         return Err(PlayerError::Other(StreamError::Http { status }));
     }
-    let text = resp.text().await.map_err(network)?;
+    const MAX_PLAYER_JSON_BYTES: usize = 4 * 1024 * 1024;
+    if resp.content_length().is_some_and(|n| n > MAX_PLAYER_JSON_BYTES as u64) {
+        return Err(PlayerError::Other(StreamError::Parse("player response too large".into())));
+    }
+    let mut raw = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(network)? {
+        if raw.len().saturating_add(chunk.len()) > MAX_PLAYER_JSON_BYTES {
+            return Err(PlayerError::Other(StreamError::Parse("player response too large".into())));
+        }
+        raw.extend_from_slice(&chunk);
+    }
+    let text = String::from_utf8_lossy(&raw);
     parse_player_full(&text)
 }
 
@@ -649,6 +707,7 @@ async fn answer(
     id: &str,
     gl: &str,
     i: usize,
+    check_tail: bool,
     captions: &crate::memo::Memo<Vec<crate::captions::RawCaptionTrack>>,
 ) -> Answer {
     let route = ROUTES[i];
@@ -678,7 +737,7 @@ async fn answer(
                 let Some(f) = pick(&formats) else {
                     return Answer::NoFormats;
                 };
-                if route.client.check_tail() {
+                if check_tail {
                     match tail_answers(http, f.url.as_deref().unwrap_or_default(), f.len).await {
                         Ok(true) => {}
                         Ok(false) => return Answer::Refused,
@@ -698,6 +757,19 @@ async fn answer(
             }
             Err(e) => return Answer::Player(e),
         }
+    }
+}
+
+/// Preserves definitive video-level playability errors (`AgeRestricted`,
+/// `RegionBlocked`, `Unavailable`) from the primary chain when the RustyPipe
+/// fallback URL is refused or fails, so permanently unavailable videos are not
+/// downgraded to transient HTTP 403 errors.
+fn fallback_error(first_err: &StreamError, fallback_err: StreamError) -> StreamError {
+    match first_err {
+        StreamError::AgeRestricted
+        | StreamError::RegionBlocked
+        | StreamError::Unavailable => first_err.clone(),
+        _ => fallback_err,
     }
 }
 
@@ -724,6 +796,9 @@ async fn rustypipe_player(
             Err(e) if login_only => return Err(e),
             Err(e) => log::info!("youtube: {id}: player with login failed: {e}"),
         }
+    }
+    if login_only {
+        return Err(rustypipe::error::Error::Auth(rustypipe::error::AuthError::NoLogin));
     }
     q.player(id).await
 }
@@ -786,15 +861,16 @@ async fn rustypipe_stream(
         })
         .collect();
     let f = pick(&formats).ok_or_else(|| first_err.clone())?;
-    if !tail_answers(http, f.url.as_deref().unwrap_or_default(), f.len).await? {
-        log::info!(
-            "youtube: {id}: the URL of RustyPipe's {:?} player is refused at its end",
-            player.client_type
-        );
-        return Err(match first_err {
-            StreamError::AgeRestricted => first_err.clone(),
-            _ => StreamError::Http { status: 403 },
-        });
+    match tail_answers(http, f.url.as_deref().unwrap_or_default(), f.len).await {
+        Ok(true) => {}
+        Ok(false) => {
+            log::info!(
+                "youtube: {id}: the URL of RustyPipe's {:?} player is refused at its end",
+                player.client_type
+            );
+            return Err(fallback_error(first_err, StreamError::Http { status: 403 }));
+        }
+        Err(e) => return Err(fallback_error(first_err, e)),
     }
     log::debug!(
         "youtube: {id}: itag {} via {:?}, {} bytes",
@@ -821,7 +897,12 @@ pub(crate) async fn resolve(
     captions: &crate::memo::Memo<Vec<crate::captions::RawCaptionTrack>>,
 ) -> Result<Resolved, StreamError> {
     let deadline = Instant::now() + RESOLVE_BUDGET;
-    let first_err = match run_chain(chain, id, deadline, |i| answer(rp, http, id, gl, i, captions)).await {
+    let first_err = match run_chain(chain, id, deadline, |i| {
+        let check_tail = chain.needs_tail_check(i);
+        answer(rp, http, id, gl, i, check_tail, captions)
+    })
+    .await
+    {
         Ok(r) => return Ok(r),
         Err(e) => e,
     };
@@ -884,7 +965,7 @@ pub(crate) async fn fetch_captions_list(
             };
             match ask_route(http, route, id, gl, &vd).await {
                 Ok((_, _, tracks)) => {
-                    chain.worked(i);
+                    chain.worked_host(i);
                     if !tracks.is_empty() {
                         captions.put(id, tracks.clone());
                         return Ok(tracks);
@@ -1225,7 +1306,7 @@ mod tests {
         }
         // Every route, asked directly.
         for (i, route) in ROUTES.iter().enumerate() {
-            let a = rt.block_on(super::answer(&rp, &http, "cGmkwjw5oF0", "RU", i, &captions));
+            let a = rt.block_on(super::answer(&rp, &http, "cGmkwjw5oF0", "RU", i, route.client.check_tail(), &captions));
             let said = match a {
                 Answer::Stream(r) => format!("a stream, itag {}", r.itag),
                 other => format!("{other:?}"),
@@ -1280,5 +1361,81 @@ mod tests {
         assert_eq!(caps[1].language_code, "ru");
         assert_eq!(caps[1].name, "Russian");
         assert!(caps[1].auto_generated);
+    }
+
+    #[test]
+    fn url_refused_routes_require_tail_check_and_metadata_never_unbenches_them() {
+        let chain = Chain::default();
+        assert!(!chain.needs_tail_check(0));
+        assert!(chain.needs_tail_check(3));
+
+        // A visionOS URL 403s mid-stream: every visionOS route requires tail check.
+        chain.worked(0);
+        chain.refused(&stream(0));
+        assert!(chain.needs_tail_check(0));
+        assert!(chain.needs_tail_check(1));
+        assert!(chain.needs_tail_check(2));
+        assert_eq!(chain.order(), [3, 0, 1, 2]);
+
+        // Captions / metadata-only success must NOT unbench a URL-refused route.
+        chain.worked_host(0);
+        assert!(chain.needs_tail_check(0));
+        assert_eq!(chain.order(), [3, 0, 1, 2]);
+
+        // When tail check also refuses on visionOS, remaining visionOS hosts are
+        // skipped and visionOS stays benched instead of unbenching on metadata.
+        let (asked, r) = run(&chain, |_| Answer::Refused);
+        assert_eq!(asked, [3, 0]);
+        assert_eq!(r.unwrap_err(), StreamError::Http { status: 403 });
+        assert!(chain.needs_tail_check(0));
+
+        // A non-URL (transport) bench does NOT force a tail check on visionOS
+        // and IS cleared by `worked_host`.
+        let net_chain = Chain::default();
+        net_chain.bench(0, "connection reset");
+        assert!(!net_chain.needs_tail_check(0));
+        net_chain.worked_host(0);
+        assert_eq!(net_chain.order()[0], 0);
+    }
+
+    #[test]
+    fn rustypipe_login_only_without_auth_never_falls_back_anonymously() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let dir = tempfile::tempdir().unwrap();
+        let rp = RustyPipe::builder()
+            .storage_dir(dir.path())
+            .no_botguard()
+            .build()
+            .unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let err = rt.block_on(rustypipe_player(&rp, "dQw4w9WgXcQ", true)).unwrap_err();
+        assert!(
+            matches!(err, rustypipe::error::Error::Auth(rustypipe::error::AuthError::NoLogin)),
+            "expected AuthError::NoLogin, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn fallback_error_preserves_definitive_playability_errors() {
+        assert_eq!(
+            fallback_error(&StreamError::Unavailable, StreamError::Http { status: 403 }),
+            StreamError::Unavailable
+        );
+        assert_eq!(
+            fallback_error(&StreamError::AgeRestricted, StreamError::Http { status: 403 }),
+            StreamError::AgeRestricted
+        );
+        assert_eq!(
+            fallback_error(&StreamError::RegionBlocked, StreamError::Http { status: 403 }),
+            StreamError::RegionBlocked
+        );
+        assert_eq!(
+            fallback_error(&StreamError::Http { status: 403 }, StreamError::Http { status: 403 }),
+            StreamError::Http { status: 403 }
+        );
+        assert_eq!(
+            fallback_error(&StreamError::Network("reset".into()), StreamError::Http { status: 403 }),
+            StreamError::Http { status: 403 }
+        );
     }
 }

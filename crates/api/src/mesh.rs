@@ -1,13 +1,14 @@
 //! Mesh status, pinning, guest-scope control, playback speed/pitch (`track_fx`),
 //! stored lyrics phrase search, and multi-source clue identification routes.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
 use axum::Extension;
 use axum::body::Bytes;
 use axum::extract::{RawQuery, State};
+use axum::http::StatusCode;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use utoipa::ToSchema;
@@ -17,8 +18,8 @@ use nikgob_core::settings::KeepMasters;
 use nikgob_core::streaming::StreamTrack;
 use nikgob_library::Library;
 use nikgob_view::{
-    Command, FAVORITES_CAP_DEFAULT, LIKED_PLAYLIST, MeshNodeView, MeshPins, MeshProfile, MeshScope, MeshView,
-    PrefPatch, SPEED_MAX, SPEED_MIN, SpeedVariant,
+    ApiActor, ApiPreset, Command, FAVORITES_CAP_DEFAULT, LIKED_PLAYLIST, MeshNodeView, MeshPins,
+    MeshProfile, MeshScope, MeshView, PrefPatch, SPEED_MAX, SPEED_MIN, SpeedVariant,
 };
 
 use crate::Shared;
@@ -34,6 +35,8 @@ use crate::state::PlayerState;
 const IDENTIFY_WAIT: Duration = Duration::from_secs(12);
 /// Maximum pinned playlists applied without interactive confirmation.
 pub const PIN_PLAYLISTS_LIMIT: usize = 5;
+/// Maximum playlist IDs accepted per array in a single `POST /v1/mesh/pins` request.
+pub const MAX_PIN_PLAYLISTS_INPUT: usize = 100;
 /// Fallback byte estimate per track without a known local file size (5 MB).
 const EST_TRACK_BYTES: u64 = 5 * 1024 * 1024;
 
@@ -650,14 +653,24 @@ fn estimate_pins(lib: &Library, pins: &MeshPins) -> Result<(usize, u64, Vec<Valu
         }
         playlist_summaries.push(json!({"id": pid.to_string(), "name": pl.name, "tracks": count}));
     }
+    let mut sizes: HashMap<TrackId, (i32, u64)> = HashMap::new();
+    for f in lib.replica_held_files().map_err(db)? {
+        if f.size == 0 || !track_ids.contains(&f.track_id) {
+            continue;
+        }
+        sizes
+            .entry(f.track_id)
+            .and_modify(|(q, s)| {
+                if f.quality_score > *q || (f.quality_score == *q && f.size > *s) {
+                    *q = f.quality_score;
+                    *s = f.size;
+                }
+            })
+            .or_insert((f.quality_score, f.size));
+    }
     let mut bytes = 0u64;
     for tid in &track_ids {
-        let sz = lib
-            .active_source(*tid)
-            .ok()
-            .flatten()
-            .and_then(|s| s.size_bytes)
-            .unwrap_or(EST_TRACK_BYTES);
+        let sz = sizes.get(tid).map_or(EST_TRACK_BYTES, |(_, s)| *s);
         bytes = bytes.saturating_add(sz);
     }
     Ok((track_ids.len(), bytes, playlist_summaries))
@@ -694,6 +707,14 @@ pub async fn set_pins(
         return Err(ApiError::bad_request(
             "Give at least one of liked, playlist_ids, add_playlist_ids, or remove_playlist_ids",
         ));
+    }
+    if b.playlist_ids.as_ref().is_some_and(|v| v.len() > MAX_PIN_PLAYLISTS_INPUT)
+        || b.add_playlist_ids.len() > MAX_PIN_PLAYLISTS_INPUT
+        || b.remove_playlist_ids.len() > MAX_PIN_PLAYLISTS_INPUT
+    {
+        return Err(ApiError::bad_request(format!(
+            "No more than {MAX_PIN_PLAYLISTS_INPUT} playlist_ids per request"
+        )));
     }
     let node = {
         let st = sh.rt.state();
@@ -849,12 +870,28 @@ pub async fn set_scope(
     Extension(caller): Extension<Caller>,
     bytes: Bytes,
 ) -> Result<Json<MeshScopeAnswer>, ApiError> {
+    if caller.actor != ApiActor::Owner || caller.preset != ApiPreset::Full {
+        return Err(ApiError::of(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "Changing device scope requires an owner with full access",
+        ));
+    }
     let b: MeshScopeBody = body(&bytes)?;
     let guest = b.guest.ok_or_else(|| ApiError::bad_request("guest (boolean) is required"))?;
-    let node = {
+    let (node, self_demote_holder) = {
         let st = sh.rt.state();
-        resolve_mesh_node(b.target.as_deref().unwrap_or("this"), &st.mesh)?
+        let node = resolve_mesh_node(b.target.as_deref().unwrap_or("this"), &st.mesh)?;
+        let self_demote_holder = guest && node.id == st.mesh.this.id && st.mesh.ring_holder;
+        (node, self_demote_holder)
     };
+    if self_demote_holder {
+        return Err(ApiError::of(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "Cannot demote the local ring holder to guest via API",
+        ));
+    }
     let scope = if guest { MeshScope::Guest } else { MeshScope::Owner };
     sh.run_by(
         Some(caller.actor),
@@ -1010,9 +1047,9 @@ pub async fn set_speed(
 mod tests {
     use super::*;
     use axum::body::Body;
-    use axum::http::{Request, StatusCode};
+    use axum::http::Request;
     use nikgob_core::model::{ArtistCredit, Codec, Source, SourceKind, Track};
-    use nikgob_view::{ApiActor, ApiPreset, MeshKind, MeshSnapshot, MeshSnapshotNode};
+    use nikgob_view::{MeshKind, MeshSnapshot, MeshSnapshotNode};
 
     fn owner_caller() -> Caller {
         Caller {
@@ -1177,18 +1214,37 @@ mod tests {
         assert_eq!(st, StatusCode::OK, "{done}");
         assert_eq!(done["status"], "done");
 
-        // 5. Mesh guest scope toggle: Guest caller blocked, Owner caller succeeds
-        let guest_caller = Caller {
-            token_id: "tok_guest".into(),
-            name: "Guest".into(),
-            preset: ApiPreset::Full,
-            actor: ApiActor::Guest,
-        };
-        let scope_req = Request::put("/v1/mesh/scope")
+        // 4b. Mesh pins rejects oversized playlist_ids arrays.
+        let too_many: Vec<String> = (0..=MAX_PIN_PLAYLISTS_INPUT).map(|_| pids[0].clone()).collect();
+        let (st, _) = read_json(
+            local
+                .call(owner_caller(), pin_req(json!({"node_id": format!("node:{node_id}"), "playlist_ids": too_many})))
+                .await,
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+
+        // 5. Mesh guest scope toggle: Guest, Agent, Assistant, and non-Full callers blocked;
+        //    ring-holder self-demotion blocked; Owner+Full on remote node succeeds.
+        for blocked in [
+            Caller { token_id: "tok_guest".into(), name: "Guest".into(), preset: ApiPreset::Full, actor: ApiActor::Guest },
+            Caller { token_id: "tok_agent".into(), name: "MCP".into(), preset: ApiPreset::Full, actor: ApiActor::Agent },
+            Caller { token_id: "tok_assist".into(), name: "Voice".into(), preset: ApiPreset::Full, actor: ApiActor::Assistant },
+            Caller { token_id: "tok_ctrl".into(), name: "Ctrl".into(), preset: ApiPreset::Control, actor: ApiActor::Owner },
+        ] {
+            let scope_req = Request::put("/v1/mesh/scope")
+                .header("content-type", "application/json")
+                .body(Body::from(json!({"target": format!("node:{node_id}"), "guest": true}).to_string()))
+                .unwrap();
+            let (st, _) = read_json(local.call(blocked, scope_req).await).await;
+            assert_eq!(st, StatusCode::FORBIDDEN);
+        }
+
+        let self_demote = Request::put("/v1/mesh/scope")
             .header("content-type", "application/json")
-            .body(Body::from(json!({"target": format!("node:{node_id}"), "guest": true}).to_string()))
+            .body(Body::from(json!({"target": "this", "guest": true}).to_string()))
             .unwrap();
-        let (st, _) = read_json(local.call(guest_caller, scope_req).await).await;
+        let (st, _) = read_json(local.call(owner_caller(), self_demote).await).await;
         assert_eq!(st, StatusCode::FORBIDDEN);
 
         let scope_req = Request::put("/v1/mesh/scope")

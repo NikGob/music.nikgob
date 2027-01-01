@@ -237,6 +237,8 @@ const MAX_WAV_STREAMS: usize = 4;
 /// Rate limit for `/install/{file}` requests (`SEC-23`).
 const INSTALL_PER_S: f64 = 2.0;
 const INSTALL_BURST: f64 = 10.0;
+/// Idle TTL for cached album cover resolver & periodic cache pruning.
+const COVER_RESOLVER_TTL: Duration = Duration::from_secs(5 * 60);
 
 /// What the routes share, across restarts of the server.
 pub(crate) struct Shared {
@@ -247,11 +249,17 @@ pub(crate) struct Shared {
     pub tokens: auth::Tokens,
     pub limiter: auth::Limiter,
     pub uses: auth::Uses,
-    pub sse_clients: AtomicUsize,
+    /// Concurrent external HTTP SSE streams counted per `token_id`.
+    pub sse_external: parking_lot::Mutex<std::collections::HashMap<String, usize>>,
+    /// Concurrent in-process paired mesh/connect SSE streams (isolated from external quota).
+    pub sse_paired_clients: AtomicUsize,
     /// Bounded concurrency slots for `?compat=wav` streaming transcodes.
     pub wav_streams: Arc<tokio::sync::Semaphore>,
     /// Per-IP rate limiter for `/install/{file}` downloads.
     pub install_limiter: auth::Limiter,
+    /// Cached album-cover resolver shared across `GET /v1/media/albums/{id}/cover`
+    /// requests so each request avoids rebuilding 11 full-table SQLite caches.
+    cover_resolver: parking_lot::Mutex<Option<(std::path::PathBuf, u64, std::time::Instant, nikgob_runtime::Resolver)>>,
     /// The last acknowledgement sent; held while a request is sent, so the
     /// loop gets the requests in the order of their acknowledgements.
     sent: parking_lot::Mutex<u64>,
@@ -271,6 +279,12 @@ pub(crate) struct Shared {
     pub pairs: pair::Store,
     /// Whether interactive localhost MCP pairing (`POST /v1/mcp/pair`) is supported.
     pub interactive_pairing: bool,
+    /// Optional explicit cache directory override (tests); runtime's
+    /// authoritative `cache_dir` is used when `None`.
+    pub cache_dir: Option<std::path::PathBuf>,
+    /// Optional explicit stems directory override (tests); runtime's
+    /// authoritative `stems_dir` (`<cache_dir>/stems`) is used when `None`.
+    pub stems_dir: Option<std::path::PathBuf>,
 }
 
 impl Shared {
@@ -288,9 +302,11 @@ impl Shared {
             tokens: auth::Tokens::default(),
             limiter: auth::Limiter::default(),
             uses: auth::Uses::default(),
-            sse_clients: AtomicUsize::new(0),
+            sse_external: parking_lot::Mutex::new(std::collections::HashMap::new()),
+            sse_paired_clients: AtomicUsize::new(0),
             wav_streams: Arc::new(tokio::sync::Semaphore::new(MAX_WAV_STREAMS)),
             install_limiter: auth::Limiter::new(INSTALL_PER_S, INSTALL_BURST),
+            cover_resolver: parking_lot::Mutex::new(None),
             sent: parking_lot::Mutex::new(0),
             confirms: confirm::Store::default(),
             approvals: confirm::ApprovalStore::default(),
@@ -299,7 +315,34 @@ impl Shared {
             seen: parking_lot::Mutex::new(discover::Seen::default()),
             pairs: pair::Store::default(),
             interactive_pairing: options.interactive_pairing,
+            cache_dir: None,
+            stems_dir: None,
         }
+    }
+
+    /// Fallback cache directory when the runtime has not registered one yet.
+    pub(crate) fn fallback_cache_dir(&self) -> std::path::PathBuf {
+        self.rt
+            .state()
+            .prefs
+            .library_dir
+            .join(".musiclib")
+            .join("cache")
+    }
+
+    /// Authoritative cache directory for private API temporary files (such as
+    /// `stems-upload/`), preferring explicit override then `RuntimeHandle::cache_dir`.
+    pub(crate) fn resolved_cache_dir(&self) -> Option<std::path::PathBuf> {
+        self.cache_dir.clone().or_else(|| self.rt.cache_dir())
+    }
+
+    /// Authoritative stems cache directory, preferring explicit override then
+    /// `RuntimeHandle::stems_dir`.
+    pub(crate) fn resolved_stems_dir(&self) -> Option<std::path::PathBuf> {
+        self.stems_dir
+            .clone()
+            .or_else(|| self.rt.stems_dir())
+            .or_else(|| self.cache_dir.as_ref().map(|d| d.join("stems")))
     }
 
     /// Sends `commands` as one request with an acknowledgement of its own
@@ -401,6 +444,45 @@ impl Shared {
         if st.no_audio && st.target.is_none() { Err(error::ApiError::no_audio()) } else { Ok(()) }
     }
 
+    /// Resolves a release cover through a shared, TTL-bounded `Resolver` so
+    /// burst cover fetches reuse warm lookup maps instead of rescanning SQLite.
+    pub(crate) fn resolve_release_cover(&self, id: nikgob_core::model::ReleaseId) -> Option<nikgob_view::Cover> {
+        let (root, cover_files) = {
+            let st = self.rt.state();
+            (st.prefs.library_dir.clone(), st.cover_files)
+        };
+        let now = std::time::Instant::now();
+        let mut guard = self.cover_resolver.lock();
+        let refresh = match guard.as_ref() {
+            Some((r, cover_gen, at, _)) => {
+                r != &root || *cover_gen != cover_files || now.saturating_duration_since(*at) >= COVER_RESOLVER_TTL
+            }
+            None => true,
+        };
+        if refresh {
+            *guard = Some((root.clone(), cover_files, now, nikgob_runtime::Resolver::new(self.lib.clone(), root)));
+        }
+        let (_, _, at, resolver) = guard.as_mut().expect("cover resolver initialized");
+        *at = now;
+        resolver.release_cover(id)
+    }
+
+    /// Reclaims idle/expired API caches so headless hosts stay compact when idle.
+    pub(crate) fn prune_idle_caches(&self) {
+        self.sound.prune_if_expired();
+        let now = std::time::Instant::now();
+        {
+            let mut guard = self.cover_resolver.lock();
+            if guard.as_ref().is_some_and(|(_, _, at, _)| now.saturating_duration_since(*at) >= COVER_RESOLVER_TTL) {
+                *guard = None;
+            }
+        }
+        self.limiter.prune_idle(now);
+        self.lookups.prune_idle(now);
+        self.install_limiter.prune_idle(now);
+        self.uses.prune_idle(now);
+    }
+
     /// The state now.
     pub fn snapshot(&self) -> state::PlayerState {
         let st = self.rt.state();
@@ -418,10 +500,10 @@ async fn not_found() -> error::ApiError {
 }
 
 /// Returns true for origins allowed to call the local LAN API directly
-/// (loopback and private RFC-1918 / ULA LAN origins; opaque `"null"` origins
-/// Only allow loopback and LAN origins (e.g. LG webOS / Quest / local web clients);
-/// public websites, malformed authorities, paths/userinfo, and `Origin: null`
-/// are rejected so sandboxed iframes on public websites cannot access LAN APIs.
+/// (loopback and private RFC-1918 / ULA / Tailscale / `.local` LAN origins,
+/// e.g. LG webOS / Quest / local web clients). Public websites, malformed
+/// authorities, paths/userinfo, and opaque `Origin: null` are always rejected
+/// so sandboxed iframes on public websites cannot access LAN APIs.
 fn allowed_lan_origin(origin: &str) -> bool {
     let Some(rest) = origin.strip_prefix("http://").or_else(|| origin.strip_prefix("https://")) else {
         return false;
@@ -438,22 +520,34 @@ fn allowed_lan_origin(origin: &str) -> bool {
     allowed_api_host(rest, "")
 }
 
+/// Unauthenticated routes (`/openapi.json`, `/docs`, `/install/*`) that must
+/// never receive cross-origin CORS allow headers (including `Origin: null`).
+fn is_unauthenticated_non_cors_path(path: &str) -> bool {
+    is_docs_path(path) || path == "/install" || path.starts_with("/install/")
+}
+
 /// Handles CORS preflight and LAN origin headers so packaged TV clients (e.g. LG webOS)
 /// can stream directly from the player without a separate proxy, while keeping
-/// public websites blocked from calling localhost/LAN endpoints.
+/// public websites blocked from calling localhost/LAN endpoints and never
+/// emitting CORS allow headers on unauthenticated docs/install routes.
 async fn lan_cors(
     req: axum::http::Request<axum::body::Body>,
     next: axum::middleware::Next,
 ) -> axum::response::Response {
     use axum::http::{HeaderValue, Method, StatusCode, header};
 
-    let origin = req
-        .headers()
-        .get(header::ORIGIN)
-        .and_then(|v| v.to_str().ok())
-        .filter(|o| allowed_lan_origin(o))
-        .and_then(|o| HeaderValue::from_str(o).ok());
-    let is_media = req.uri().path().starts_with("/v1/media/");
+    let path = req.uri().path();
+    let allow_cors = !is_unauthenticated_non_cors_path(path);
+    let origin = if allow_cors {
+        req.headers()
+            .get(header::ORIGIN)
+            .and_then(|v| v.to_str().ok())
+            .filter(|o| allowed_lan_origin(o))
+            .and_then(|o| HeaderValue::from_str(o).ok())
+    } else {
+        None
+    };
+    let is_media = path.starts_with("/v1/media/");
 
     if req.method() == Method::OPTIONS {
         let mut res = axum::response::Response::new(axum::body::Body::empty());
@@ -901,6 +995,8 @@ async fn supervise(sh: Arc<Shared>, mut stop: oneshot::Receiver<()>) {
     // The address that could not be had, and when to try it again (a fixed
     // time: other wakes do not put it off).
     let mut failed: Option<(String, tokio::time::Instant)> = None;
+    let mut prune_tick = tokio::time::interval_at(tokio::time::Instant::now() + COVER_RESOLVER_TTL, COVER_RESOLVER_TTL);
+    prune_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let report = |reported: &mut Option<(Option<String>, Option<String>)>, listening: Option<String>, error: Option<String>| {
         let now = (listening, error);
         if reported.as_ref() != Some(&now) {
@@ -955,6 +1051,9 @@ async fn supervise(sh: Arc<Shared>, mut stop: oneshot::Receiver<()>) {
                 }
             }
             () = tokio::time::sleep_until(failed.as_ref().map_or_else(tokio::time::Instant::now, |(_, at)| *at)), if failed.is_some() => {}
+            _ = prune_tick.tick() => {
+                sh.prune_idle_caches();
+            }
         }
     }
     if let Some(s) = running.take() {
@@ -1155,6 +1254,27 @@ mod tests {
         assert!(allowed_lan_origin("http://[fe80::1]:8080"));
         assert!(allowed_lan_origin("http://[::ffff:192.168.1.5]:8080"));
         assert!(allowed_lan_origin("http://raspberrypi.local:8080"));
+
+        // Unauthenticated routes (`/openapi.json`, `/docs`, `/install/*`) must
+        // never reflect `Access-Control-Allow-Origin` for `Origin: null` or LAN origins.
+        for uri in ["/openapi.json", "/docs", "/install/nikgobd.sh"] {
+            for origin in ["null", "http://192.168.1.42:8080", "http://127.0.0.1:8080"] {
+                for method in [Method::GET, Method::OPTIONS] {
+                    let req = Request::builder()
+                        .method(method)
+                        .uri(uri)
+                        .header(header::HOST, "127.0.0.1:47210")
+                        .header(header::ORIGIN, origin)
+                        .body(Body::empty())
+                        .unwrap();
+                    let res = tower::ServiceExt::oneshot(local.router.clone(), req).await.unwrap();
+                    assert!(
+                        res.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN).is_none(),
+                        "{uri} must never emit ACAO for Origin={origin}"
+                    );
+                }
+            }
+        }
 
         // Media endpoint response carries `Cache-Control: private, no-store` even on LAN origin.
         let req = Request::builder()

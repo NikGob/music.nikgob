@@ -197,46 +197,68 @@ fn atomic_with(
     result
 }
 
+const EVENTS_EDITED_KEY: &str = "events.edited";
+
+/// Marks that existing rows in `event` were rewritten in place (e.g. track
+/// merge), forcing the next [`Library::export_userdata`] pass to rewrite
+/// `events.jsonl` instead of skipping or appending.
+pub(crate) fn bump_events_edited(tx: &Connection) -> Result<()> {
+    let cur = meta_get(tx, EVENTS_EDITED_KEY)?
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(0);
+    meta_set(tx, EVENTS_EDITED_KEY, &(cur.saturating_add(1)).to_string())
+}
+
+fn events_edited_rev(c: &Connection) -> Result<u64> {
+    Ok(meta_get(c, EVENTS_EDITED_KEY)?
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(0))
+}
+
 fn events_marker_key(dir: &Path) -> String {
     format!("events_export_count:{}", dir.display())
 }
 
 /// Where the last export of `events.jsonl` ended: how many events it held,
-/// the last one written (by `ts, id`) and the file's length then.
+/// the last one written (by `ts, id`), the file's length then, and the
+/// in-place edit revision counter.
 struct EventsMark {
     count: u64,
     last: (i64, String),
     len: u64,
+    edited: u64,
 }
 
 impl EventsMark {
     fn parse(s: &str) -> Option<Self> {
-        let mut it = s.splitn(4, '|');
+        let mut it = s.splitn(5, '|');
         let count = it.next()?.parse().ok()?;
         let ts = it.next()?.parse().ok()?;
         let id = it.next()?.to_owned();
         let len = it.next()?.parse().ok()?;
-        Some(Self { count, last: (ts, id), len })
+        let edited = it.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+        Some(Self { count, last: (ts, id), len, edited })
     }
 
     fn encode(&self) -> String {
-        format!("{}|{}|{}|{}", self.count, self.last.0, self.last.1, self.len)
+        format!("{}|{}|{}|{}|{}", self.count, self.last.0, self.last.1, self.len, self.edited)
     }
 }
 
 /// `events.jsonl` brought up to date with the database: left alone when the
 /// last export holds every event, the newer events appended when only newer
 /// ones came (the usual case: plays since the last export), else written
-/// anew (events older than the last one written, removed ones, a file
-/// changed by someone else). The new mark, when the file changed.
+/// anew (events older than the last one written, removed ones, in-place
+/// updates, or a file changed by someone else). The new mark, when the file changed.
 fn export_events(
     c: &Connection,
     path: &Path,
     mark: Option<EventsMark>,
     count: u64,
+    edited: u64,
 ) -> Result<Option<EventsMark>> {
     let len = fs::metadata(path).ok().map(|m| m.len());
-    if let Some(m) = mark.filter(|m| len == Some(m.len) && m.count <= count) {
+    if let Some(m) = mark.filter(|m| len == Some(m.len) && m.count <= count && m.edited == edited) {
         if m.count == count {
             return Ok(None);
         }
@@ -247,7 +269,7 @@ fn export_events(
             f.write_all(&newer)?;
             f.sync_all()?;
             let last = last.unwrap_or(m.last);
-            return Ok(Some(EventsMark { count, last, len: m.len + newer.len() as u64 }));
+            return Ok(Some(EventsMark { count, last, len: m.len + newer.len() as u64, edited }));
         }
     }
     let mut last = None;
@@ -256,7 +278,7 @@ fn export_events(
         Ok(())
     })?;
     let len = fs::metadata(path)?.len();
-    Ok(Some(EventsMark { count, last: last.unwrap_or((i64::MIN, String::new())), len }))
+    Ok(Some(EventsMark { count, last: last.unwrap_or((i64::MIN, String::new())), len, edited }))
 }
 
 impl Library {
@@ -284,8 +306,9 @@ impl Library {
             let fingerprint = fingerprint_in(c)?;
             let event_count: u64 =
                 c.query_row("SELECT COUNT(*) FROM event", [], |r| r.get::<_, i64>(0))? as u64;
+            let edited = events_edited_rev(c)?;
             let mark = meta_get(c, &marker_key)?.as_deref().and_then(EventsMark::parse);
-            let mark = export_events(c, &events_path, mark, event_count)?;
+            let mark = export_events(c, &events_path, mark, event_count, edited)?;
             Ok((playlists, likes, streams, feedback, saved, recordings, choices, fingerprint, mark, event_count))
         })?;
 

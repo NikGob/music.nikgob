@@ -1031,6 +1031,7 @@ impl Md3eUi {
             || self.pages.has_modal_overlay(ctx)
             || karaoke_ui::is_popover_open(ctx)
             || state.find_song.is_some()
+            || state.tag_editor.track.is_some()
             || lyrics_ui::takes_keys(ctx)
             || self.search_preview_open
             || self.chrome.has_popover();
@@ -1174,7 +1175,10 @@ impl Md3eUi {
             if self.chrome.visualizer && i.consume_key(Modifiers::NONE, Key::Escape) {
                 self.chrome.visualizer = false;
             }
-            if i.consume_key(Modifiers::COMMAND, Key::K) || i.consume_key(Modifiers::COMMAND, Key::F) {
+            if !now_playing_open
+                && !self.chrome.visualizer
+                && (i.consume_key(Modifiers::COMMAND, Key::K) || i.consume_key(Modifiers::COMMAND, Key::F))
+            {
                 focus_search = true;
             }
             // Ctrl+Q: the queue, on Now Playing.

@@ -8,7 +8,8 @@ import {
 	computeDedupKey,
 	getPublicOrigin,
 	normalizeUrlForDedup,
-	repairCardSeedIfNeeded
+	repairCardSeedIfNeeded,
+	resetSeedRepairThrottle
 } from '../dist/cards.js';
 import { BASELINE_SEED_ARGB } from '../dist/theme.js';
 
@@ -228,5 +229,66 @@ describe('repairCardSeedIfNeeded', () => {
 	it('leaves cards that already have a colour seed untouched', async () => {
 		const input = card({ cover_url: 'https://cdn.example.com/cover.jpg', seed_argb: 0xff1db954 });
 		assert.equal(await repairCardSeedIfNeeded(input), input);
+	});
+
+	it('deduplicates concurrent in-flight seed repairs for the same card id', async () => {
+		resetSeedRepairThrottle();
+		const input = card({ id: 'dedup001', cover_url: 'https://i.scdn.co/image/cover.jpg', seed_argb: BASELINE_SEED_ARGB });
+		let extractCalls = 0;
+		let enrichCalls = 0;
+		let release;
+		const gate = new Promise((resolve) => {
+			release = resolve;
+		});
+		const deps = {
+			extractSeedFromCoverUrl: async () => {
+				extractCalls++;
+				await gate;
+				return 0xff1db954;
+			},
+			enrichCardAtomic: async (_id, patch) => {
+				enrichCalls++;
+				return { ...input, seed_argb: patch.seedArgbIfBaseline };
+			}
+		};
+
+		const pending = Array.from({ length: 5 }, () => repairCardSeedIfNeeded(input, deps));
+		release();
+		const results = await Promise.all(pending);
+
+		assert.equal(extractCalls, 1);
+		assert.equal(enrichCalls, 1);
+		for (const res of results) {
+			assert.equal(res.seed_argb, 0xff1db954);
+		}
+	});
+
+	it('enforces a failure cooldown before retrying failed seed repairs', async () => {
+		resetSeedRepairThrottle();
+		const input = card({ id: 'fail0001', cover_url: 'https://i.scdn.co/image/broken.jpg', seed_argb: BASELINE_SEED_ARGB });
+		let extractCalls = 0;
+		let failMode = true;
+		const deps = {
+			extractSeedFromCoverUrl: async () => {
+				extractCalls++;
+				return failMode ? BASELINE_SEED_ARGB : 0xff22aa55;
+			},
+			enrichCardAtomic: async (_id, patch) => ({ ...input, seed_argb: patch.seedArgbIfBaseline })
+		};
+
+		const t0 = 1_700_000_000_000;
+		assert.equal((await repairCardSeedIfNeeded(input, deps, t0)).seed_argb, BASELINE_SEED_ARGB);
+		assert.equal(extractCalls, 1);
+
+		// Repeated calls within 15-minute cooldown must not re-fetch.
+		assert.equal((await repairCardSeedIfNeeded(input, deps, t0 + 60_000)).seed_argb, BASELINE_SEED_ARGB);
+		assert.equal((await repairCardSeedIfNeeded(input, deps, t0 + 14 * 60_000)).seed_argb, BASELINE_SEED_ARGB);
+		assert.equal(extractCalls, 1);
+
+		// Once cooldown elapses, repair retries and succeeds.
+		failMode = false;
+		const repaired = await repairCardSeedIfNeeded(input, deps, t0 + 15 * 60_000 + 1);
+		assert.equal(repaired.seed_argb, 0xff22aa55);
+		assert.equal(extractCalls, 2);
 	});
 });

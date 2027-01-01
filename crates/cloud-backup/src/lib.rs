@@ -166,7 +166,7 @@ impl Source {
     }
 }
 
-fn validate_hash(hash: &str) -> Result<()> {
+pub fn validate_hash(hash: &str) -> Result<()> {
     if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f')) {
         return Err(CloudError::Invalid("expected a lowercase BLAKE3 hash"));
     }

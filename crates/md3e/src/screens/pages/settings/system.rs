@@ -16,7 +16,8 @@ use crate::{
 };
 
 pub(super) fn show(ui: &mut Ui, state: &ViewState, p: &mut Prefs, pages: &mut PageState, out: &mut Vec<Command>) {
-    let st = i18n::settings_tabs();
+    let loc = rows::current_locale(ui.ctx());
+    let st = i18n::settings_tabs_in(loc);
     group(ui, st.g_you);
     user_name(ui, p, pages, out);
 
@@ -63,8 +64,9 @@ pub(super) fn show(ui: &mut Ui, state: &ViewState, p: &mut Prefs, pages: &mut Pa
 
 /// «Обновления»: current version, live download progress %, and GitHub Releases check/install.
 fn updates_group(ui: &mut Ui, state: &ViewState, out: &mut Vec<Command>) {
-    group(ui, i18n::settings().g_updates);
-    let u = i18n::update();
+    let loc = rows::current_locale(ui.ctx());
+    group(ui, i18n::settings_in(loc).g_updates);
+    let u = i18n::update_in(loc);
     let up = &state.update;
     let ver = format!("v{}", up.current_version);
     let (note_text, is_error) = match &up.status {
@@ -382,7 +384,8 @@ fn edit_log_key(
 
 /// «Сеть и трафик»: Data saver and granular background network toggles.
 fn traffic_group(ui: &mut Ui, p: &mut Prefs) {
-    group(ui, i18n::settings().g_network_traffic);
+    let loc = rows::current_locale(ui.ctx());
+    group(ui, i18n::settings_in(loc).g_network_traffic);
     switch(ui, Id::LowBandwidth, &mut p.low_bandwidth);
     let saver = p.low_bandwidth;
     child(ui, saver, |ui| {
@@ -407,13 +410,14 @@ fn autostart_release_only() -> bool {
 
 /// «Как к тебе обращаться»: kept when the field is left or Enter pressed.
 fn user_name(ui: &mut Ui, p: &Prefs, pages: &mut PageState, out: &mut Vec<Command>) {
+    let loc = rows::current_locale(ui.ctx());
     if !pages.name_synced {
         pages.name_draft = p.user_name.clone();
         pages.name_synced = true;
     }
     block(ui, Id::UserName, |ui| {
-        let field = TextField::new(&mut pages.name_draft, Id::UserName.label())
-            .placeholder(i18n::settings_tabs().name_hint)
+        let field = TextField::new(&mut pages.name_draft, Id::UserName.label_in(loc))
+            .placeholder(i18n::settings_tabs_in(loc).name_hint)
             .leading_icon(Icon::Person)
             .width((ui.available_width() - super::super::settings_help::BTN - 8.0).clamp(1.0, 480.0))
             .id_salt("set-user-name")
@@ -430,7 +434,8 @@ fn user_name(ui: &mut Ui, p: &Prefs, pages: &mut PageState, out: &mut Vec<Comman
 /// streams, the voice models' heavy work. Background work shows how far it
 /// is as a bar under its switch, without words.
 fn load(ui: &mut Ui, state: &ViewState, p: &mut Prefs) {
-    group(ui, i18n::settings_tabs().g_load);
+    let loc = rows::current_locale(ui.ctx());
+    group(ui, i18n::settings_tabs_in(loc).g_load);
     // Тихо · Обычно · Быстро · Свои: while one is under the pointer the rows
     // show what it would give.
     let mut preview = preset::row(ui, nikgob_view::presets::Area::Load, p);
@@ -452,7 +457,7 @@ fn load(ui: &mut Ui, state: &ViewState, p: &mut Prefs) {
     let streams = (p.stream_analysis && youtube && a.streams_total > 0 && a.streams_done < a.streams_total)
         .then(|| a.streams_done as f32 / a.streams_total as f32);
     // It takes the streams' sound from YouTube Music.
-    let blocked = (p.stream_analysis && !youtube).then_some(Note::Blocker(i18n::settings_tabs().need_youtube));
+    let blocked = (p.stream_analysis && !youtube).then_some(Note::Blocker(i18n::settings_tabs_in(loc).need_youtube));
     rows::switch_with_progress(ui, Id::StreamAnalysis, &mut p.stream_analysis, streams, blocked);
     switch(ui, Id::LyricsSeparate, &mut p.lyrics_separate);
     switch(ui, Id::LyricsDeep, &mut p.lyrics_deep);
@@ -473,11 +478,12 @@ pub(super) fn masters_dir(p: &Prefs) -> std::path::PathBuf {
 /// «Библиотека»: the folders (the path is the row's value) with «Открыть»,
 /// the FLAC archive's move, the Trash, the export.
 fn library(ui: &mut Ui, p: &mut Prefs, out: &mut Vec<Command>) {
-    let st = i18n::settings_tabs();
-    group(ui, i18n::nav().library);
+    let loc = rows::current_locale(ui.ctx());
+    let st = i18n::settings_tabs_in(loc);
+    group(ui, i18n::nav_in(loc).library);
     let library = p.library_dir.display().to_string();
     row_note(ui, Id::LibraryDir, Some(Note::Value(&library)), |ui| {
-        if ui.add(Button::new(i18n::common().open).style(Style::Outlined).id_salt("open-lib")).clicked() {
+        if ui.add(Button::new(i18n::common_in(loc).open).style(Style::Outlined).id_salt("open-lib")).clicked() {
             let _ = rows::open_folder(&p.library_dir);
         }
     });
@@ -488,13 +494,13 @@ fn library(ui: &mut Ui, p: &mut Prefs, out: &mut Vec<Command>) {
         if ui.add(Button::new(st.move_btn).style(Style::Tonal).id_salt("move-masters")).clicked() {
             super::super::dialogs::folder(|d| d.set_title(st.masters_dir_title), Command::MoveMastersDir, out);
         }
-        if ui.add(Button::new(i18n::common().open).style(Style::Outlined).id_salt("open-masters")).clicked() {
+        if ui.add(Button::new(i18n::common_in(loc).open).style(Style::Outlined).id_salt("open-masters")).clicked() {
             let _ = rows::open_folder(&masters_dir);
         }
     });
     let inbox = p.inbox_dir.display().to_string();
     row_note(ui, Id::Inbox, Some(Note::Value(&inbox)), |ui| {
-        if ui.add(Button::new(i18n::common().open).style(Style::Outlined).id_salt("open-inbox")).clicked() {
+        if ui.add(Button::new(i18n::common_in(loc).open).style(Style::Outlined).id_salt("open-inbox")).clicked() {
             let _ = rows::open_folder(&p.inbox_dir);
         }
     });

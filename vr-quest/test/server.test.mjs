@@ -15,12 +15,18 @@ test('LAN server isolates private files and relays authenticated JSON, SSE and r
   const requests=[]
   const host=http.createServer((req,res)=>{
     requests.push({url:req.url,headers:req.headers,method:req.method})
-    if (req.url.startsWith('/v1/media/')) {
+    if (req.url.startsWith('/v1/media/albums/')) {
+      res.writeHead(307,{'Location':'https://cdn.example.invalid/cover.jpg'})
+      res.end()
+    } else if (req.url.startsWith('/v1/media/')) {
       res.writeHead(206,{'Content-Range':'bytes 3-5/6','Content-Type':'audio/mpeg'})
       res.end('def')
     } else if (req.url.startsWith('/v1/events')) {
       res.writeHead(200,{'Content-Type':'text/event-stream'})
       res.write('event: state\ndata: {}\n\n')
+    } else if (req.url === '/v1/state') {
+      res.writeHead(307,{'Location':'https://evil.example.invalid/'})
+      res.end()
     } else {
       req.pipe(res)
     }
@@ -61,5 +67,12 @@ test('LAN server isolates private files and relays authenticated JSON, SSE and r
   assert.match(new TextDecoder().decode((await reader.read()).value),/^event: state/)
   assert.equal(requests[2].url,'/v1/events')
   assert.equal(requests[2].headers.authorization,'Bearer example')
+  const coverRedir=await get('/v1/media/albums/al-1/cover',{redirect:'manual',headers:{Authorization:'Bearer example'}})
+  assert.equal(coverRedir.status,307)
+  assert.equal(coverRedir.headers.get('location'),'https://cdn.example.invalid/cover.jpg')
+  const stateRedir=await get('/v1/state',{redirect:'manual',headers:{Authorization:'Bearer example'}})
+  assert.equal(stateRedir.status,502)
+  const tracksRes=await get('/v1/tracks?offset=0&limit=10',{headers:{Authorization:'Bearer example'}})
+  assert.equal(tracksRes.status,200)
   await reader.cancel()
 })

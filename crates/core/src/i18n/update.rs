@@ -22,6 +22,7 @@ pub struct UpdateStrings {
     pub debug_build_blocked: &'static str,
     pub uac_cancelled: &'static str,
     pub missing_file: &'static str,
+    pub invalid_checksum: &'static str,
     pub swap_spawn_failed: &'static str,
     pub unsupported_platform: &'static str,
     pub nixos_managed: &'static str,
@@ -51,11 +52,12 @@ const RU: UpdateStrings = UpdateStrings {
     debug_build_blocked: "Отладочная сборка не обновляется автоматически",
     uac_cancelled: "Не получены права администратора для замены файла",
     missing_file: "Скачанный файл обновления не найден",
+    invalid_checksum: "Не удалось проверить файл обновления",
     swap_spawn_failed: "Не удалось запустить установщик обновления",
     unsupported_platform: "Автоустановка не поддерживается на этой платформе",
     nixos_managed: "В NixOS обновления устанавливаются через пакет или flake",
     applying_toast: "Применяю обновление…",
-    offline: "Нет подключения к сети",
+    offline: "Нет сети или включён офлайн-режим",
 };
 
 const EN: UpdateStrings = UpdateStrings {
@@ -80,11 +82,12 @@ const EN: UpdateStrings = UpdateStrings {
     debug_build_blocked: "Debug builds cannot self-update automatically",
     uac_cancelled: "Administrator permission was not granted to replace the executable",
     missing_file: "Downloaded update file is missing",
+    invalid_checksum: "Could not verify the update file",
     swap_spawn_failed: "Failed to launch the update installer",
     unsupported_platform: "Automatic self-update is not supported on this platform",
     nixos_managed: "On NixOS, updates are managed through your Nix package or flake",
     applying_toast: "Applying update…",
-    offline: "Offline mode is enabled",
+    offline: "Offline or no network connection",
 };
 
 locale_table!(

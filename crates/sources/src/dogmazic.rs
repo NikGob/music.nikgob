@@ -201,7 +201,7 @@ impl Dogmazic {
             artist: (!row.artist.is_empty()).then(|| row.artist.clone()),
             track_title: Some(row.title.clone()),
             album: row.album.clone(),
-            duration_ms: row.secs.map(|s| s * 1000),
+            duration_ms: row.secs.and_then(|s| s.checked_mul(1000)),
             isrc: None,
             scope: OfferScope::Track,
             format: None,
@@ -256,7 +256,8 @@ impl Dogmazic {
 
     /// A song of the pages into `dest`, named by what its bytes are.
     async fn fetch_page_song(&self, h: &Handle, dest: &Path, progress: &Progress) -> Result<PathBuf, SourceError> {
-        let path = dest.join(format!("{}.{}", h.stem, h.ext));
+        let name = format!("{}.{}", safe_name(&h.stem), crate::http::safe_ext(&h.ext, "flac"));
+        let path = crate::http::safe_child_path(dest, &name)?;
         let (resp, _) = self.send(&self.download_url(&h.web), None, false).await?;
         let r = save(resp, &path, progress).await;
         self.breaker.note(&r);

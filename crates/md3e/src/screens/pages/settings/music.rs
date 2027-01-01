@@ -6,23 +6,24 @@ use nikgob_core::i18n;
 use nikgob_view::presets::Area;
 use nikgob_view::{ListKind, Prefs, RadioKind, RadioNewShare, Route, ViewState};
 
-use super::super::settings_help::SettingId as Id;
+use super::super::settings_help::{self, SettingId as Id};
 use super::preset;
 use super::rows::{self, Note, Num, child, dimmed, group, menu, row, row_note, sub, switch, switch_enabled};
 use super::super::PageState;
-use crate::components::{Button, Size, Style, Switch};
+use crate::components::{Button, Menu, Size, Style, Switch};
 
 pub(super) fn show(ui: &mut Ui, state: &ViewState, p: &mut Prefs, pages: &mut PageState) {
+    let loc = rows::current_locale(ui.ctx());
     sound(ui, state, p);
 
-    group(ui, i18n::common().queue);
+    group(ui, i18n::common_in(loc).queue);
     switch(ui, Id::Autoplay, &mut p.autoplay);
     let autoplay = p.autoplay;
     child(ui, !autoplay, |ui| switch(ui, Id::AutoplayWorld, &mut p.autoplay_continue_world));
     menu(ui, Id::SearchPlay, p);
     menu(ui, Id::RadioNoRepeat, p);
     // How a new list starts, by its kind; radio and autoplay on their own.
-    sub(ui, i18n::settings_tabs().g_shuffle);
+    sub(ui, i18n::settings_tabs_in(loc).g_shuffle);
     for kind in ListKind::ALL {
         menu(ui, Id::ListShuffle(kind), p);
     }
@@ -36,7 +37,8 @@ pub(super) fn show(ui: &mut Ui, state: &ViewState, p: &mut Prefs, pages: &mut Pa
 /// «Звук»: the device, gaps, crossfade, loudness, the equalizer, the speed
 /// of tracks.
 fn sound(ui: &mut Ui, state: &ViewState, p: &mut Prefs) {
-    let st = i18n::settings_tabs();
+    let loc = rows::current_locale(ui.ctx());
+    let st = i18n::settings_tabs_in(loc);
     group(ui, st.g_sound);
     row(ui, Id::OutputDevice, |ui| {
         let default = st.system_default;
@@ -81,11 +83,12 @@ fn sound(ui: &mut Ui, state: &ViewState, p: &mut Prefs) {
 /// «Усиление громкости»: raising past 100% requires explicit confirmation
 /// via a warning dialog; lowering applies immediately.
 fn volume_boost_row(ui: &mut Ui, p: &mut Prefs) {
+    let loc = rows::current_locale(ui.ctx());
     let pending_id = egui::Id::new("set-volume-boost-pending");
     let ctx = ui.ctx().clone();
     let current = p.volume_boost;
     row(ui, Id::VolumeBoost, |ui| {
-        let choices = Id::VolumeBoost.choices();
+        let choices = Id::VolumeBoost.choices_in(loc);
         let chosen = Id::VolumeBoost.chosen(p);
         let cur_label = choices.get(chosen).map_or("", |c| c.label);
         let options: Vec<(String, bool)> = choices
@@ -93,7 +96,11 @@ fn volume_boost_row(ui: &mut Ui, p: &mut Prefs) {
             .enumerate()
             .map(|(i, c)| (c.label.to_owned(), i == chosen))
             .collect();
-        if let Some(n) = rows::dropdown(ui, "set-volume-boost", cur_label, &options) {
+        let pick = rows::dropdown(ui, "set-volume-boost", cur_label, &options);
+        if let Some(rects) = Menu::item_rects(ui.ctx(), ("set-volume-boost", "menu")) {
+            settings_help::report_menu(ui.ctx(), rects);
+        }
+        if let Some(n) = pick {
             let next = nikgob_view::VolumeBoost::ALL[n.min(nikgob_view::VolumeBoost::ALL.len() - 1)];
             if next.percent() > current.percent() && next.percent() > 100 {
                 ctx.data_mut(|d| d.insert_temp(pending_id, next));
@@ -104,8 +111,8 @@ fn volume_boost_row(ui: &mut Ui, p: &mut Prefs) {
         }
     });
     if let Some(target) = ctx.data(|d| d.get_temp::<nikgob_view::VolumeBoost>(pending_id)) {
-        let misc = i18n::settings::settings_misc();
-        let common = i18n::common();
+        let misc = i18n::settings::settings_misc_in(loc);
+        let common = i18n::common_in(loc);
         let mut open = true;
         let res = crate::components::Dialog::new("md3e-volume-boost-confirm", misc.volume_boost_warn_title)
             .icon(crate::Icon::VolumeUp)
@@ -128,7 +135,8 @@ fn volume_boost_row(ui: &mut Ui, p: &mut Prefs) {
 /// the other versions of its songs play with it. All «Подробно»; the
 /// switch of an album's «Другие версии» wins.
 fn albums(ui: &mut Ui, p: &mut Prefs) {
-    group(ui, i18n::settings_tabs().g_album_songs);
+    let loc = rows::current_locale(ui.ctx());
+    group(ui, i18n::settings_tabs_in(loc).g_album_songs);
     menu(ui, Id::AlbumOpens, p);
     switch(ui, Id::AlbumVersions, &mut p.album_other_versions);
 }
@@ -136,7 +144,8 @@ fn albums(ui: &mut Ui, p: &mut Prefs) {
 /// «Рекомендации»: how much new music, from where, how much of it at
 /// random, the unheard, the listeners' graph.
 fn recommendations(ui: &mut Ui, state: &ViewState, p: &mut Prefs) {
-    group(ui, i18n::settings_tabs().g_recs);
+    let loc = rows::current_locale(ui.ctx());
+    group(ui, i18n::settings_tabs_in(loc).g_recs);
     // While a preset is under the pointer the rows show what it would give.
     let mut preview = preset::row(ui, Area::Recs, p);
     let p: &mut Prefs = preview.as_mut().unwrap_or(p);
@@ -179,13 +188,14 @@ fn recommendations(ui: &mut Ui, state: &ViewState, p: &mut Prefs) {
 /// library's) progress under the menu while it goes, an error when the
 /// model could not be had.
 fn sound_model(ui: &mut Ui, state: &ViewState, p: &mut Prefs) {
+    let loc = rows::current_locale(ui.ctx());
     let m = &state.sound_model;
     let mode = p.sound_neural_or(m.ready);
     let progress = match m.downloading {
         Some(pct) => Some(f32::from(pct) / 100.0),
         None => (mode.library() && m.ready && m.total > 0 && m.done < m.total).then(|| m.done as f32 / m.total as f32),
     };
-    let note = (mode.library() && m.failed).then_some(Note::Error(i18n::settings_tabs().model_failed));
+    let note = (mode.library() && m.failed).then_some(Note::Error(i18n::settings_tabs_in(loc).model_failed));
     row_note(ui, Id::SoundNeural, note, |ui| {
         if let Some(f) = progress {
             ui.vertical(|ui| {
@@ -208,13 +218,14 @@ fn sound_model(ui: &mut Ui, state: &ViewState, p: &mut Prefs) {
 /// «Не нравится»: the button, the skips, and the page of the marks (the
 /// speeds of tracks too).
 fn dislikes(ui: &mut Ui, p: &mut Prefs, pages: &mut PageState) {
-    group(ui, i18n::settings_tabs().g_dislikes);
+    let loc = rows::current_locale(ui.ctx());
+    group(ui, i18n::settings_tabs_in(loc).g_dislikes);
     switch(ui, Id::DislikeButton, &mut p.dislike_button);
     switch(ui, Id::DislikeSkips, &mut p.dislike_skips);
     let skips = p.dislike_skips;
     child(ui, !skips, |ui| switch(ui, Id::DislikeSkipEverywhere, &mut p.dislike_skip_everywhere));
     row(ui, Id::Marks, |ui| {
-        if ui.add(Button::new(i18n::common().open).style(Style::Outlined).size(Size::S).id_salt("set-marks")).clicked() {
+        if ui.add(Button::new(i18n::common_in(loc).open).style(Style::Outlined).size(Size::S).id_salt("set-marks")).clicked() {
             pages.pending_nav = Some(Route::Marks);
         }
     });

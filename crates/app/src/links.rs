@@ -95,9 +95,27 @@ fn legacy_command_for(exe: &Path) -> String {
     format!("\"{}\" \"%1\"", exe.display())
 }
 
+/// Returns true if a Windows registry `shell\open\command` string points to any
+/// music.nikgob executable (`nikgob.exe` or portable `music.nikgob-<version>.exe`).
+#[cfg(any(windows, test))]
+fn is_nikgob_command(cmd: &str) -> bool {
+    let trimmed = cmd.trim();
+    let exe = if let Some(rest) = trimmed.strip_prefix('"') {
+        rest.split('"').next().unwrap_or(rest)
+    } else {
+        trimmed.split_whitespace().next().unwrap_or(trimmed)
+    };
+    let name = exe
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or(exe)
+        .to_ascii_lowercase();
+    name == "nikgob.exe" || (name.starts_with("music.nikgob-") && name.ends_with(".exe"))
+}
+
 #[cfg(windows)]
 mod sys {
-    use super::{command_for, legacy_command_for};
+    use super::{command_for, is_nikgob_command, legacy_command_for};
     use std::path::Path;
     use windows_registry::CURRENT_USER;
 
@@ -129,7 +147,7 @@ mod sys {
             if scheme.eq_ignore_ascii_case("spotify")
                 && let Some(prev) = current_cmd(scheme)
                 && !prev.eq_ignore_ascii_case(&want)
-                && !prev.to_ascii_lowercase().contains("nikgob.exe")
+                && !is_nikgob_command(&prev)
             {
                 let bk = CURRENT_USER
                     .create(BACKUP_ROOT)
@@ -146,10 +164,13 @@ mod sys {
             Ok(())
         } else {
             // Only modify or restore if our handler currently owns this scheme
-            // (matching either the hardened `--open-url` form or legacy `"%1"`).
+            // (matching current exe, legacy `"%1"`, or a previous portable release exe).
             let legacy = legacy_command_for(exe);
-            let is_ours = current_cmd(scheme)
-                .is_some_and(|cur| cur.eq_ignore_ascii_case(&want) || cur.eq_ignore_ascii_case(&legacy));
+            let is_ours = current_cmd(scheme).is_some_and(|cur| {
+                cur.eq_ignore_ascii_case(&want)
+                    || cur.eq_ignore_ascii_case(&legacy)
+                    || is_nikgob_command(&cur)
+            });
             if !is_ours {
                 // Another application took over this scheme: do not clobber it;
                 // clear any stale backup so we never restore an outdated command later.
@@ -322,5 +343,14 @@ mod tests {
         }
         assert!(!is_music_launch_url("https://youtube.com/about"));
         assert!(!is_music_launch_url("https://example.com/track/123"));
+    }
+
+    #[test]
+    fn nikgob_command_matches_portable_release_binaries() {
+        assert!(is_nikgob_command(r#""C:\Users\me\AppData\Local\nikgob\nikgob.exe" --open-url "%1""#));
+        assert!(is_nikgob_command(r#""D:\Downloads\music.nikgob-0.2.8.exe" --open-url "%1""#));
+        assert!(is_nikgob_command(r#""C:\Tools\MUSIC.NIKGOB-0.3.0-dev.EXE" "%1""#));
+        assert!(!is_nikgob_command(r#""C:\Users\me\AppData\Roaming\Spotify\Spotify.exe" --uri="%1""#));
+        assert!(!is_nikgob_command(r#""C:\Program Files\Other\player.exe" "%1""#));
     }
 }

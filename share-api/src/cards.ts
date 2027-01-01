@@ -28,13 +28,39 @@ import {
 
 const ID_ALPHABET = '0123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
 const REENRICH_COOLDOWN_MS = 15 * 60 * 1000;
+const SEED_REPAIR_FAILURE_COOLDOWN_MS = 15 * 60 * 1000;
+const MAX_SEED_REPAIR_COOLDOWN_ENTRIES = 10_000;
 const PLAYLIST_VIEW_WRITE_COOLDOWN_MS = 60 * 1000;
 const MAX_PLAYLIST_VIEW_COOLDOWN_ENTRIES = 10_000;
 const inflightEnrichments = new Map<string, Promise<void>>();
+const inflightSeedRepairs = new Map<string, Promise<ShareCard>>();
+const seedRepairFailureCooldown = new Map<string, number>();
 const playlistViewWriteCooldown = new Map<string, number>();
 
 export function resetPlaylistViewThrottle(): void {
 	playlistViewWriteCooldown.clear();
+}
+
+export function resetSeedRepairThrottle(): void {
+	inflightSeedRepairs.clear();
+	seedRepairFailureCooldown.clear();
+}
+
+function recordSeedRepairFailure(cardId: string, nowMs: number): void {
+	if (seedRepairFailureCooldown.size >= MAX_SEED_REPAIR_COOLDOWN_ENTRIES && !seedRepairFailureCooldown.has(cardId)) {
+		let pruned = 0;
+		for (const [k, ts] of seedRepairFailureCooldown) {
+			if (nowMs - ts >= SEED_REPAIR_FAILURE_COOLDOWN_MS) {
+				seedRepairFailureCooldown.delete(k);
+			}
+			if (++pruned >= 128) break;
+		}
+		if (seedRepairFailureCooldown.size >= MAX_SEED_REPAIR_COOLDOWN_ENTRIES) {
+			const oldest = seedRepairFailureCooldown.keys().next().value;
+			if (oldest !== undefined) seedRepairFailureCooldown.delete(oldest);
+		}
+	}
+	seedRepairFailureCooldown.set(cardId, nowMs);
 }
 
 function shouldRecordPlaylistViewNow(playlistId: string, nowMs = Date.now()): boolean {
@@ -310,17 +336,45 @@ export async function awaitPendingEnrichment(cardId: string, maxWaitMs = 5500): 
 
 export async function repairCardSeedIfNeeded(
 	card: ShareCard,
-	deps: Pick<CardStoreDeps, 'extractSeedFromCoverUrl' | 'enrichCardAtomic'> = defaultCardDeps
+	deps: Pick<CardStoreDeps, 'extractSeedFromCoverUrl' | 'enrichCardAtomic'> = defaultCardDeps,
+	nowMs?: number
 ): Promise<ShareCard> {
 	if (!card.cover_url || card.seed_argb !== BASELINE_SEED_ARGB) return card;
 	if (card.ephemeral) return card;
-	const seedArgb = await deps.extractSeedFromCoverUrl(card.cover_url, { requireAllowedCdn: true });
-	if (seedArgb === BASELINE_SEED_ARGB) return card;
-	const updated = await deps.enrichCardAtomic(card.id, {
-		seedArgbIfBaseline: seedArgb,
-		baselineSeedArgb: BASELINE_SEED_ARGB
-	});
-	return updated ?? { ...card, seed_argb: seedArgb };
+
+	const now = nowMs ?? Date.now();
+	const failedAt = seedRepairFailureCooldown.get(card.id);
+	if (failedAt !== undefined) {
+		if (now - failedAt < SEED_REPAIR_FAILURE_COOLDOWN_MS) return card;
+		seedRepairFailureCooldown.delete(card.id);
+	}
+
+	const inflight = inflightSeedRepairs.get(card.id);
+	if (inflight) return await inflight;
+
+	const task = (async (): Promise<ShareCard> => {
+		try {
+			const seedArgb = await deps.extractSeedFromCoverUrl(card.cover_url, { requireAllowedCdn: true });
+			if (seedArgb === BASELINE_SEED_ARGB) {
+				recordSeedRepairFailure(card.id, nowMs ?? Date.now());
+				return card;
+			}
+			const updated = await deps.enrichCardAtomic(card.id, {
+				seedArgbIfBaseline: seedArgb,
+				baselineSeedArgb: BASELINE_SEED_ARGB
+			});
+			seedRepairFailureCooldown.delete(card.id);
+			return updated ?? { ...card, seed_argb: seedArgb };
+		} catch {
+			recordSeedRepairFailure(card.id, nowMs ?? Date.now());
+			return card;
+		} finally {
+			inflightSeedRepairs.delete(card.id);
+		}
+	})();
+
+	inflightSeedRepairs.set(card.id, task);
+	return await task;
 }
 
 /**
@@ -393,23 +447,25 @@ export async function createOrGetShareCard(
 	let album = input.album;
 	let duration_ms = input.duration_ms;
 	let isrc = input.isrc;
-	let cover_url = trusted ? input.cover_url : sanitizeMusicCdnCoverUrl(input.cover_url);
+	// For untrusted callers, always strip caller-supplied cover_url before resolution so
+	// arbitrary CDN URLs cannot override official provider covers.
+	let cover_url = trusted ? input.cover_url : null;
 	let links = input.links;
 	let tracks = trusted ? input.tracks : [];
 	let seedArgb = BASELINE_SEED_ARGB;
 	let effectiveDedupKey = dedupKey;
 
 	if (!canRespondImmediately) {
-		// For untrusted callers, strip client-supplied album tracklists and non-CDN covers before
-		// resolution so arbitrary playlists cannot masquerade as catalog albums.
+		// For untrusted callers, strip client-supplied album tracklists and cover_url before
+		// resolution so arbitrary payloads cannot masquerade as catalog entities or inject covers.
 		const resolveInput: SharePayloadInput = trusted
 			? input
 			: {
 					...input,
-					cover_url,
+					cover_url: null,
 					tracks: []
 				};
-		const resolved = await deps.resolveCardMetadata(resolveInput);
+		const resolved = await deps.resolveCardMetadata(resolveInput, trusted ? undefined : { canonicalize: true });
 		const verifiedLinks = !trusted && resolved.provider_links ? resolved.provider_links : resolved.links;
 		if (
 			(!trusted && resolved.verified === false) ||
@@ -422,7 +478,11 @@ export async function createOrGetShareCard(
 		album = resolved.album;
 		duration_ms = resolved.duration_ms;
 		isrc = resolved.isrc;
-		cover_url = trusted || resolved.cover_from_provider ? resolved.cover_url : sanitizeMusicCdnCoverUrl(resolved.cover_url);
+		cover_url = trusted
+			? resolved.cover_url
+			: resolved.cover_from_provider
+				? sanitizeMusicCdnCoverUrl(resolved.cover_url)
+				: null;
 		links = verifiedLinks;
 		tracks = resolved.tracks;
 		seedArgb = await deps.extractSeedFromCoverUrl(cover_url, {

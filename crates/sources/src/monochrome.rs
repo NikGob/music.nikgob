@@ -170,7 +170,9 @@ async fn download_checked(http: &reqwest::Client, url: &str, dest: &Path, progre
     let resp = http.get(url).send().await.map_err(unreachable)?;
     let status = resp.status();
     if matches!(status, reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN) {
-        let body = resp.text().await.unwrap_or_default();
+        let body = crate::http::read_text_capped(resp, crate::http::MAX_TEXT_BYTES)
+            .await
+            .unwrap_or_default();
         if is_bot_check(status, &body) {
             return Err(SourceError::Blocked(crate::http::BOT_CHECK.into()));
         }

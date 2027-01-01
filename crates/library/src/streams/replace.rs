@@ -73,8 +73,12 @@ const TRACK_TABLES: &[(&str, &str)] = &[
     ("lyrics", "track_id = ?1"),
     ("lyrics_text", "track_id = ?1"),
     ("lyrics_pick", "track_id = ?1"),
+    ("lyrics_show", "track_id = ?1"),
+    ("lyrics_align", "track_id = ?1"),
+    ("lyrics_align_done", "track_id = ?1"),
     ("analysis", "track_id = ?1"),
     ("sound_embedding", "track_id = ?1"),
+    ("sound_sketch", "track_id = ?1"),
 ];
 
 impl Library {
@@ -115,7 +119,17 @@ impl Library {
                     [&tid, service.as_str()],
                 )?;
             }
-            for table in ["lyrics", "lyrics_text", "lyrics_pick", "analysis", "sound_embedding"] {
+            for table in [
+                "lyrics",
+                "lyrics_text",
+                "lyrics_pick",
+                "lyrics_show",
+                "lyrics_align",
+                "lyrics_align_done",
+                "analysis",
+                "sound_embedding",
+                "sound_sketch",
+            ] {
                 tx.execute(&format!("DELETE FROM {table} WHERE track_id = ?1"), [&tid])?;
             }
             let mut meta = meta.clone();
@@ -156,6 +170,8 @@ impl Library {
 
     /// Puts back what a [`Self::replace_with_song`] changed.
     pub fn restore_track(&self, snap: &TrackSnapshot) -> Result<()> {
+        let device = self.device_id();
+        let now = crate::util::now_ms();
         self.write(|tx| {
             let tid = snap.track.to_string();
             if !exists(tx, "track", &tid)? {
@@ -172,7 +188,23 @@ impl Library {
                 let cols = r.columns.join(", ");
                 let marks: Vec<String> = (1..=r.columns.len()).map(|i| format!("?{i}")).collect();
                 let active = r.columns.iter().position(|c| c == "is_active").filter(|_| r.table == "source");
+                let track_col = if r.table == "source" {
+                    r.columns.iter().position(|c| c == "track_id")
+                } else if r.table == "external_id" {
+                    r.columns.iter().position(|c| c == "local_id")
+                } else {
+                    None
+                };
                 for row in &r.rows {
+                    // Other tracks captured in `snap.others` may have been purged or
+                    // merged before undo; skip their rows instead of tripping FKs.
+                    if let Some(i) = track_col
+                        && let Some(Value::Text(target_tid)) = row.get(i)
+                        && target_tid != &tid
+                        && !exists(tx, "track", target_tid)?
+                    {
+                        continue;
+                    }
                     let mut row = row.clone();
                     // One active source per track: chosen again below.
                     if let Some(i) = active {
@@ -191,15 +223,7 @@ impl Library {
                 }
             }
             if let Some(rel) = &snap.made_release {
-                let empty: bool = tx.query_row(
-                    "SELECT NOT EXISTS(SELECT 1 FROM track WHERE release_id = ?1)",
-                    [rel],
-                    |r| r.get(0),
-                )?;
-                if empty {
-                    tx.execute("DELETE FROM release_artist WHERE release_id = ?1", [rel])?;
-                    tx.execute("DELETE FROM release WHERE id = ?1", [rel])?;
-                }
+                crate::repairs::drop_empty_release_in(tx, rel, None, device.as_str(), now)?;
             }
             Ok(())
         })

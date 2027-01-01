@@ -137,8 +137,12 @@ pub fn period(days: Option<i64>, from: Option<i64>, to: Option<i64>, now: i64) -
     let to = to.unwrap_or(now);
     let from = match (from, days) {
         (Some(f), _) => f,
-        (None, Some(d)) => to - d.clamp(1, 3650) * DAY_MS,
-        (None, None) => to - 30 * DAY_MS,
+        (None, Some(d)) => to
+            .checked_sub(d.clamp(1, 3650) * DAY_MS)
+            .ok_or_else(|| ApiError::bad_request("Invalid time range"))?,
+        (None, None) => to
+            .checked_sub(30 * DAY_MS)
+            .ok_or_else(|| ApiError::bad_request("Invalid time range"))?,
     };
     if from >= to {
         return Err(ApiError::bad_request("from_ms must be earlier than to_ms"));
@@ -284,6 +288,7 @@ pub async fn health(State(sh): State<Arc<Shared>>) -> Result<Json<HealthAnswer>,
 #[derive(Default)]
 pub struct SoundCache {
     kept: parking_lot::Mutex<Option<(Instant, Arc<VectorIndex<TrackId>>)>>,
+    build: parking_lot::Mutex<()>,
 }
 
 /// Every sound vector of the library: bliss, and the neural model's beside.
@@ -309,9 +314,25 @@ impl SoundCache {
         {
             return Ok(idx.clone());
         }
+        let _guard = self.build.lock();
+        if let Some((at, idx)) = self.kept.lock().as_ref()
+            && at.elapsed() < SOUND_KEPT
+        {
+            return Ok(idx.clone());
+        }
+        // Release expired vectors before allocating a rebuilt index so peak RSS
+        // does not hold two copies simultaneously.
+        *self.kept.lock() = None;
         let idx = Arc::new(sound_index(lib)?);
         *self.kept.lock() = Some((Instant::now(), idx.clone()));
         Ok(idx)
+    }
+
+    pub(crate) fn prune_if_expired(&self) {
+        let mut guard = self.kept.lock();
+        if guard.as_ref().is_some_and(|(at, _)| at.elapsed() >= SOUND_KEPT) {
+            *guard = None;
+        }
     }
 }
 
@@ -377,6 +398,8 @@ mod tests {
         assert_eq!(period(Some(0), None, None, now).unwrap(), (now - DAY_MS, now));
         assert_eq!(period(None, Some(5), Some(10), now).unwrap(), (5, 10));
         assert!(period(None, Some(10), Some(5), now).is_err());
+        assert!(period(None, None, Some(i64::MIN), now).is_err());
+        assert!(period(Some(30), None, Some(i64::MIN + 100), now).is_err());
         assert_eq!(number::<u32>(Some("limit=7"), "limit").unwrap(), Some(7));
         assert!(number::<u32>(Some("limit=x"), "limit").is_err());
         assert_eq!(number::<u32>(None, "limit").unwrap(), None);

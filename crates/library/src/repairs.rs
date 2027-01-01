@@ -83,22 +83,47 @@ fn parse_trailing_ymd_days(name: &str) -> Option<i64> {
     Some(era * 146_097 + doe - 719_468)
 }
 
+fn dir_file_bytes(root: &Path) -> u64 {
+    let mut total = 0u64;
+    let mut todo = vec![root.to_path_buf()];
+    while let Some(dir) = todo.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if kind.is_symlink() {
+                continue;
+            }
+            if kind.is_dir() {
+                todo.push(entry.path());
+            } else if kind.is_file() {
+                total = total.saturating_add(entry.metadata().map_or(0, |m| m.len()));
+            }
+        }
+    }
+    total
+}
+
 /// Rotates pre-migration/pre-repair `backup-before-*` directories (keeping at
 /// most [`BACKUP_BEFORE_KEEP`] newest within [`BACKUP_MAX_AGE_DAYS`] days,
 /// always preserving `protect`) and removes `after-takeout-import-*`
 /// directories older than [`BACKUP_MAX_AGE_DAYS`] days.
 pub(crate) fn prune_old_backups(parent: &Path, protect: Option<&Path>) {
-    prune_old_backups_at(parent, protect, now_ms(), SystemTime::now());
+    let _ = prune_old_backups_at(parent, protect, now_ms(), SystemTime::now());
 }
 
-fn prune_old_backups_at(parent: &Path, protect: Option<&Path>, now_unix_ms: i64, now_sys: SystemTime) {
+fn prune_old_backups_at(parent: &Path, protect: Option<&Path>, now_unix_ms: i64, now_sys: SystemTime) -> u64 {
     let Ok(entries) = std::fs::read_dir(parent) else {
-        return;
+        return 0;
     };
     let today_days = now_unix_ms.div_euclid(86_400_000);
     let max_age = Duration::from_secs((BACKUP_MAX_AGE_DAYS as u64) * 86_400);
     let protect_name = protect.and_then(|p| p.file_name()).map(|n| n.to_os_string());
 
+    let mut freed = 0u64;
     let mut before_dirs: Vec<(i64, u64, String, PathBuf, bool)> = Vec::new();
     for entry in entries.flatten() {
         let path = entry.path();
@@ -121,9 +146,11 @@ fn prune_old_backups_at(parent: &Path, protect: Option<&Path>, now_unix_ms: i64,
         if name.starts_with("backup-before-") {
             before_dirs.push((parsed_day.unwrap_or(i64::MIN), mtime_secs, name, path, is_protected || !expired));
         } else if name.starts_with("after-takeout-import-") && !is_protected && expired {
+            let bytes = dir_file_bytes(&path);
             if let Err(e) = std::fs::remove_dir_all(&path) {
                 log::warn!("library: failed to remove old takeout backup {}: {e}", path.display());
             } else {
+                freed = freed.saturating_add(bytes);
                 log::info!("library: removed old takeout backup {}", path.display());
             }
         }
@@ -139,12 +166,15 @@ fn prune_old_backups_at(parent: &Path, protect: Option<&Path>, now_unix_ms: i64,
             kept += 1;
             continue;
         }
+        let bytes = dir_file_bytes(&path);
         if let Err(e) = std::fs::remove_dir_all(&path) {
             log::warn!("library: failed to prune old backup {}: {e}", path.display());
         } else {
+            freed = freed.saturating_add(bytes);
             log::info!("library: pruned old backup {}", path.display());
         }
     }
+    freed
 }
 
 /// Two releases are one album: titles that agree (one an extension of the
@@ -449,6 +479,19 @@ impl Library {
         log::info!("library: backed up to {} before {key}", file.display());
         prune_old_backups(&parent, Some(&dir));
         Ok(Some(file))
+    }
+
+    /// Rotates expired `backup-before-*` (keeping at most 2 newest within 30
+    /// days) and `after-takeout-import-*` (>30 days) directories beside
+    /// `library.sqlite`. No-op for in-memory databases. Returns bytes freed.
+    pub fn prune_old_backups(&self) -> u64 {
+        let Ok(Some(db)) = self.db_path() else {
+            return 0;
+        };
+        let Some(parent) = db.parent().filter(|p| !p.as_os_str().is_empty()) else {
+            return 0;
+        };
+        prune_old_backups_at(parent, None, now_ms(), SystemTime::now())
     }
 
     /// Runs `f` in a write transaction that is rolled back, with the
@@ -861,5 +904,31 @@ mod tests {
                 "unrelated-dir",
             ]
         );
+    }
+
+    #[test]
+    fn library_prune_old_backups_reclaims_expired_backup_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = Library::open(dir.path().join("library.sqlite")).unwrap();
+        let old_takeout = dir.path().join("after-takeout-import-20200101");
+        let old_schema = dir.path().join("backup-before-schema-v10-20200102");
+        let recent_backup = dir
+            .path()
+            .join(format!("backup-before-schema-v39-{}", ymd(now_ms())));
+        std::fs::create_dir_all(&old_takeout).unwrap();
+        std::fs::create_dir_all(&old_schema).unwrap();
+        std::fs::create_dir_all(&recent_backup).unwrap();
+        std::fs::write(old_takeout.join("library.sqlite"), vec![1u8; 2_000]).unwrap();
+        std::fs::write(old_schema.join("library.sqlite"), vec![2u8; 3_000]).unwrap();
+        std::fs::write(recent_backup.join("library.sqlite"), vec![3u8; 4_000]).unwrap();
+
+        let freed = lib.prune_old_backups();
+        assert_eq!(freed, 5_000);
+        assert!(!old_takeout.exists());
+        assert!(!old_schema.exists());
+        assert!(recent_backup.is_dir(), "recent backup within 30d must remain");
+
+        let mem = Library::open_in_memory().unwrap();
+        assert_eq!(mem.prune_old_backups(), 0);
     }
 }

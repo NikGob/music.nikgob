@@ -121,15 +121,20 @@ pub(super) fn fifths(k: crate::sketch::Key) -> i32 {
 }
 
 /// What the step from the library's song `a` to `b` costs (see
-/// [`sequence`]): 0 a seamless one.
+/// [`sequence`]): 0 a seamless one. When both [`crate::sketch::SoundSketch`]
+/// edges and bliss vectors are available, blends `edge_cost + 0.4 * dj_cost`
+/// so tempo/harmony transitions still apply alongside edge loudness/key.
 pub(crate) fn transition(m: &UserModel, ix: &crate::index::VectorIndex<TrackId>, a: TrackId, b: TrackId, steady: bool) -> f32 {
     let edges = ix.sketch(a).and_then(|s| s.tail()).zip(ix.sketch(b).and_then(|s| s.head()));
-    let mut c = match edges {
-        Some((tail, head)) => edge_cost(&tail, &head),
-        None => match (ix.get(a), ix.get(b)) {
-            (Some(x), Some(y)) => crate::pick::dj_cost(&crate::pick::Dj::of(x), &crate::pick::Dj::of(y)),
-            _ => 0.0,
-        },
+    let dj = match (ix.get(a), ix.get(b)) {
+        (Some(x), Some(y)) => Some(crate::pick::dj_cost(&crate::pick::Dj::of(x), &crate::pick::Dj::of(y))),
+        _ => None,
+    };
+    let mut c = match (edges, dj) {
+        (Some((tail, head)), Some(dj)) => edge_cost(&tail, &head) + 0.4 * dj,
+        (Some((tail, head)), None) => edge_cost(&tail, &head),
+        (None, Some(dj)) => dj,
+        (None, None) => 0.0,
     };
     if steady
         && let (Some(x), Some(y)) = (m.position(a).and_then(|i| m.energy_at(i)), m.position(b).and_then(|i| m.energy_at(i)))
@@ -156,4 +161,57 @@ pub(crate) fn edge_cost(tail: &crate::sketch::Edge, head: &crate::sketch::Edge) 
         0.0
     };
     key + attack
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::index::VectorIndex;
+    use crate::model::ModelInput;
+    use crate::sketch::{Edge, EdgeShape, SoundSketch};
+    use crate::taste::{Catalog, TasteInput};
+    use crate::test_util::{info, line, tid};
+
+    #[test]
+    fn transition_blends_dj_cost_when_both_sketch_and_vector_exist() {
+        let a = tid(0);
+        let b_same_bpm = tid(1);
+        let b_diff_bpm = tid(2);
+        let cat = Catalog::new((0..3u128).map(|i| info(i, &[1], Some(i))));
+        let mut ix = VectorIndex::new();
+        ix.insert(a, line(-0.2));
+        ix.insert(b_same_bpm, line(-0.2));
+        ix.insert(b_diff_bpm, line(0.2));
+        let edge = Edge {
+            loudness: -12.0,
+            shape: EdgeShape::Fade,
+            silence: 0.0,
+            chroma: [15, 1, 8, 1, 10, 9, 1, 13, 1, 8, 1, 3],
+        };
+        let sketch = SoundSketch::new(None, Some(edge), Some(edge), None);
+        for t in [a, b_same_bpm, b_diff_bpm] {
+            assert!(ix.set_sketch(t, sketch));
+        }
+        let model = UserModel::build(
+            &cat,
+            &TasteInput::default(),
+            ModelInput { index: &ix, types: None, weights: None, graph: None },
+            0,
+        );
+        let expected_dj = crate::pick::dj_cost(
+            &crate::pick::Dj::of(ix.get(a).unwrap()),
+            &crate::pick::Dj::of(ix.get(b_diff_bpm).unwrap()),
+        );
+        assert!(expected_dj > 0.2, "distinct tempos must have positive dj_cost: {expected_dj}");
+
+        let same = transition(&model, &ix, a, b_same_bpm, false);
+        let diff = transition(&model, &ix, a, b_diff_bpm, false);
+        assert!(same < 1e-6, "identical edges and BPM must cost 0: {same}");
+        assert!(
+            (diff - 0.4 * expected_dj).abs() < 1e-5,
+            "expected edge_cost (0) + 0.4 * dj ({}) = {}, got {diff}",
+            expected_dj,
+            0.4 * expected_dj
+        );
+    }
 }

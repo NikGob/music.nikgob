@@ -464,8 +464,7 @@ pub(crate) fn window(ui: &mut Ui, state: &ViewState, mem: &mut MeshUi, out: &mut
     let height = base_h + fold_extra + padding;
     let view_alpha = anim::fraction(&ctx, window_id().with("view-alpha"), 1.0, theme.motion.fast_effects).clamp(0.0, 1.0);
     let screen = ctx.content_rect();
-    let compact = crate::is_phone(&ctx) || screen.width() < 520.0;
-    let max_modal_h = screen.height() - if compact { 48.0 } else { 96.0 * 0.5 };
+    let max_modal_h = screen.height() - 48.0;
     let needs_scroll = (target_base + fold_extra + padding) > max_modal_h + 0.5;
     let shell = ModalWindow::new(window_id(), vec2(MAX_W, f32::INFINITY)).height(height).shell();
     let shell = match a.from {
@@ -687,11 +686,7 @@ fn main_view_fold(
             ui.painter().circle_filled(badge.center(), 28.0, s.primary_container);
             Icon::Check.widget(false, s.on_primary_container, 32.0).paint_at(ui, badge.shrink(12.0));
             ui.add_space(spacing::M);
-            let connected = match loc {
-                i18n::Locale::Ru => "Подключено",
-                i18n::Locale::En => "Connected",
-            };
-            ui.label(TypeRole::TitleMedium.style().rich(connected, s.on_surface));
+            ui.label(TypeRole::TitleMedium.style().rich(t.connected_to_mesh, s.on_surface));
             ui.add_space(spacing::L);
             ui.add(Button::new(i18n::common_in(loc).done).size(Size::S).id_salt("mesh-add-done")).clicked()
         }).inner;
@@ -2226,7 +2221,7 @@ mod tests {
 
     #[test]
     fn completion_cancels_the_invite_and_stays_visible_until_timeout() {
-        for (language, connected) in [(i18n::LangPref::Ru, "Подключено"), (i18n::LangPref::En, "Connected")] {
+        for language in [i18n::LangPref::Ru, i18n::LangPref::En] {
             let ctx = test_context();
             let mut state = ViewState::default();
             state.prefs.language = language;
@@ -2258,8 +2253,9 @@ mod tests {
             state.mesh.pairing = MeshPairing::Idle;
             let shapes = frame(1.0 + DONE_SHOW_S - 0.1, &state, &mut mem, &mut out);
             assert!(mem.add.open);
-            assert!(text_center(&shapes, connected).is_some());
-            assert!(text_center(&shapes, i18n::common_in(state.prefs.resolved_locale()).done).is_some());
+            let loc = state.prefs.resolved_locale();
+            assert!(text_center(&shapes, i18n::mesh_in(loc).connected_to_mesh).is_some());
+            assert!(text_center(&shapes, i18n::common_in(loc).done).is_some());
             frame(1.0 + DONE_SHOW_S + 0.1, &state, &mut mem, &mut out);
             assert!(!mem.add.open);
             assert!(out.is_empty());

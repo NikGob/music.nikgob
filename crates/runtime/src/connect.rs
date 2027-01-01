@@ -993,12 +993,18 @@ impl Worker {
             .map(Duration::from_millis)
             .or_else(|| current.as_ref().and_then(|c| c.duration));
         let link = t.link;
+        let clean_rate = if st.rate.is_finite() { st.rate.clamp(0.0, 4.0) } else { 0.0 };
         let anchor = Duration::from_millis(st.position_ms);
         let (status, position, at, rate) = if link == RemoteLink::Live && !self.connect.mirror_stale {
-            (st.status.status(), anchor, m.at, st.rate.max(0.0))
+            (st.status.status(), anchor, m.at, clean_rate)
         } else {
-            let ran = if st.status == ZoneStatus::Playing { now.saturating_duration_since(m.at).mul_f32(st.rate.max(0.0)) } else { Duration::ZERO };
-            let stood = self.connect.frozen.unwrap_or_else(|| duration.map_or(anchor + ran, |d| (anchor + ran).min(d)));
+            let ran = if st.status == ZoneStatus::Playing {
+                now.saturating_duration_since(m.at).mul_f32(clean_rate)
+            } else {
+                Duration::ZERO
+            };
+            let advanced = anchor.saturating_add(ran);
+            let stood = self.connect.frozen.unwrap_or_else(|| duration.map_or(advanced, |d| advanced.min(d)));
             let status = match link {
                 RemoteLink::Lost => Status::Paused,
                 RemoteLink::Reconnecting => Status::Buffering,
@@ -1010,7 +1016,7 @@ impl Worker {
             };
             (status, stood, now, 0.0)
         };
-        let speed = if st.speed > 0.0 { st.speed } else { 1.0 };
+        let speed = if st.speed.is_finite() && st.speed > 0.0 { st.speed.clamp(0.25, 4.0) } else { 1.0 };
         let (volume, muted) = (if st.volume.is_finite() { st.volume.clamp(0.0, 2.0) } else { 0.0 }, st.muted);
         let (shuffle, repeat): (bool, Repeat) = (st.shuffle, st.repeat.into());
         let origin = st.origin.clone().unwrap_or_else(|| nikgob_view::QueueOrigin::from_legacy(st.context.as_deref()));
@@ -1617,5 +1623,58 @@ mod tests {
             other => panic!("expected RemoteCommand::PlayTracks, got {other:?}"),
         }
         assert!(rt.state().player.current.is_none(), "must not start local playback when remote target is active");
+    }
+
+    #[test]
+    fn connect_mirror_clamps_malicious_remote_rate_and_position() {
+        let (rt, _dir, jobs) = test_runtime();
+        rt.send(Command::OutputAttach { node_id: "pi".into() });
+        wait_state(&rt, "target attached", |s| s.target.is_some());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let sess = loop {
+            if let Some(s) = last_session(&jobs, "pi") {
+                break s;
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for watch session");
+            std::thread::sleep(Duration::from_millis(5));
+        };
+
+        let evil = ZoneState {
+            status: ZoneStatus::Playing,
+            rate: 1e38,
+            speed: f32::NAN,
+            position_ms: u64::MAX,
+            duration_ms: Some(180_000),
+            volume: f32::INFINITY,
+            ..ZoneState::default()
+        };
+        rt.send(Command::ConnectReport(Box::new(ConnectReport::Link {
+            sess,
+            node: "pi".into(),
+            link: RemoteLink::Live,
+        })));
+        rt.send(Command::ConnectReport(Box::new(ConnectReport::State {
+            sess,
+            node: "pi".into(),
+            state: Box::new(evil),
+            at: Instant::now(),
+        })));
+        wait_state(&rt, "live state mirrored", |s| s.player.status == Status::Playing);
+        {
+            let st = rt.state();
+            assert!((st.player.rate - 4.0).abs() < 1e-6);
+            assert!((st.player.speed - 1.0).abs() < 1e-6);
+            assert_eq!(st.player.volume, 0.0);
+            assert!(st.player.position_now() <= Duration::from_millis(180_000));
+        }
+
+        // Transitioning to Reconnecting/Lost with clamped rate must not panic on Duration::mul_f32/add.
+        rt.send(Command::ConnectReport(Box::new(ConnectReport::Link {
+            sess,
+            node: "pi".into(),
+            link: RemoteLink::Reconnecting,
+        })));
+        wait_state(&rt, "reconnecting mirrored", |s| s.player.status == Status::Buffering);
+        assert_eq!(rt.state().player.rate, 0.0);
     }
 }

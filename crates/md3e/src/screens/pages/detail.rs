@@ -1518,13 +1518,20 @@ pub fn mix(
         Some(w) => state.world.as_ref().filter(|v| v.world.key == w).map(|v| v.mixes.as_slice()),
     };
     let Some(lanes) = lanes else {
-        let was_asked = ui.ctx().data(|d| d.get_temp::<bool>(asked).unwrap_or(false));
-        if !was_asked && let Some(w) = world {
-            ui.ctx().data_mut(|d| d.insert_temp(asked, true));
-            out.push(Command::LoadWorld(w.to_owned()));
-        }
-        // Asked, and the world is gone.
-        if !(was_asked && state.world.is_none()) {
+        const WORLD_LOAD_GRACE_S: f64 = 3.0;
+        let now = ui.ctx().input(|i| i.time);
+        let asked_at: Option<f64> = ui.ctx().data(|d| d.get_temp(asked));
+        let since = match asked_at {
+            Some(t) => t,
+            None => {
+                if let Some(w) = world {
+                    ui.ctx().data_mut(|d| d.insert_temp(asked, now));
+                    out.push(Command::LoadWorld(w.to_owned()));
+                }
+                now
+            }
+        };
+        if world.is_some() && now - since < WORLD_LOAD_GRACE_S {
             return with_bar(ui, "", pages, |ui, _| {
                 ui.add(LoadingIndicator::new());
                 None
@@ -1532,7 +1539,7 @@ pub fn mix(
         }
         return mix_gone(ui, key, world, state, pages);
     };
-    ui.ctx().data_mut(|d| d.remove::<bool>(asked));
+    ui.ctx().data_mut(|d| d.remove::<f64>(asked));
     let Some(l) = lanes.iter().find(|l| l.key == key) else {
         return mix_gone(ui, key, world, state, pages);
     };

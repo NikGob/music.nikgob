@@ -4,11 +4,11 @@ import lib from '../js/player.js';
 const {Player,WebAudioElement,clock,lineAt}=lib;
 
 const a={id:'a',local:true}, b={id:'b',local:true}, missing={id:'c',local:false};
-function fixture() {
+function fixture(autoPlay = true) {
   const audio=[], errors=[];
   const player=new Player({audio:id=>'/'+id},false,()=>{},e=>errors.push(e),()=>{
     const el={duration:30,currentTime:0,paused:true,
-      async play(){this.paused=false; this.onplaying()},
+      async play(){this.paused=false; if(autoPlay)this.onplaying()},
       pause(){this.paused=true; if(this.onpause)this.onpause()},
       removeAttribute(){delete this.src},load(){}};
     audio.push(el);
@@ -63,6 +63,82 @@ test('manual next pages the queue, finishes cleanly, and discards stale pages', 
   assert.equal(p.status,'error');
   p.control('play');
   assert.equal(p.status,'playing');
+  p.close();
+});
+
+test('two failing hosts stop after one stream attempt each and allow a fresh retry', async () => {
+  const {player:p,audio,errors}=fixture(false);
+  const hosts=['https://one','https://two'];
+  const attempts=[];
+  p.api.base=hosts[0];
+  p.api.audio=id=>p.api.base+'/'+id;
+  p.onFailover=async()=>{
+    attempts.push(p.api.base);
+    p.api.base=hosts[attempts.length%2];
+    return true;
+  };
+  p.start([a],0);
+  const pending=p.audio.onerror();
+  p.audio.onerror(); // A second report while the first switch is pending.
+  await pending;
+  assert.equal(p.audio.src,hosts[1]+'/a');
+  await p.audio.onerror();
+  assert.deepEqual(attempts,hosts);
+  assert.equal(audio.length,2);
+  assert.equal(p.status,'error');
+  assert.deepEqual(errors,[{code:'streamError'}]);
+
+  p.control('play');
+  await p.audio.onerror();
+  assert.equal(p.audio.src,hosts[1]+'/a');
+  p.audio.onplaying();
+  assert.equal(p.status,'playing');
+  p.close();
+});
+
+test('two hosts that emit onplaying then fail mid-stream do not oscillate', async () => {
+  const {player:p,audio,errors}=fixture(true);
+  const hosts=['https://one','https://two'];
+  const attempts=[];
+  p.api.base=hosts[0];
+  p.api.audio=id=>p.api.base+'/'+id;
+  p.onFailover=async failed=>{
+    attempts.push(p.api.base);
+    const next=hosts.find(h=>!failed.has(h));
+    if (!next) return false;
+    p.api.base=next;
+    return true;
+  };
+  p.start([a],0);
+  assert.equal(p.status,'playing');
+  await p.audio.onerror();
+  assert.equal(p.audio.src,hosts[1]+'/a');
+  assert.equal(p.status,'playing');
+  await p.audio.onerror();
+  assert.deepEqual(attempts,hosts);
+  assert.equal(audio.length,2);
+  assert.equal(p.status,'error');
+  assert.deepEqual(errors,[{code:'streamError'}]);
+  p.close();
+});
+
+test('a late failover cannot replace a newer track in the same queue', async () => {
+  const {player:p,audio,errors}=fixture();
+  let resolve;
+  p.api.base='https://one';
+  p.onFailover=()=>new Promise(done=>{resolve=done});
+  p.start([a,b],0);
+  const pending=p.audio.onerror();
+  p.control('next');
+  const current=p.audio;
+  p.api.base='https://two';
+  resolve(true);
+  await pending;
+  assert.equal(p.current,b);
+  assert.equal(p.audio,current);
+  assert.equal(audio.length,2);
+  assert.equal(p.status,'playing');
+  assert.deepEqual(errors,[]);
   p.close();
 });
 

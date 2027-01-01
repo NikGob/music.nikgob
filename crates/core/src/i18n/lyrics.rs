@@ -106,7 +106,7 @@ pub static RU: LyricsStrings = LyricsStrings {
     state_missing: "нет текста",
     state_failed: "не отвечает",
     state_paused: "на паузе",
-    state_paused_hint: "Временно на паузе из-за ограничений или ошибок · Нажмите для настроек",
+    state_paused_hint: "Временно на паузе из-за ограничений или ошибок · Нажми для настроек",
     state_mismatch: "текст другой песни или версии",
     show_word: "По словам",
     show_line: "По строкам",

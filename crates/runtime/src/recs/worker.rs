@@ -149,7 +149,7 @@ impl Worker {
         let track = self.recs_song_of(track);
         // A short track's outro is no early skip.
         let ended = if complete { Ended::Complete } else { nikgob_recs::session::skip_ended(position_ms, duration_ms) };
-        self.new_ended(track, ended);
+        self.new_ended(track, ended, position_ms, duration_ms);
         let r = &mut self.recs;
         r.session.end_at(track, ended, position_ms, duration_ms, None);
         let skip_x = r.skip_x.take();

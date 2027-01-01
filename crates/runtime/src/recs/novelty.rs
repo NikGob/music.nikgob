@@ -155,13 +155,18 @@ impl Worker {
     }
 
     /// How a start ended: a new song's outcome goes into the log; heard
-    /// out twice, it is offered to be kept.
-    pub(crate) fn new_ended(&mut self, track: TrackId, ended: Ended) {
+    /// out twice, it is offered to be kept. A late skip before half of the
+    /// track was heard counts as a half-weight negative (`Heard::Late`).
+    pub(crate) fn new_ended(&mut self, track: TrackId, ended: Ended, position_ms: u32, duration_ms: Option<u32>) {
         let Some(p) = self.recs.newlog.playing.take_if(|p| p.track == track) else { return };
         let heard = match ended {
             Ended::Complete => Heard::Complete,
             Ended::Early => Heard::Early,
-            Ended::Late | Ended::Open => return,
+            Ended::Late => match duration_ms {
+                Some(d) if d > 0 && u64::from(position_ms) * 2 < u64::from(d) => Heard::Late,
+                _ => return,
+            },
+            Ended::Open => return,
         };
         self.push_new(&p, heard);
         if heard == Heard::Complete && self.recs.newlog.log.keep_offer_due(&p.song) {
@@ -212,5 +217,65 @@ impl Worker {
             self.recs.newlog.bans += 1;
         }
         self.new_log_save();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_worker() -> (Worker, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        let worker = Worker::new(
+            crate::RuntimeConfig {
+                library: nikgob_library::Library::open_in_memory().unwrap(),
+                streams: Vec::new(),
+                library_dir: dir.path().to_path_buf(),
+                prefs: nikgob_view::Prefs::default(),
+                prefs_path: None,
+                settings_path: None,
+                import: None,
+            },
+            Box::new(crate::NullPlayback),
+            std::sync::Arc::new(parking_lot::RwLock::new(nikgob_view::ViewState::default())),
+            std::sync::Arc::new(|| {}),
+            tx,
+        );
+        (worker, dir)
+    }
+
+    fn playing(track: TrackId) -> Playing {
+        Playing {
+            track,
+            song: "song-key".into(),
+            artist: "artist-key".into(),
+            title: "Song".into(),
+            source: Some(Source::YoutubeRadio),
+            vector: None,
+            profile: Some(1),
+            seeds: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn new_ended_records_late_skip_under_half_and_ignores_over_half() {
+        let (mut worker, _dir) = test_worker();
+        let t1 = TrackId::new();
+        worker.recs.newlog.playing = Some(playing(t1));
+        worker.new_ended(t1, Ended::Late, 45_000, Some(180_000));
+        assert_eq!(worker.recs.newlog.log.events.len(), 1);
+        assert_eq!(worker.recs.newlog.log.events[0].heard, Heard::Late);
+
+        // At or past 50% (or unknown duration): not logged as negative.
+        let t2 = TrackId::new();
+        worker.recs.newlog.playing = Some(playing(t2));
+        worker.new_ended(t2, Ended::Late, 90_000, Some(180_000));
+        assert_eq!(worker.recs.newlog.log.events.len(), 1);
+
+        let t3 = TrackId::new();
+        worker.recs.newlog.playing = Some(playing(t3));
+        worker.new_ended(t3, Ended::Late, 45_000, None);
+        assert_eq!(worker.recs.newlog.log.events.len(), 1);
     }
 }

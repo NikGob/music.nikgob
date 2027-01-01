@@ -693,8 +693,9 @@ impl Worker {
         self.recs.discover.force = false;
         let recs = snap.recs();
         let DiscoverySeeds { mut tracks, artists, profiles } = recs.discovery_seeds();
+        let recs_time = super::recs_now();
         // A seed whose finds keep flopping seeds less (the log of new music).
-        let trusts = self.recs.newlog.log.seed_trusts();
+        let trusts = self.recs.newlog.log.seed_trusts(recs_time);
         for t in &mut tracks {
             t.1 *= trusts.get(&t.0).copied().unwrap_or(1.0);
         }
@@ -793,7 +794,7 @@ impl Worker {
             steps.extend(a);
         }
         // …and every source by the share its draw gives it.
-        let shares = self.recs.newlog.log.source_shares(&mut nikgob_recs::rng::Rng::new(fastrand::u64(..)));
+        let shares = self.recs.newlog.log.source_shares(recs_time, &mut nikgob_recs::rng::Rng::new(fastrand::u64(..)));
         log::info!("discover: the sources' shares {shares:?}");
         pass.steps.extend(by_shares(steps, &shares));
         // New releases: Deezer dates albums to the day.

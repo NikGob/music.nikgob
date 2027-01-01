@@ -889,18 +889,18 @@ const GRAPH_WEIGHT: f32 = 0.5;
 /// graph links it to. None of an artist kept out ([`banned`]).
 pub(super) fn candidates(snap: &Snapshot, pool: &[StreamTrack], sources: &HashMap<String, nikgob_recs::Source>, log: &nikgob_recs::NewLog, seed: u64) -> Vec<NewCandidate> {
     use nikgob_recs::{GraphSource, Source, stream_song_key};
-    let shares = log.source_shares(&mut nikgob_recs::rng::Rng::new(seed ^ 0x736f_7572_6365));
+    let now = snap.model.now();
+    let shares = log.source_shares(now, &mut nikgob_recs::rng::Rng::new(seed ^ 0x736f_7572_6365));
     let share = |s: Option<Source>| s.and_then(|s| shares.get(&s).copied()).unwrap_or(1.0 / nikgob_recs::novelty::SOURCES.len() as f32);
     let graph: HashMap<String, &super::graph::GraphFind> = snap.graph_new.iter().map(|f| (stream_song_key(&f.track), f)).collect();
     let near = |key: &str| -> Vec<usize> { graph.get(key).map(|f| f.near.iter().filter_map(|(t, _)| snap.model.position(*t)).collect()).unwrap_or_default() };
-    let trusts = log.seed_trusts();
+    let trusts = log.seed_trusts(now);
     let candidate = |t: &StreamTrack, near: Vec<usize>, weight: f32| {
         let trust = seeds_trust(snap, &trusts, &near);
         new_candidate(snap, t, near, weight * trust)
     };
     let mut seen: HashSet<String> = HashSet::new();
     let mut out = Vec::new();
-    let now = snap.model.now();
     let found: Vec<&StreamTrack> = pool.iter().filter(|t| snap.is_new(t) && !banned(log, t, now)).collect();
     let len = found.len().max(1) as f32;
     for (k, t) in found.into_iter().enumerate() {
@@ -988,7 +988,7 @@ fn seeds_trust(snap: &Snapshot, trusts: &HashMap<TrackId, f32>, near: &[usize]) 
 pub(super) fn niche_candidates(snap: &Snapshot, found: &super::niche::NicheFound, log: &nikgob_recs::NewLog) -> Vec<NewCandidate> {
     let len = found.tracks.len().max(1) as f32;
     let now = snap.model.now();
-    let trusts = log.seed_trusts();
+    let trusts = log.seed_trusts(now);
     found
         .tracks
         .iter()
@@ -1010,10 +1010,11 @@ pub(super) fn niche_candidates(snap: &Snapshot, found: &super::niche::NicheFound
 fn new_for(snap: &Snapshot, input: &BuildInput, log: &nikgob_recs::NewLog, cands: &[NewCandidate], m: &Mix, seed: u64, used: &mut HashSet<String>) -> (Vec<StreamTrack>, mix_new::NewMode) {
     let tracks: Vec<TrackId> = m.tracks.iter().map(|&i| snap.model.id(i)).collect();
     let profile = profile_of(snap, &tracks);
+    let now = snap.model.now();
     let appetite = (!log.events.is_empty() && !snap.model.profiles.is_empty()).then(|| {
         let key = profile.and_then(|j| snap.model.profiles.list.get(j)).map(|p| p.key);
         let background = profile.is_some_and(|j| snap.model.is_background_profile(j));
-        log.share(key, background, &mut nikgob_recs::rng::Rng::new(seed))
+        log.share(key, background, now, &mut nikgob_recs::rng::Rng::new(seed))
     });
     let (chosen, mode) = mix_new::take(&snap.model, Some(snap.index.as_ref()), m, cands, appetite, input.new_share, used);
     (chosen.into_iter().map(|c| c.track.clone()).collect(), mode)

@@ -7,7 +7,8 @@
 	import ThemeToggle from '$lib/components/ThemeToggle.svelte';
 	import { useLocale } from '$lib/locale.svelte';
 	import type { PageData } from './$types';
-	import { resolveTvPair, shouldScrubTvUrl } from '$lib/tv-pair';
+	import { isAndroidUserAgent } from '$lib/mesh-pair';
+	import { buildAndroidTvPairIntent, resolveTvPair, shouldScrubTvUrl } from '$lib/tv-pair';
 
 	let { data }: { data: PageData } = $props();
 	const i18n = useLocale();
@@ -15,29 +16,61 @@
 	let toast = $state<Toast | null>(null);
 	let toastSeq = 0;
 	let copied = $state(false);
-	let copyReset: ReturnType<typeof setTimeout> | null = null;
+	let copyAttempt = 0;
+	let copyReset: ReturnType<typeof setTimeout> | undefined;
+	let launchTimer: ReturnType<typeof setTimeout> | undefined;
 	let mountedPair = $state<ReturnType<typeof resolveTvPair> | null>(null);
 	const pair = $derived(mountedPair ?? data);
+	const isAndroid = isAndroidUserAgent(
+		typeof navigator !== 'undefined' ? navigator.userAgent : undefined
+	);
+	const openHref = $derived(isAndroid ? buildAndroidTvPairIntent(pair.code) : pair.deepLink);
 
 	function notify(text: string): void {
 		toast = { id: ++toastSeq, text };
 	}
 
-	async function copyCode(): Promise<void> {
-		if (!pair.code) return;
+	function onOpen(): void {
+		clearTimeout(launchTimer);
+		notify(i18n.t.tvOpeningToast);
+	}
+
+	function legacyCopy(text: string): boolean {
+		const area = document.createElement('textarea');
+		area.value = text;
+		area.readOnly = true;
+		area.style.position = 'fixed';
+		area.style.opacity = '0';
 		try {
-			await navigator.clipboard.writeText(pair.code);
-			copied = true;
-			notify(i18n.t.tvCodeCopied);
-			if (copyReset) clearTimeout(copyReset);
-			copyReset = setTimeout(() => {
-				copied = false;
-				copyReset = null;
-			}, 2000);
+			document.body.appendChild(area);
+			area.select();
+			return document.execCommand('copy');
 		} catch {
-			copied = false;
-			notify(i18n.t.copyFailed);
+			return false;
+		} finally {
+			area.remove();
 		}
+	}
+
+	async function copyCode(): Promise<void> {
+		const { code } = pair;
+		if (!code) return;
+		const attempt = ++copyAttempt;
+		let ok = false;
+		try {
+			if (navigator.clipboard && window.isSecureContext) {
+				await navigator.clipboard.writeText(code);
+				ok = true;
+			}
+		} catch {
+			// A browser may expose the Clipboard API but deny the write.
+		}
+
+		if (attempt !== copyAttempt || code !== pair.code) return;
+		copied = ok || legacyCopy(code);
+		notify(copied ? i18n.t.tvCodeCopied : i18n.t.tvCopyCodeFailed);
+		clearTimeout(copyReset);
+		if (copied) copyReset = setTimeout(() => (copied = false), 2000);
 	}
 
 	onMount(() => {
@@ -49,16 +82,18 @@
 			url.hash = '';
 			window.history.replaceState(null, '', url.pathname + url.search);
 		}
-		let launchTimer: ReturnType<typeof setTimeout> | undefined;
-		if (resolved.code) {
-			notify(i18n.t.tvOpeningToast);
+		// Only auto-launch off Android: Android must rely on the user-tapped
+		// package-pinned intent:// button instead of an automatic nikgob:// redirect.
+		if (resolved.code && !isAndroid) {
 			launchTimer = setTimeout(() => {
+				onOpen();
 				window.location.href = resolved.deepLink;
 			}, 120);
 		}
 		return () => {
+			copyAttempt++;
 			clearTimeout(launchTimer);
-			if (copyReset) clearTimeout(copyReset);
+			clearTimeout(copyReset);
 		};
 	});
 </script>
@@ -120,8 +155,8 @@
 
 			<a
 				class="btn btn-filled state press cta"
-				href={pair.deepLink}
-				onclick={() => notify(i18n.t.tvOpeningToast)}
+				href={openHref}
+				onclick={onOpen}
 			>
 				<Logo size={22} />
 				<span>{i18n.t.tvOpenApp}</span>

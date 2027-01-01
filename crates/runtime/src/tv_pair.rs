@@ -793,11 +793,19 @@ async fn wait_for_lan_api(state: &Arc<RwLock<ViewState>>, timeout: Duration) -> 
 }
 
 impl Worker {
+    /// Aborts any in-flight Quick Connect TV pairing network/bind task.
+    pub(crate) fn abort_tv_pair_task(&mut self) {
+        if let Some(handle) = self.tv_pair_task.take() {
+            handle.abort();
+        }
+    }
+
     /// Stores a 6-digit pairing code arrived via deep link (`nikgob://tv-pair?code=...`
     /// or `https://music.nikgob.com/tv?code=...`) so Desktop and Mobile auto-open
     /// the Quick Connect TV dialog pre-filled with it.
     pub(crate) fn open_tv_pair_code(&mut self, code: String) {
         self.tv_pair_gen = self.tv_pair_gen.wrapping_add(1);
+        self.abort_tv_pair_task();
         self.clear_pending_tv_tokens();
         self.publish(move |s| {
             s.tv_pair.pending_seq = s.tv_pair.pending_seq.wrapping_add(1);
@@ -809,6 +817,7 @@ impl Worker {
     /// Resets TV pairing status and clears any pending deep-link code.
     pub(crate) fn clear_tv_pair(&mut self) {
         self.tv_pair_gen = self.tv_pair_gen.wrapping_add(1);
+        self.abort_tv_pair_task();
         self.clear_pending_tv_tokens();
         self.publish(|s| {
             s.tv_pair.status = TvPairStatus::Idle;
@@ -821,6 +830,26 @@ impl Worker {
         self.publish(move |s| s.tv_pair.status = TvPairStatus::Error(msg));
         self.toast_err(toast_msg, None);
     }
+}
+
+/// Records a durable revocation tombstone for a TV pairing token whose relay
+/// approval raced with user cancellation, ensuring neither this device nor
+/// Mesh peers can ever accept it as live.
+fn record_cancelled_tv_token_tombstone(
+    api: &mut ApiSettings,
+    mut record: ApiTokenRecord,
+    now: i64,
+) -> bool {
+    if let Some(existing) = api.tokens.iter_mut().find(|t| t.id == record.id) {
+        if existing.revoked_ms.is_none() {
+            existing.revoked_ms = Some(now);
+            return true;
+        }
+        return false;
+    }
+    record.revoked_ms = Some(now);
+    api.tokens.push(record);
+    true
 }
 
 /// Atomically persists an approved TV Guest token into `api`, clamping
@@ -891,6 +920,7 @@ impl Worker {
         };
 
         self.tv_pair_gen = self.tv_pair_gen.wrapping_add(1);
+        self.abort_tv_pair_task();
         self.clear_pending_tv_tokens();
         let seq = self.tv_pair_gen;
         self.publish(|s| s.tv_pair.status = TvPairStatus::Working);
@@ -899,13 +929,14 @@ impl Worker {
         let later = self.later_tx.clone();
         let code_for_info = code.clone();
 
-        self.streaming.rt.spawn(async move {
+        self.tv_pair_task = Some(self.streaming.rt.spawn(async move {
             let client = match build_http_client() {
                 Ok(c) => c,
                 Err(e) => {
                     log::error!("tv_pair: http client build failed: {e}");
                     let _ = later.send(Later::new("tv pair client error", move |w| {
                         if w.tv_pair_gen == seq {
+                            w.tv_pair_task = None;
                             let msg = mesh_in(w.locale()).tv_pair_err_network.to_owned();
                             w.tv_pair_fail(msg);
                         }
@@ -919,6 +950,7 @@ impl Worker {
                 if w.tv_pair_gen != seq {
                     return;
                 }
+                w.tv_pair_task = None;
                 let info = match info_res {
                     Ok(info) => info,
                     Err(e) => {
@@ -929,7 +961,7 @@ impl Worker {
                 };
                 w.tv_pair_prepare_and_approve(seq, client, api_base, code, remote, validated_host, info);
             }));
-        });
+        }));
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1046,13 +1078,15 @@ impl Worker {
         let state_arc = Arc::clone(&self.state);
         let later = self.later_tx.clone();
 
-        self.streaming.rt.spawn(async move {
+        self.abort_tv_pair_task();
+        self.tv_pair_task = Some(self.streaming.rt.spawn(async move {
             if let Err(bind_err) = wait_for_lan_api(&state_arc, API_BIND_WAIT).await {
                 let _ = later.send(Later::new("tv pair api wait failed", move |w| {
                     w.remove_pending_tv_token(&token_id);
                     if w.tv_pair_gen != seq {
                         return;
                     }
+                    w.tv_pair_task = None;
                     let msg = bind_err.unwrap_or_else(|| mesh_in(w.locale()).tv_pair_err_api_start.to_owned());
                     w.tv_pair_fail(msg);
                 }));
@@ -1061,6 +1095,9 @@ impl Worker {
 
             let res = post_pair_approve(&client, &api_base, &payload).await;
             let _ = later.send(Later::new("tv pair approve done", move |w| {
+                if w.tv_pair_gen == seq {
+                    w.tv_pair_task = None;
+                }
                 match res {
                     Ok(()) if w.tv_pair_gen == seq => {
                         let observed_used = w
@@ -1091,7 +1128,14 @@ impl Worker {
                         }
                     }
                     Ok(()) => {
+                        // Approval completed on the wire after cancellation: drop from
+                        // pending memory and persist a revoked tombstone so neither this
+                        // device nor Mesh peers can accept the minted credential.
                         w.remove_pending_tv_token(&token_id);
+                        let now = nikgob_library::now_ms();
+                        if w.settings_path.is_some() {
+                            let _ = w.api_save(move |a| record_cancelled_tv_token_tombstone(a, record, now));
+                        }
                     }
                     Err(e) => {
                         w.remove_pending_tv_token(&token_id);
@@ -1103,7 +1147,7 @@ impl Worker {
                     }
                 }
             }));
-        });
+        }));
     }
 }
 
@@ -1256,6 +1300,83 @@ mod tests {
         assert_eq!(slot_for_device(&m), "pi");
         m.this.kind = MeshKind::Pc;
         assert_eq!(slot_for_device(&m), "pc");
+    }
+
+    #[test]
+    fn clear_tv_pair_aborts_in_flight_task_and_tombstone_revokes_stale_minted_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        let mut worker = Worker::new(
+            crate::RuntimeConfig {
+                library: nikgob_library::Library::open_in_memory().unwrap(),
+                streams: Vec::new(),
+                library_dir: dir.path().to_path_buf(),
+                prefs: nikgob_view::Prefs::default(),
+                prefs_path: None,
+                settings_path: None,
+                import: None,
+            },
+            Box::new(crate::NullPlayback),
+            std::sync::Arc::new(parking_lot::RwLock::new(nikgob_view::ViewState::default())),
+            std::sync::Arc::new(|| {}),
+            tx,
+        );
+        struct DropNotify(crossbeam_channel::Sender<()>);
+        impl Drop for DropNotify {
+            fn drop(&mut self) {
+                let _ = self.0.send(());
+            }
+        }
+        let ran = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ran_bg = std::sync::Arc::clone(&ran);
+        let (done_tx, done_rx) = crossbeam_channel::bounded(1);
+        let notify = DropNotify(done_tx);
+        let handle = worker.streaming.rt.spawn(async move {
+            let _notify = notify;
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            ran_bg.store(true, std::sync::atomic::Ordering::SeqCst);
+        });
+        worker.tv_pair_task = Some(handle);
+        worker.add_pending_tv_token(ApiTokenView {
+            id: "pending_cancel".into(),
+            name: "LG webOS TV".into(),
+            preset: ApiPreset::Full,
+            actor: ApiActor::Guest,
+            created_ms: 1_000,
+            last_used_ms: None,
+            revoked: false,
+            hash: nikgob_core::api_token::hash("nk_pending_cancel"),
+        });
+
+        worker.clear_tv_pair();
+        assert!(worker.tv_pair_task.is_none());
+        assert!(worker.state.read().api.pending_token_ids.is_empty());
+        assert!(
+            done_rx.recv_timeout(Duration::from_secs(2)).is_ok(),
+            "clear_tv_pair must abort the in-flight task promptly"
+        );
+        assert!(!ran.load(std::sync::atomic::Ordering::SeqCst));
+
+        // If a relay approval somehow arrived after cancellation, tombstoning
+        // records it revoked rather than live.
+        let mut api = ApiSettings::default();
+        let minted = ApiTokenRecord {
+            id: "stale_tv_tok".into(),
+            name: "LG webOS TV".into(),
+            preset: ApiPreset::Full,
+            actor: ApiActor::Guest,
+            hash: nikgob_core::api_token::hash("nk_stale_tv"),
+            created_ms: 1_000,
+            last_used_ms: None,
+            revoked_ms: None,
+        };
+        assert!(record_cancelled_tv_token_tombstone(&mut api, minted.clone(), 2_000));
+        assert_eq!(api.tokens.len(), 1);
+        assert_eq!(api.tokens[0].revoked_ms, Some(2_000));
+        assert!(
+            !record_cancelled_tv_token_tombstone(&mut api, minted, 3_000),
+            "already tombstoned token is idempotent"
+        );
     }
 
     #[tokio::test]

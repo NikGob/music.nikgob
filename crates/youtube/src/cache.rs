@@ -42,7 +42,7 @@ pub struct AudioCache {
 }
 
 /// A video id fit for a file name (YouTube ids are `[A-Za-z0-9_-]{11}`).
-fn safe(id: &str) -> Option<&str> {
+pub(crate) fn safe(id: &str) -> Option<&str> {
     (!id.is_empty()
         && id.len() <= 64
         && id
@@ -197,11 +197,46 @@ impl AudioCache {
             }
             if std::fs::remove_file(&f.0).is_ok() {
                 total = total.saturating_sub(f.1);
-                if let Some(id) = f.0.file_name().and_then(|n| n.to_str()).and_then(|n| n.split('.').next()) {
-                    let _ = std::fs::remove_file(dir.join(format!("{id}.json")));
-                }
+                Self::remove_matching_note(&dir, &f.0);
                 log::debug!("youtube: cache dropped {}", f.0.display());
             }
+        }
+    }
+
+    /// Removes `{id}.json` only when `removed` is a media file (`{id}.{itag}.{ext}`
+    /// with `.webm` or `.m4a`) whose `(itag, ext)` matches the active `Note` (or
+    /// when `{id}.json` fails to parse). Dropping `.part` files never touches `{id}.json`.
+    fn remove_matching_note(dir: &Path, removed: &Path) {
+        let Some(file_ext) = removed.extension().and_then(|e| e.to_str()) else {
+            return;
+        };
+        if !matches!(file_ext, "webm" | "m4a") {
+            return;
+        }
+        let Some(name) = removed.file_name().and_then(|n| n.to_str()) else {
+            return;
+        };
+        let mut parts = name.split('.');
+        let (Some(id), Some(itag_str), Some(parsed_ext), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            return;
+        };
+        if parsed_ext != file_ext {
+            return;
+        }
+        let note_path = dir.join(format!("{id}.json"));
+        let Ok(bytes) = std::fs::read(&note_path) else {
+            return;
+        };
+        let matches_or_corrupt = match serde_json::from_slice::<Note>(&bytes) {
+            Ok(note) => {
+                itag_str.parse::<u32>().ok() == Some(note.itag) && ext(&note.format) == file_ext
+            }
+            Err(_) => true,
+        };
+        if matches_or_corrupt {
+            let _ = std::fs::remove_file(&note_path);
         }
     }
 
@@ -371,5 +406,68 @@ mod tests {
         c.store("short", &resolved(10), &mut &[1; 10][..]);
         std::fs::write(tmp.path().join("short.251.webm"), [1; 9]).unwrap();
         assert!(!c.has("short"));
+    }
+
+    #[test]
+    fn evict_keeps_active_note_when_dropping_stale_part() {
+        let tmp = tempfile::tempdir().unwrap();
+        let c = AudioCache::new();
+        c.set_dir(tmp.path().to_path_buf());
+        c.store("abc", &resolved(10), &mut &[1; 10][..]);
+        let part = tmp.path().join("abc.251.webm.part");
+        std::fs::write(&part, [9u8; 4]).unwrap();
+        let file = File::options().write(true).open(&part).unwrap();
+        file.set_modified(SystemTime::now() - Duration::from_secs(7200)).unwrap();
+        drop(file);
+
+        c.evict();
+        assert!(!part.exists(), "stale .part dropped");
+        assert!(tmp.path().join("abc.json").is_file(), "active note preserved");
+        assert!(c.has("abc"));
+        assert!(c.open("abc").is_some());
+    }
+
+    #[test]
+    fn evict_only_deletes_note_matching_removed_itag_and_ext_or_corrupt() {
+        let tmp = tempfile::tempdir().unwrap();
+        let c = AudioCache::new();
+        c.set_dir(tmp.path().to_path_buf());
+        c.set_limit(100);
+
+        // Older m4a itag 140 cached first, then overwritten by newer webm itag 251.
+        let m4a = Resolved {
+            format: format::M4A,
+            itag: 140,
+            bitrate: 128_000,
+            ..resolved(10)
+        };
+        c.store("vid", &m4a, &mut &[2; 10][..]);
+        let old_path = tmp.path().join("vid.140.m4a");
+        let file = File::options().write(true).open(&old_path).unwrap();
+        file.set_modified(SystemTime::now() - Duration::from_secs(600)).unwrap();
+        drop(file);
+
+        c.store("vid", &resolved(10), &mut &[3; 10][..]);
+        assert!(old_path.is_file());
+        assert!(tmp.path().join("vid.251.webm").is_file());
+
+        // Shrink limit to evict only the older itag 140 file: active note must remain!
+        c.set_limit(10);
+        assert!(!old_path.exists(), "old itag evicted");
+        assert!(tmp.path().join("vid.251.webm").is_file());
+        assert!(tmp.path().join("vid.json").is_file(), "active note for itag 251 kept");
+        assert!(c.has("vid"));
+
+        // Evicting the active itag 251 file removes its matching note.
+        c.set_limit(0);
+        assert!(!tmp.path().join("vid.251.webm").exists());
+        assert!(!tmp.path().join("vid.json").exists(), "matching note removed");
+
+        // Corrupt JSON note is cleaned up when its media file is evicted.
+        std::fs::write(tmp.path().join("bad.251.webm"), [4u8; 10]).unwrap();
+        std::fs::write(tmp.path().join("bad.json"), b"not valid json").unwrap();
+        c.evict();
+        assert!(!tmp.path().join("bad.251.webm").exists());
+        assert!(!tmp.path().join("bad.json").exists(), "corrupt note cleaned up");
     }
 }

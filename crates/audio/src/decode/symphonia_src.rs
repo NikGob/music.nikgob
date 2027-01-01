@@ -68,6 +68,7 @@ pub(crate) struct SymphoniaSource {
     rate: u32,
     channels: usize,
     time_base: TimeBase,
+    has_time_base: bool,
     /// Timeline origin in frames (Opus pre-skip, otherwise 0).
     origin: i64,
     total: Option<u64>,
@@ -240,8 +241,10 @@ impl SymphoniaSource {
 
     /// Timeline end of a packet.
     fn packet_end(&self, packet: &Packet) -> i64 {
-        self.ts_to_frames(packet.pts) + self.dur_to_frames(packet.dur.get() as i64) - self.origin
-            + self.pts_fix
+        self.ts_to_frames(packet.pts)
+            .saturating_add(self.dur_to_frames(packet.dur.get() as i64))
+            .saturating_sub(self.origin)
+            .saturating_add(self.pts_fix)
     }
 
     /// Matroska seek: skip whole packets up to the one holding timeline
@@ -336,6 +339,8 @@ impl SymphoniaSource {
             (Dec::Sym(decoder), 0)
         };
 
+        let has_time_base = track.time_base.is_some();
+        let codec = params.codec;
         let time_base = track
             .time_base
             .unwrap_or_else(|| TimeBase::try_from_recip(rate.max(1)).unwrap_or_default());
@@ -347,9 +352,10 @@ impl SymphoniaSource {
             rate,
             channels,
             time_base,
+            has_time_base,
             origin,
             total: None,
-            preroll: preroll_frames(params.codec, rate.max(1)),
+            preroll: preroll_frames(codec, rate.max(1)),
             emitted: 0,
             resync: true,
             skip_to: 0,
@@ -363,7 +369,7 @@ impl SymphoniaSource {
             held: None,
             demuxed_end: i64::MIN,
         };
-        source.emitted = source.ts_to_frames(start_ts) - origin;
+        source.emitted = source.ts_to_frames(start_ts).saturating_sub(origin);
 
         // Parameters can be incomplete (some containers only know the format
         // from the first decoded buffer): decode ahead to learn it.
@@ -386,6 +392,10 @@ impl SymphoniaSource {
                 source.rate, source.channels
             )));
         }
+        if !source.has_time_base {
+            source.time_base = TimeBase::try_from_recip(source.rate).unwrap_or_default();
+        }
+        source.preroll = preroll_frames(codec, source.rate);
 
         source.total = num_frames
             .map(|n| n.saturating_sub(origin as u64))
@@ -441,6 +451,9 @@ impl SymphoniaSource {
                 let (rate, channels) = (spec.rate(), spec.channels().count());
                 if self.rate == 0 {
                     self.rate = rate;
+                    if !self.has_time_base && rate > 0 {
+                        self.time_base = TimeBase::try_from_recip(rate).unwrap_or_default();
+                    }
                 }
                 if self.channels == 0 {
                     self.channels = channels;
@@ -551,14 +564,17 @@ impl FrameSource for SymphoniaSource {
             if packet.track_id != self.track_id {
                 continue;
             }
-            // Every packet, the ones read while learning the format too.
-            self.demuxed_end = self.demuxed_end.max(self.packet_end(&packet));
             let frames = match self.decode_packet(&packet) {
                 Ok(frames) => {
                     self.bad_packets = 0;
+                    // Every packet, computed after `decode_packet` has learned `rate`/`time_base`.
+                    self.demuxed_end = self.demuxed_end.max(self.packet_end(&packet));
                     frames
                 }
                 Err(e @ (DecodeError::Format(_) | DecodeError::Io(_))) => {
+                    if self.rate > 0 {
+                        self.demuxed_end = self.demuxed_end.max(self.packet_end(&packet));
+                    }
                     self.bad_packets += 1;
                     log::warn!("skipping undecodable packet: {e}");
                     if self.bad_packets > MAX_BAD_PACKETS {
@@ -572,23 +588,24 @@ impl FrameSource for SymphoniaSource {
                 Err(e) => return Err(e),
             };
             if self.resync {
-                let first = self.ts_to_frames(packet.pts)
-                    + self.dur_to_frames(packet.trim_start.get() as i64)
-                    - self.origin;
+                let first = self
+                    .ts_to_frames(packet.pts)
+                    .saturating_add(self.dur_to_frames(packet.trim_start.get() as i64))
+                    .saturating_sub(self.origin);
                 // Within a millisecond of the exact start: it is the start,
                 // and the difference is the delay's rounding.
                 if let Some(exact) = self.exact_start.take()
-                    && (first - exact).abs() <= i64::from(self.rate / 1000)
+                    && first.saturating_sub(exact).unsigned_abs() <= u64::from(self.rate / 1000)
                 {
-                    self.pts_fix = exact - first;
+                    self.pts_fix = exact.saturating_sub(first);
                 }
-                self.emitted = first + self.pts_fix;
+                self.emitted = first.saturating_add(self.pts_fix);
                 self.resync = false;
             }
             let ch = self.channels;
             let frames_i = frames as i64;
-            let drop = (self.skip_to - self.emitted).clamp(0, frames_i) as usize;
-            self.emitted += frames_i;
+            let drop = self.skip_to.saturating_sub(self.emitted).clamp(0, frames_i) as usize;
+            self.emitted = self.emitted.saturating_add(frames_i);
             if drop < frames {
                 out.extend_from_slice(&self.scratch[drop * ch..frames * ch]);
                 return Ok(ReadStatus::Data);

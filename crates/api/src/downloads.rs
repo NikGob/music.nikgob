@@ -42,6 +42,10 @@ const SOURCES_WAIT: Duration = Duration::from_secs(75);
 const ALBUM_WAIT: Duration = Duration::from_secs(10);
 /// Service albums one request may name at most (each is a lookup).
 pub const REMOTE_ALBUMS_MAX: usize = 20;
+/// Library track IDs (or service track IDs) one request may name at most.
+pub const TRACK_IDS_MAX: usize = 1_000;
+/// Library album IDs one request may name at most.
+pub const ALBUM_IDS_MAX: usize = 100;
 /// Wishlist items listed at most.
 const WISHLIST_SHOWN: usize = 50;
 
@@ -305,6 +309,11 @@ pub fn album_want(r: &RemoteId, album: Option<&nikgob_core::streaming::StreamAlb
     Want { line, card, tracks: n, known_ms: known, unknown, release: Some(r.to_string()), command: Some(Command::DownloadStreamAlbum(r.clone())), sure }
 }
 
+fn dedup_preserve<T: Eq + std::hash::Hash + Clone>(items: Vec<T>) -> Vec<T> {
+    let mut seen = HashSet::with_capacity(items.len());
+    items.into_iter().filter(|x| seen.insert(x.clone())).collect()
+}
+
 /// Asks the player to download songs and albums: at once when the request
 /// is small, else as a card in Confirm for the owner.
 #[utoipa::path(
@@ -317,11 +326,28 @@ pub fn album_want(r: &RemoteId, album: Option<&nikgob_core::streaming::StreamAlb
 )]
 pub async fn enqueue(State(sh): State<Arc<Shared>>, Extension(caller): Extension<Caller>, bytes: Bytes) -> Result<Json<EnqueueAnswer>, ApiError> {
     let b: EnqueueBody = body(&bytes)?;
+    if b.track_ids.len() > TRACK_IDS_MAX {
+        return Err(ApiError::of(StatusCode::BAD_REQUEST, "too_many", format!("No more than {TRACK_IDS_MAX} tracks at a time")));
+    }
+    if b.album_ids.len() > ALBUM_IDS_MAX {
+        return Err(ApiError::of(StatusCode::BAD_REQUEST, "too_many", format!("No more than {ALBUM_IDS_MAX} albums at a time")));
+    }
+    if b.remote_track_ids.len() > TRACK_IDS_MAX {
+        return Err(ApiError::of(StatusCode::BAD_REQUEST, "too_many", format!("No more than {TRACK_IDS_MAX} service tracks at a time")));
+    }
     let bad = |what: &str, s: &str| ApiError::bad_request(format!("Invalid {what} id: {s}"));
-    let tracks: Vec<TrackId> = b.track_ids.iter().map(|s| s.trim().parse().map_err(|_| bad("track", s))).collect::<Result<_, _>>()?;
-    let albums: Vec<ReleaseId> = b.album_ids.iter().map(|s| s.trim().parse().map_err(|_| bad("album", s))).collect::<Result<_, _>>()?;
-    let remote_tracks: Vec<RemoteId> = b.remote_track_ids.iter().map(|s| remote_id(s).ok_or_else(|| bad("service", s))).collect::<Result<_, _>>()?;
-    let remote_albums: Vec<RemoteId> = b.remote_album_ids.iter().map(|s| remote_id(s).ok_or_else(|| bad("service", s))).collect::<Result<_, _>>()?;
+    let tracks: Vec<TrackId> = dedup_preserve(
+        b.track_ids.iter().map(|s| s.trim().parse().map_err(|_| bad("track", s))).collect::<Result<Vec<_>, _>>()?,
+    );
+    let albums: Vec<ReleaseId> = dedup_preserve(
+        b.album_ids.iter().map(|s| s.trim().parse().map_err(|_| bad("album", s))).collect::<Result<Vec<_>, _>>()?,
+    );
+    let remote_tracks: Vec<RemoteId> = dedup_preserve(
+        b.remote_track_ids.iter().map(|s| remote_id(s).ok_or_else(|| bad("service", s))).collect::<Result<Vec<_>, _>>()?,
+    );
+    let remote_albums: Vec<RemoteId> = dedup_preserve(
+        b.remote_album_ids.iter().map(|s| remote_id(s).ok_or_else(|| bad("service", s))).collect::<Result<Vec<_>, _>>()?,
+    );
     if tracks.is_empty() && albums.is_empty() && remote_tracks.is_empty() && remote_albums.is_empty() {
         return Err(ApiError::bad_request("Nothing to download"));
     }
@@ -527,5 +553,10 @@ mod tests {
         // Listed without songs: unsure.
         a.tracks.clear();
         assert!(!album_want(&r, Some(&a)).sure);
+    }
+
+    #[test]
+    fn dedup_preserve_keeps_first_occurrence_order() {
+        assert_eq!(dedup_preserve(vec![3, 1, 3, 2, 1, 4]), vec![3, 1, 2, 4]);
     }
 }

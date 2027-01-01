@@ -34,7 +34,7 @@ function reject(res,status) {
 // a general proxy. Forward only client-supplied credentials and range headers.
 function relay(req,res,path) {
   const routes = {
-    GET:/^\/v1\/(token|state|events|queue|search|playlists|(?:albums|playlists)\/[\w-]+|tracks\/[\w-]+(?:\/lyrics)?|media\/(?:tracks\/[\w-]+\/audio|albums\/[\w-]+\/cover))$/,
+    GET:/^\/v1\/(token|state|events|queue|search|tracks|albums|playlists|(?:albums|playlists)\/[\w-]+|tracks\/[\w-]+(?:\/lyrics)?|media\/(?:tracks\/[\w-]+\/audio|albums\/[\w-]+\/cover))$/,
     POST:/^\/v1\/(player\/(play|pause|resume|toggle|next|previous|seek)|queue\/\d+\/play)$/,
     PUT:/^\/v1\/player\/(volume|mode)$/
   }
@@ -47,9 +47,16 @@ function relay(req,res,path) {
     if (req.headers[key]) headers[key]=req.headers[key]
   }
   const client = upstream.protocol==='https:' ? https : http
+  const isCover = req.method==='GET' && /^\/v1\/media\/albums\/[\w-]+\/cover$/.test(path)
   const forward = client.request(upstream,{method:req.method,path:req.url,headers}, response=>{
     if (response.statusCode>=300 && response.statusCode<400) {
+      const loc = response.headers.location
       response.resume()
+      if (isCover && response.statusCode===307 && typeof loc==='string' && /^https?:\/\/[^\r\n]+$/i.test(loc)) {
+        res.setHeader('Location', loc)
+        res.writeHead(307).end()
+        return
+      }
       return reject(res,502)
     }
     for (const key of ['content-type','content-range','accept-ranges','content-length']) {

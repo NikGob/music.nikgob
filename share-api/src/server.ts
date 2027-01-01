@@ -217,6 +217,7 @@ function isTrustedShareApiKey(req: IncomingMessage): { requiredKey: string | und
 }
 
 function sendJson(res: ServerResponse, status: number, body: unknown, extraHeaders?: Record<string, string>): void {
+	if (res.writableEnded || res.destroyed) return;
 	const data = JSON.stringify(body);
 	res.writeHead(status, {
 		'Content-Type': 'application/json; charset=utf-8',
@@ -226,6 +227,36 @@ function sendJson(res: ServerResponse, status: number, body: unknown, extraHeade
 		...extraHeaders
 	});
 	res.end(data);
+}
+
+function scheduleUnreadBodyTeardown(req: IncomingMessage, res: ServerResponse): void {
+	// RFC 9112 §9.6 graceful teardown: let the client read the error response before
+	// bounding/discarding unread bytes so TCP RST does not race the 401/413/415/429 JSON.
+	req.on('error', () => {});
+	res.once('finish', () => {
+		if (req.readableEnded || req.destroyed) return;
+		let discarded = 0;
+		const maxDiscardBytes = 16 * 1024 * 1024;
+		const teardown = () => {
+			clearTimeout(timer);
+			req.off('data', onDiscard);
+			req.socket?.destroy();
+		};
+		const onDiscard = (chunk: Buffer) => {
+			discarded += chunk.byteLength;
+			if (discarded > maxDiscardBytes) teardown();
+		};
+		const timer = setTimeout(teardown, 250);
+		timer.unref();
+		const cleanup = () => {
+			clearTimeout(timer);
+			req.off('data', onDiscard);
+		};
+		req.on('data', onDiscard);
+		req.once('end', cleanup);
+		req.once('close', cleanup);
+		req.resume();
+	});
 }
 
 function sendPowError(
@@ -258,38 +289,83 @@ function acceptPowReceipt(
 	return false;
 }
 
-async function readBody(
+export async function readBody(
 	req: IncomingMessage,
 	maxBytes: number
-): Promise<{ ok: true; text: string } | { ok: false; status: number; error: string }> {
+): Promise<
+	{ ok: true; text: string } | { ok: false; status: number; error: string; closeConnection?: boolean }
+> {
 	const cl = Number(req.headers['content-length'] || '0');
-	if (cl > maxBytes) return { ok: false, status: 413, error: 'Payload too large' };
+	if (cl > maxBytes) return { ok: false, status: 413, error: 'Payload too large', closeConnection: true };
+	if (req.destroyed || req.aborted) {
+		return { ok: false, status: 400, error: 'Request stream aborted' };
+	}
+	if (req.readableEnded) {
+		return { ok: true, text: '' };
+	}
 
 	return await new Promise((resolve) => {
 		const chunks: Buffer[] = [];
 		let total = 0;
 		let done = false;
-		req.on('data', (chunk: Buffer) => {
+
+		const cleanup = () => {
+			req.off('data', onData);
+			req.off('end', onEnd);
+			req.off('aborted', onAborted);
+			req.off('close', onClose);
+			req.off('error', onError);
+		};
+
+		const finish = (
+			result:
+				| { ok: true; text: string }
+				| { ok: false; status: number; error: string; closeConnection?: boolean }
+		) => {
+			if (done) return;
+			done = true;
+			cleanup();
+			resolve(result);
+		};
+
+		const onData = (chunk: Buffer) => {
 			if (done) return;
 			total += chunk.byteLength;
 			if (total > maxBytes) {
-				done = true;
-				resolve({ ok: false, status: 413, error: 'Payload too large' });
-				req.destroy();
+				chunks.length = 0;
+				req.pause();
+				finish({ ok: false, status: 413, error: 'Payload too large', closeConnection: true });
 				return;
 			}
 			chunks.push(chunk);
-		});
-		req.on('end', () => {
-			if (done) return;
-			done = true;
-			resolve({ ok: true, text: Buffer.concat(chunks, total).toString('utf8') });
-		});
-		req.on('error', () => {
-			if (done) return;
-			done = true;
-			resolve({ ok: false, status: 400, error: 'Failed to read body' });
-		});
+		};
+
+		const onEnd = () => {
+			finish({ ok: true, text: Buffer.concat(chunks, total).toString('utf8') });
+		};
+
+		const onAborted = () => {
+			chunks.length = 0;
+			finish({ ok: false, status: 400, error: 'Request stream aborted' });
+		};
+
+		const onClose = () => {
+			if (!req.complete) {
+				chunks.length = 0;
+				finish({ ok: false, status: 400, error: 'Request stream aborted' });
+			}
+		};
+
+		const onError = () => {
+			chunks.length = 0;
+			finish({ ok: false, status: 400, error: 'Failed to read body' });
+		};
+
+		req.on('data', onData);
+		req.on('end', onEnd);
+		req.on('aborted', onAborted);
+		req.on('close', onClose);
+		req.on('error', onError);
 	});
 }
 
@@ -444,33 +520,7 @@ export function createApiHandler(config?: ApiRuntimeConfig) {
 			});
 			const hasUnconsumedBody = Boolean(result.closeConnection) || !req.readableEnded;
 			if (hasUnconsumedBody) {
-				// RFC 9112 §9.6 graceful teardown: let the client read the error response before
-				// bounding/discarding unread bytes so TCP RST does not race the 401/413/415/429 JSON.
-				req.on('error', () => {});
-				res.once('finish', () => {
-					if (req.readableEnded || req.destroyed) return;
-					let discarded = 0;
-					const maxDiscardBytes = 16 * 1024 * 1024;
-					const teardown = () => {
-						clearTimeout(timer);
-						req.off('data', onDiscard);
-						req.socket?.destroy();
-					};
-					const onDiscard = (chunk: Buffer) => {
-						discarded += chunk.byteLength;
-						if (discarded > maxDiscardBytes) teardown();
-					};
-					const timer = setTimeout(teardown, 250);
-					timer.unref();
-					const cleanup = () => {
-						clearTimeout(timer);
-						req.off('data', onDiscard);
-					};
-					req.on('data', onDiscard);
-					req.once('end', cleanup);
-					req.once('close', cleanup);
-					req.resume();
-				});
+				scheduleUnreadBodyTeardown(req, res);
 			}
 			sendJson(res, result.status, result.body, {
 				'Cache-Control': 'no-store',
@@ -523,7 +573,12 @@ export function createApiHandler(config?: ApiRuntimeConfig) {
 			const limit = (start ? tvStartLim : approve ? tvApproveLim : tvPollLim).check(ip);
 			if (!limit.allowed) return tooMany(limit.retryAfterSec);
 			const body = await readBody(req, MAX_TV_PAIR_BODY_BYTES);
-			if (!body.ok) return reply(body.status, { error: body.error });
+			if (!body.ok) {
+				if (body.closeConnection || !req.readableEnded) {
+					scheduleUnreadBodyTeardown(req, res);
+				}
+				return reply(body.status, { error: body.error });
+			}
 			if (approve) {
 				const miss = tvCodeMissLim.peek(ip);
 				if (!miss.allowed) return tooMany(miss.retryAfterSec);
@@ -609,6 +664,9 @@ export function createApiHandler(config?: ApiRuntimeConfig) {
 
 			const body = await readBody(req, MAX_BODY_BYTES);
 			if (!body.ok) {
+				if (body.closeConnection || !req.readableEnded) {
+					scheduleUnreadBodyTeardown(req, res);
+				}
 				sendJson(res, body.status, { error: body.error });
 				return;
 			}
@@ -680,6 +738,9 @@ export function createApiHandler(config?: ApiRuntimeConfig) {
 
 			const body = await readBody(req, MAX_PLAYLIST_BODY_BYTES);
 			if (!body.ok) {
+				if (body.closeConnection || !req.readableEnded) {
+					scheduleUnreadBodyTeardown(req, res);
+				}
 				sendJson(res, body.status, { error: body.error });
 				return;
 			}

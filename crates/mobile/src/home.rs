@@ -3,7 +3,7 @@
 //! cleanly behind the floating mini-player capsule.
 
 use egui::{Id, Margin, Rect, Sense, Stroke, Ui, UiBuilder, pos2, vec2};
-use nikgob_core::i18n::{mobile, nav};
+use nikgob_core::i18n::{mobile_in, nav_in};
 use nikgob_md3e::components::paint::{self, Radii};
 use nikgob_md3e::screens::phone::PhonePages;
 use nikgob_md3e::{Icon, Theme, TypeRole};
@@ -16,10 +16,11 @@ use crate::{PageFrame, text};
 pub(crate) fn show(ui: &mut Ui, frame: PageFrame, shell: &mut PhonePages, worlds: &mut Worlds, state: &ViewState, out: &mut Vec<Command>) -> PageOut {
     let mut page = PageOut::default();
     let s = Theme::get(ui.ctx()).scheme;
+    let loc = state.prefs.resolved_locale();
     let rect = frame.rect;
     let body_top = if !state.prefs.mobile_search_in_bar {
         let bar = parts::search_rect(rect, frame.top);
-        if parts::search_bar(ui, bar, Id::new("phone-home-search")) {
+        if parts::search_bar(ui, bar, Id::new("phone-home-search"), loc) {
             page.search = true;
         }
         if let Some(r) = parts::header_shortcuts(ui, rect.right() - 16.0, bar.center().y, "phone-home-top") {
@@ -30,7 +31,7 @@ pub(crate) fn show(ui: &mut Ui, frame: PageFrame, shell: &mut PhonePages, worlds
         let head = Rect::from_min_size(pos2(rect.left(), rect.top() + frame.top), vec2(rect.width(), 52.0));
         let style = TypeRole::TitleLarge.emphasized();
         let max_w = (head.width() - 32.0 - parts::HEADER_SHORTCUTS_W - 8.0).max(48.0);
-        text::paint_line(ui, pos2(head.left() + 16.0, head.center().y - style.line_height * 0.5), nav().home, style, s.on_surface, max_w);
+        text::paint_line(ui, pos2(head.left() + 16.0, head.center().y - style.line_height * 0.5), nav_in(loc).home, style, s.on_surface, max_w);
         if let Some(r) = parts::header_shortcuts(ui, head.right() - 16.0, head.center().y, "phone-home-top") {
             page.nav = Some(r);
         }
@@ -44,7 +45,7 @@ pub(crate) fn show(ui: &mut Ui, frame: PageFrame, shell: &mut PhonePages, worlds
         .show(&mut bui, |ui| {
             ui.add_space(6.0);
             if state.network_offline {
-                offline_banner(ui, mobile().offline_banner);
+                offline_banner(ui, mobile_in(loc).offline_banner);
                 ui.add_space(8.0);
             }
             let world = worlds.show(ui, state, out);

@@ -53,6 +53,7 @@ export interface Messages {
 	readonly tvOpenApp: string;
 	readonly tvOpeningToast: string;
 	readonly tvCopyCode: string;
+	readonly tvCopyCodeFailed: string;
 	readonly tvCodeCopied: string;
 	readonly tvManualHintPrefix: string;
 	readonly tvNoCodeHint: string;
@@ -123,9 +124,10 @@ export const MESSAGES: Record<Locale, Messages> = {
 		tvOpenApp: 'Открыть в music.nikgob',
 		tvOpeningToast: 'Открываем music.nikgob…',
 		tvCopyCode: 'Скопировать код',
+		tvCopyCodeFailed: 'Не удалось скопировать код',
 		tvCodeCopied: 'Код скопирован',
-		tvManualHintPrefix: 'Открой music.nikgob → Устройства → Подключить телевизор и введи код',
-		tvNoCodeHint: 'Отсканируй QR-код на экране телевизора или открой music.nikgob → Устройства → Подключить телевизор',
+		tvManualHintPrefix: 'Открой music.nikgob → Mesh → Добавить устройство → Телевизор и введи код',
+		tvNoCodeHint: 'Отсканируй QR-код на экране телевизора или открой music.nikgob → Mesh → Добавить устройство → Телевизор',
 		tvInvalidCodeHint: 'Код в ссылке неполный. Отсканируй QR-код на телевизоре ещё раз или введи 6 цифр вручную в music.nikgob.',
 		pairTitle: 'Подключение к Mesh',
 		pairDescription: 'Подключи устройство к Mesh-сети music.nikgob',
@@ -191,9 +193,10 @@ export const MESSAGES: Record<Locale, Messages> = {
 		tvOpenApp: 'Open in music.nikgob',
 		tvOpeningToast: 'Opening music.nikgob…',
 		tvCopyCode: 'Copy code',
+		tvCopyCodeFailed: 'Could not copy code',
 		tvCodeCopied: 'Code copied',
-		tvManualHintPrefix: 'Open music.nikgob → Devices → Connect TV and enter code',
-		tvNoCodeHint: 'Scan the QR code on your TV screen or open music.nikgob → Devices → Connect TV',
+		tvManualHintPrefix: 'Open music.nikgob → Mesh → Add device → TV and enter code',
+		tvNoCodeHint: 'Scan the QR code on your TV screen or open music.nikgob → Mesh → Add device → TV',
 		tvInvalidCodeHint: 'The code in this link is incomplete. Scan the QR code on your TV again or enter the 6 digits manually in music.nikgob.',
 		pairTitle: 'Pair device',
 		pairDescription: 'Pair a device with your music.nikgob Mesh network',

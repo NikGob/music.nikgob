@@ -1026,6 +1026,9 @@ impl Worker {
         if self.effective_offline() {
             self.updater.immediate_install_requested = false;
             let msg = update_in(self.locale()).offline;
+            if self.updater.headless_daemon {
+                self.publish(|s| s.update.status = UpdateStatus::Error(msg.to_owned()));
+            }
             self.toast_err(msg, None);
             return;
         }
@@ -2301,5 +2304,52 @@ mod tests {
         clear_applying_toasts(&mut st, applying);
         assert_eq!(st.toasts.len(), 1);
         assert_eq!(st.toasts[0].id, 2);
+    }
+
+    #[test]
+    fn headless_daemon_install_now_offline_sets_update_status_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        let mut worker = Worker::new_with(
+            crate::RuntimeConfig {
+                library: nikgob_library::Library::open_in_memory().unwrap(),
+                streams: Vec::new(),
+                library_dir: dir.path().to_path_buf(),
+                prefs: nikgob_view::Prefs::default(),
+                prefs_path: None,
+                settings_path: None,
+                import: None,
+            },
+            Box::new(crate::NullPlayback),
+            std::sync::Arc::new(parking_lot::RwLock::new(nikgob_view::ViewState::default())),
+            std::sync::Arc::new(|| {}),
+            tx,
+            crate::RuntimeOptions {
+                headless_daemon: true,
+                initial_network_offline: true,
+                ..crate::RuntimeOptions::default()
+            },
+        );
+        worker.offline = true;
+        worker.publish(|s| {
+            s.update.remote_updatable = true;
+            s.update.status = UpdateStatus::Available(ReleaseOffer {
+                version: "0.3.0".into(),
+                tag: "v0.3.0".into(),
+                notes: String::new(),
+                html_url: "https://github.com/NikGob/music.nikgob/releases/tag/v0.3.0".into(),
+                asset_name: Some("nikgobd-0.3.0-linux-aarch64.tar.gz".into()),
+                asset_url: Some("https://github.com/NikGob/music.nikgob/releases/download/v0.3.0/nikgobd-0.3.0-linux-aarch64.tar.gz".into()),
+                asset_size: Some(1_000),
+                sha256: Some("a".repeat(64)),
+                can_auto_install: true,
+            });
+        });
+
+        worker.install_update_now();
+
+        let expected = update_in(worker.locale()).offline.to_owned();
+        assert_eq!(worker.state.read().update.status, UpdateStatus::Error(expected));
+        assert!(!worker.updater.immediate_install_requested);
     }
 }

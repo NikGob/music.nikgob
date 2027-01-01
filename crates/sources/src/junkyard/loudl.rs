@@ -16,7 +16,7 @@ use nikgob_core::source::{Fetched, Offer, Progress, SourceError, Want, WantScope
 use serde::Deserialize;
 
 use crate::album::{Patience, fetch_each, left_out};
-use crate::dash::{read_bytes, write_flac_segments};
+use crate::dash::write_flac_segments;
 use crate::http::{client, safe_name};
 use crate::instances::Instances;
 use crate::sniff;
@@ -95,23 +95,18 @@ impl Loudl {
                     file_url.push_str("?v=");
                     file_url.push_str(&enc(&ck));
                 }
-                let bytes = read_bytes(&self.http, &file_url, tok.as_deref()).await?;
-                if bytes.len() < 64 {
+                let mut req = self.http.get(&file_url);
+                if let Some(tok) = tok.as_deref() {
+                    req = req.header(reqwest::header::AUTHORIZATION, format!("Bearer {tok}"));
+                }
+                let resp = req.send().await.map_err(crate::http::unreachable)?;
+                let saved = crate::http::save(resp, dest, progress).await?;
+                let meta = tokio::fs::metadata(&saved).await.map_err(|e| SourceError::Io(e.to_string()))?;
+                if meta.len() < 64 {
+                    let _ = tokio::fs::remove_file(&saved).await;
                     return Err(SourceError::Unreachable("loudl file response was truncated".into()));
                 }
-                if let Some(dir) = dest.parent() {
-                    tokio::fs::create_dir_all(dir).await.map_err(|e| SourceError::Io(e.to_string()))?;
-                }
-                let part = dest.with_extension("flac.part");
-                tokio::fs::write(&part, &bytes).await.map_err(|e| SourceError::Io(e.to_string()))?;
-                let Some(sn) = sniff::sniff_file(&part) else {
-                    let _ = tokio::fs::remove_file(&part).await;
-                    return Err(SourceError::Parse("loudl file was not audio".into()));
-                };
-                let target = if sn.ext != "flac" { dest.with_extension(sn.ext) } else { dest.to_owned() };
-                tokio::fs::rename(&part, &target).await.map_err(|e| SourceError::Io(e.to_string()))?;
-                progress(bytes.len() as u64, Some(bytes.len() as u64));
-                Ok(target)
+                sniff::named_by_bytes(&saved).await
             }
             other => Err(SourceError::Parse(format!("unknown loudl transport: {other}"))),
         }

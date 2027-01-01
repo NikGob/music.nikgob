@@ -159,7 +159,8 @@ impl PlayerView {
     /// Position now, extrapolated from the last update.
     pub fn position_now(&self) -> Duration {
         let p = if self.status == Status::Playing {
-            self.position + self.at.elapsed().mul_f32(self.rate.max(0.0))
+            let rate = if self.rate.is_finite() { self.rate.clamp(0.0, 4.0) } else { 0.0 };
+            self.position.saturating_add(self.at.elapsed().mul_f32(rate))
         } else {
             self.position
         };
@@ -505,5 +506,31 @@ mod quality_tests {
         assert_eq!(player_quality_label(&st).as_deref(), Some("Opus"));
         st.prefs.show_bitrate = true;
         assert_eq!(player_quality_label(&st).as_deref(), Some("Opus ~160 кбит/с"));
+    }
+
+    #[test]
+    fn position_now_clamps_malicious_rate_and_saturates_overflow() {
+        let base = Instant::now().checked_sub(Duration::from_secs(5)).unwrap_or_else(Instant::now);
+        for bad_rate in [f32::INFINITY, f32::NEG_INFINITY, f32::NAN, 1e38, -5.0] {
+            let p = PlayerView {
+                status: Status::Playing,
+                position: Duration::from_secs(10),
+                at: base,
+                rate: bad_rate,
+                duration: Some(Duration::from_secs(180)),
+                ..PlayerView::default()
+            };
+            let pos = p.position_now();
+            assert!(pos <= Duration::from_secs(180), "rate={bad_rate}");
+        }
+        let sat = PlayerView {
+            status: Status::Playing,
+            position: Duration::MAX,
+            at: base,
+            rate: 4.0,
+            duration: None,
+            ..PlayerView::default()
+        };
+        assert_eq!(sat.position_now(), Duration::MAX);
     }
 }

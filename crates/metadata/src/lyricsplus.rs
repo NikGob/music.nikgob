@@ -23,7 +23,6 @@ use crate::{Http, MetadataError, Result};
 
 const DEFAULT_BASES: &[&str] = &[
     "https://lyricsplus.prjktla.my.id/",
-    "https://lyricsplus.atomix.one/",
 ];
 /// Leave room for mirror failover inside the runtime's 20-second deadline.
 const HOST_TIMEOUT: Duration = Duration::from_secs(6);
@@ -226,10 +225,47 @@ fn sanitize_error(err: MetadataError) -> MetadataError {
     match err {
         MetadataError::Status { status, body } => MetadataError::Status {
             status,
-            body: single_line_excerpt(&body, 120),
+            body: summarize_error_body(&body, 120),
         },
         other => other,
     }
+}
+
+/// Collapses an HTTP error body into a clean single-line summary for logs:
+/// HTML error pages (e.g. Cloudflare 530 / proxy 502) become their `<title>`
+/// when present or `"HTML error page"`, while plain/JSON bodies have newlines
+/// and repeated whitespace collapsed to a single bounded line.
+pub(crate) fn summarize_error_body(text: &str, max_chars: usize) -> String {
+    let trimmed = text.trim();
+    if looks_like_html(trimmed) {
+        if let Some(title) = html_title(trimmed) {
+            let summary = single_line_excerpt(&title, max_chars);
+            if !summary.is_empty() {
+                return summary;
+            }
+        }
+        return "HTML error page".to_owned();
+    }
+    single_line_excerpt(trimmed, max_chars)
+}
+
+fn looks_like_html(trimmed: &str) -> bool {
+    let head: String = trimmed.chars().take(32).collect::<String>().to_ascii_lowercase();
+    head.starts_with("<!doctype html")
+        || head.starts_with("<html")
+        || head.starts_with("<!--")
+        || head.starts_with("<head")
+        || head.starts_with("<body")
+}
+
+fn html_title(html: &str) -> Option<String> {
+    let lower = html.to_ascii_lowercase();
+    let open = lower.find("<title")?;
+    let after_open = open + "<title".len();
+    let gt = lower[after_open..].find('>')?;
+    let start = after_open + gt + 1;
+    let end_rel = lower[start..].find("</title>")?;
+    Some(html[start..start + end_rel].to_owned())
 }
 
 fn single_line_excerpt(text: &str, max_chars: usize) -> String {
@@ -868,5 +904,24 @@ mod tests {
         let single = single_line_excerpt("Payment required\n\n   DEPLOYMENT_DISABLED\n   abc", 120);
         assert!(!single.contains('\n'));
         assert_eq!(single, "Payment required DEPLOYMENT_DISABLED abc");
+
+        // Dead TLS-broken atomix.one mirror is no longer in defaults.
+        assert!(!DEFAULT_BASES.iter().any(|u| u.contains("atomix.one")));
+
+        // Raw HTML error pages collapse cleanly instead of dumping doctype/markup.
+        assert_eq!(
+            summarize_error_body(
+                "<!doctype html>\n<!--[if lt IE 7]> <html class=\"no-js ie6 oldie\" lang=\"en-US\"> <![endif]-->",
+                120
+            ),
+            "HTML error page"
+        );
+        assert_eq!(
+            summarize_error_body(
+                "<html><head><title>  502 Bad\nGateway </title></head><body>oops</body></html>",
+                120
+            ),
+            "502 Bad Gateway"
+        );
     }
 }

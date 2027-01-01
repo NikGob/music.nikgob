@@ -82,6 +82,7 @@ pub fn scanner_strings(loc: Locale) -> String {
         m.qr_scan_torch_on,
         m.qr_scan_torch_off,
         common_in(loc).close,
+        common_in(loc).retry,
     ]
     .join("\n")
 }
@@ -151,10 +152,11 @@ mod tests {
         for loc in [Locale::Ru, Locale::En] {
             let text = scanner_strings(loc);
             let lines: Vec<&str> = text.split('\n').map(str::trim).collect();
-            assert_eq!(lines.len(), 9);
+            assert_eq!(lines.len(), 10);
             assert!(lines.iter().all(|l| !l.is_empty()));
             assert_eq!(lines[0], mesh_in(loc).qr_scan_aim);
             assert_eq!(lines[8], common_in(loc).close);
+            assert_eq!(lines[9], common_in(loc).retry);
         }
     }
 }

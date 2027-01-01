@@ -34,6 +34,7 @@ impl TagEditorUi {
             self.track = None;
             return;
         };
+        crate::components::dialog::note_modal_open(ctx);
         let theme = Theme::get(ctx);
         let s = theme.scheme;
         let fade = Id::new("md3e-tag-editor-fade");

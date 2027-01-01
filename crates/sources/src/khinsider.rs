@@ -98,6 +98,9 @@ impl Khinsider {
     }
 
     async fn page(&self, url: &str) -> Result<String, SourceError> {
+        if !crate::http::same_origin(url, &self.base) {
+            return Err(SourceError::Parse("disallowed khinsider page URL".into()));
+        }
         self.breaker.check()?;
         self.pace.wait().await;
         let http = get_page_nav(&self.http, url, Some(&self.cookies), nav_for(url, &self.base)).await;
@@ -403,8 +406,13 @@ fn duration_of(s: &str) -> Option<u32> {
     if parts.len() < 2 || parts.len() > 3 || parts.iter().any(|p| p.is_empty() || !p.chars().all(|c| c.is_ascii_digit())) {
         return None;
     }
-    let secs = parts.iter().fold(0u32, |acc, p| acc * 60 + p.parse::<u32>().unwrap_or(0));
-    Some(secs * 1000)
+    parts
+        .iter()
+        .try_fold(0u32, |acc, p| {
+            let v = p.parse::<u32>().ok()?;
+            acc.checked_mul(60)?.checked_add(v)
+        })
+        .and_then(|secs| secs.checked_mul(1000))
 }
 
 /// The column each cell of a row starts at (cells span columns).
@@ -629,6 +637,11 @@ impl Source for Khinsider {
                         return Err(SourceError::Parse("a song page without a file".into()));
                     };
                     let url = self.url(&url);
+                    let mut allowed = vec![self.base.as_str()];
+                    if let Some(m) = self.mirror.as_deref() {
+                        allowed.push(m);
+                    }
+                    crate::http::check_remote_url(&url, &allowed)?;
                     self.pace.wait().await;
                     let base = before.load(Ordering::Relaxed);
                     let step: Progress = std::sync::Arc::new(move |done, _| progress(base + done, None));
@@ -795,5 +808,25 @@ mod tests {
         let Fetched::Files(files) = got else { panic!("{got:?}") };
         assert_eq!(files.len(), 1);
         assert!(std::fs::read(&files[0]).unwrap().starts_with(b"fLaC"));
+    }
+
+    #[tokio::test]
+    async fn page_rejects_cross_origin_urls_without_calling_browser() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct CountingBrowser(AtomicUsize);
+        impl PageBrowser for CountingBrowser {
+            fn document<'a>(&'a self, _url: &'a str) -> BoxFuture<'a, Result<String, SourceError>> {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                Box::pin(async { Ok("<html></html>".into()) })
+            }
+        }
+        let browser = std::sync::Arc::new(CountingBrowser(AtomicUsize::new(0)));
+        let kh = Khinsider::with_pace("https://downloads.khinsider.com", Duration::ZERO);
+        kh.set_browser(browser.clone());
+        let err = kh.page("http://127.0.0.1:47210/v1/state").await.unwrap_err();
+        assert!(matches!(err, SourceError::Parse(_)), "{err:?}");
+        let err2 = kh.page("https://evil.example/phish").await.unwrap_err();
+        assert!(matches!(err2, SourceError::Parse(_)), "{err2:?}");
+        assert_eq!(browser.0.load(Ordering::Relaxed), 0);
     }
 }

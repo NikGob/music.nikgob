@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use egui::epaint::{Mesh, Vertex};
 use egui::{Color32, Id, Pos2, Rect, Sense, Stroke, Ui, pos2, vec2};
-use nikgob_core::i18n::{self, common, detail as i18n_detail, menus, mobile, pages as i18n_pages, streams_ui};
+use nikgob_core::i18n::{self, Locale, common_in, detail as i18n_detail, detail_in, menus_in, mobile_in, pages as i18n_pages, streams_ui, streams_ui_in};
 use nikgob_md3e::components::paint::{self, Radii};
 use nikgob_md3e::components::{AssistChip, Button, LoadingIndicator, Menu, MenuItem, Style, anim};
 use nikgob_md3e::screens::phone;
@@ -102,12 +102,18 @@ fn page(
     mut body: impl FnMut(&mut Ui),
 ) -> PageOut {
     let mut out = PageOut::default();
+    let bar = Rect::from_min_size(frame.rect.min, vec2(frame.rect.width(), frame.top + parts::BAR_H));
+    let bar_key = ui.id().with(("bar-solid-last", &id));
+    if !frame.reset && ui.ctx().data(|d| d.get_temp::<bool>(bar_key).unwrap_or(false)) {
+        nikgob_md3e::add_occluded_rect(ui.ctx(), bar);
+    }
     let drag = !nikgob_md3e::is_horizontal_drag(ui.ctx());
     let o = crate::scroll_drag(ui, id, frame.reset, drag).show(ui, |ui| {
         body(ui);
         ui.add_space(24.0 + frame.bottom_pad);
     });
     let solid = ((o.state.offset.y - picture - SOLID_AFTER) / 48.0).clamp(0.0, 1.0);
+    ui.ctx().data_mut(|d| d.insert_temp(bar_key, solid > 0.01));
     if parts::top_bar(ui, frame.rect, frame.top, title, solid, true) {
         out.back = true;
     }
@@ -316,8 +322,8 @@ fn circle(ui: &mut Ui, rect: Rect, id: Id, icon: Icon, filled: bool, fill: Color
     resp
 }
 
-fn release_type_label(t: ReleaseType) -> &'static str {
-    let d = i18n_detail();
+fn release_type_label(t: ReleaseType, loc: Locale) -> &'static str {
+    let d = detail_in(loc);
     match t {
         ReleaseType::Album => d.type_album,
         ReleaseType::Single => d.type_single,
@@ -662,15 +668,16 @@ pub fn album(ui: &mut Ui, frame: PageFrame, id: ReleaseId, state: &ViewState, ou
         let length: Duration = if mine { shown().filter_map(|t| t.duration).sum() } else { d.total_duration };
         let missing = lacking > 0 && !(d.partial && whole);
 
+        let loc = state.prefs.resolved_locale();
         let uri = c.cover.as_ref().map(Cover::uri);
         let when = phone::fmt_album_date(d.released, c.year, state.prefs.album_date);
-        let mut meta_parts = vec![release_type_label(c.release_type).to_owned()];
+        let mut meta_parts = vec![release_type_label(c.release_type, loc).to_owned()];
         if let Some(w) = when {
             meta_parts.push(w);
         }
-        meta_parts.push(text::tracks(u64::from(n)));
+        meta_parts.push(text::tracks_in(loc, u64::from(n)));
         if !length.is_zero() {
-            meta_parts.push(text::total(length));
+            meta_parts.push(text::total_in(loc, length));
         }
         let meta = meta_parts.join(" • ");
 
@@ -786,23 +793,25 @@ pub fn album(ui: &mut Ui, frame: PageFrame, id: ReleaseId, state: &ViewState, ou
                 AddWhole,
                 KeepMine,
             }
+            let m = mobile_in(loc);
+            let mn = menus_in(loc);
             let mut menu = Menu::new(("album-menu", id)).align_center(true);
             let mut acts = Vec::new();
-            menu = menu.item(MenuItem::new(mobile().tile_play_next).icon(Icon::QueueMusic).enabled(enabled));
+            menu = menu.item(MenuItem::new(m.tile_play_next).icon(Icon::QueueMusic).enabled(enabled));
             acts.push(AlbumMenu::Next);
-            menu = menu.item(MenuItem::new(mobile().tile_to_queue).icon(Icon::PlaylistAdd).enabled(enabled));
+            menu = menu.item(MenuItem::new(m.tile_to_queue).icon(Icon::PlaylistAdd).enabled(enabled));
             acts.push(AlbumMenu::Queue);
-            menu = menu.item(MenuItem::new(menus().radio_by_album).icon(Icon::Radio).enabled(enabled));
+            menu = menu.item(MenuItem::new(mn.radio_by_album).icon(Icon::Radio).enabled(enabled));
             acts.push(AlbumMenu::Radio);
             if can_save_yt {
-                menu = menu.item(MenuItem::new(i18n::downloads().save_from_youtube).icon(Icon::Download));
+                menu = menu.item(MenuItem::new(i18n::downloads_in(loc).save_from_youtube).icon(Icon::Download));
                 acts.push(AlbumMenu::SaveYoutube);
             }
             if d.partial {
-                menu = menu.item(MenuItem::new(menus().add_album).icon(Icon::LibraryMusic));
+                menu = menu.item(MenuItem::new(mn.add_album).icon(Icon::LibraryMusic));
                 acts.push(AlbumMenu::AddWhole);
             } else if d.added_whole {
-                menu = menu.item(MenuItem::new(menus().keep_mine).icon(Icon::LibraryMusic));
+                menu = menu.item(MenuItem::new(mn.keep_mine).icon(Icon::LibraryMusic));
                 acts.push(AlbumMenu::KeepMine);
             }
             if let Some(pick) = menu.attach(&resp[more_idx])
@@ -975,11 +984,12 @@ fn download_chips(
     only_downloaded: bool,
     action: MissingAction,
     download_all: bool,
+    loc: Locale,
 ) -> (bool, bool) {
     let theme = Theme::get(ui.ctx());
     let s = theme.scheme;
     let width = ui.available_width();
-    let m = mobile();
+    let m = mobile_in(loc);
     let (icon, label, n) = match action {
         MissingAction::Download(n) => {
             (Icon::Download, if download_all { m.download_all } else { m.download_missing }, n)
@@ -995,7 +1005,7 @@ fn download_chips(
     const ACTION_PAD: f32 = 36.0;
     const FILTER_PAD: f32 = ACTION_PAD + 20.0;
     let filter = only_downloaded.then(|| {
-        text::line(ui, i18n::home_recs().only_downloaded, style, s.on_secondary_container, width - 32.0 - FILTER_PAD)
+        text::line(ui, i18n::home_recs_in(loc).only_downloaded, style, s.on_secondary_container, width - 32.0 - FILTER_PAD)
     });
     let label = text::line(ui, format!("{label} ({n})"), style, s.primary, width - 32.0 - ACTION_PAD);
     let (filter_rect, action_rect) =
@@ -1065,10 +1075,14 @@ pub fn playlist(ui: &mut Ui, frame: PageFrame, id: PlaylistId, state: &ViewState
         } else {
             HeadArt::Cover(uri.as_deref())
         };
+        let loc = state.prefs.resolved_locale();
+        let m = mobile_in(loc);
+        let c_str = common_in(loc);
+        let mn = menus_in(loc);
         let meta = if d.total_duration.is_zero() {
-            text::tracks(d.tracks.len() as u64)
+            text::tracks_in(loc, d.tracks.len() as u64)
         } else {
-            format!("{} • {}", text::tracks(d.tracks.len() as u64), text::total(d.total_duration))
+            format!("{} • {}", text::tracks_in(loc, d.tracks.len() as u64), text::total_in(loc, d.total_duration))
         };
         let empty = d.tracks.is_empty();
         let local_count = d.tracks.iter().filter(|t| t.is_downloaded() && !t.temporary).count();
@@ -1080,10 +1094,9 @@ pub fn playlist(ui: &mut Ui, frame: PageFrame, id: PlaylistId, state: &ViewState
         let auto_kept = state.mesh.paired && matches!(state.mesh.this.profile, nikgob_view::MeshProfile::Full | nikgob_view::MeshProfile::Library);
         let kept = pinned(pins, id);
         let downloaded_state = all_downloaded || auto_kept || (favorites_profile && kept);
-        let loc = nikgob_core::i18n::locale();
         let mut sec_parts = Vec::new();
         if all_downloaded {
-            sec_parts.push(mobile().downloaded.to_owned());
+            sec_parts.push(m.downloaded.to_owned());
         } else if local_count > 0 {
             sec_parts.push(nikgob_core::i18n::mobile::fmt_downloaded_of_in(loc, local_count, d.tracks.len()));
         }
@@ -1114,10 +1127,10 @@ pub fn playlist(ui: &mut Ui, frame: PageFrame, id: PlaylistId, state: &ViewState
         let left = Rect::from_min_size(pos2(row.left() + 16.0, row.top()), vec2(bw, PILL_H));
         let mid = Rect::from_min_size(pos2(left.right() + PILL_GAP, row.top()), vec2(bw, PILL_H));
         let more = Rect::from_min_size(pos2(mid.right() + PILL_GAP, row.top()), vec2(more_d, more_d));
-        if pill_button(ui, left, Id::new(("pl-ps", id, "play")), Icon::PlayArrow, common().play, s.primary, s.on_primary, !empty) {
+        if pill_button(ui, left, Id::new(("pl-ps", id, "play")), Icon::PlayArrow, c_str.play, s.primary, s.on_primary, !empty) {
             out.push(Command::PlayPlaylist { id, start: None, shuffle: false });
         }
-        if pill_button(ui, mid, Id::new(("pl-ps", id, "shuffle")), Icon::Shuffle, common().shuffle, s.secondary_container, s.on_secondary_container, !empty) {
+        if pill_button(ui, mid, Id::new(("pl-ps", id, "shuffle")), Icon::Shuffle, c_str.shuffle, s.secondary_container, s.on_secondary_container, !empty) {
             out.push(Command::PlayPlaylist { id, start: None, shuffle: true });
         }
         let more_resp = circle(ui, more, Id::new(("pl-util", id, "more")), Icon::MoreVert, false, s.surface_container_high, s.on_surface, UTIL_ICON, true);
@@ -1125,7 +1138,7 @@ pub fn playlist(ui: &mut Ui, frame: PageFrame, id: PlaylistId, state: &ViewState
         if has_missing && let Some(action) = playlist_missing_action(&d.tracks, &state.downloads.wishlist.items) {
             let only_downloaded = state.prefs.library_only_downloaded && !state.network_offline;
             let download_all = local_count == 0 && action == MissingAction::Download(d.tracks.len());
-            let (clear, picked) = download_chips(ui, id, only_downloaded, action, download_all);
+            let (clear, picked) = download_chips(ui, id, only_downloaded, action, download_all, loc);
             if clear {
                 out.push(Command::SetPref(nikgob_view::PrefPatch::LibraryOnlyDownloaded(false)));
             }
@@ -1144,16 +1157,15 @@ pub fn playlist(ui: &mut Ui, frame: PageFrame, id: PlaylistId, state: &ViewState
             let can_toggle_pin = state.mesh.paired && favorites_profile;
             let mut menu = Menu::new(("pl-menu", id))
                 .align_right(true)
-                .item(MenuItem::new(mobile().tile_play_next).icon(Icon::QueueMusic).enabled(!empty))
-                .item(MenuItem::new(mobile().tile_to_queue).icon(Icon::PlaylistAdd).enabled(!empty))
-                .item(MenuItem::new(menus().radio_by_playlist).icon(Icon::Radio).enabled(!empty))
-                .item(MenuItem::new(menus().share).icon(Icon::Share).enabled(!empty));
+                .item(MenuItem::new(m.tile_play_next).icon(Icon::QueueMusic).enabled(!empty))
+                .item(MenuItem::new(m.tile_to_queue).icon(Icon::PlaylistAdd).enabled(!empty))
+                .item(MenuItem::new(mn.radio_by_playlist).icon(Icon::Radio).enabled(!empty))
+                .item(MenuItem::new(mn.share).icon(Icon::Share).enabled(!empty));
             // «Докачать недостающие» sits at index 4, and the pin row after it.
             if has_missing {
-                menu = menu.item(MenuItem::new(mobile().download_missing).icon(Icon::Download));
+                menu = menu.item(MenuItem::new(m.download_missing).icon(Icon::Download));
             }
             if state.mesh.paired || all_downloaded {
-                let m = mobile();
                 let pin_label = match (downloaded_state, can_toggle_pin) {
                     (true, true) => m.pin_remove,
                     (false, true) => m.pin_download,
@@ -1460,10 +1472,11 @@ pub fn stream(ui: &mut Ui, frame: PageFrame, target: &StreamPage, state: &ViewSt
             return;
         };
         if let Some(err) = &v.error {
+            let loc = state.prefs.resolved_locale();
             ui.add_space(frame.top + parts::BAR_H + 16.0);
             parts::error(ui, err);
             ui.vertical_centered(|ui| {
-                if ui.add(Button::new(common().retry).style(Style::Tonal).icon(Icon::Refresh).id_salt("phone-st-retry")).clicked() {
+                if ui.add(Button::new(common_in(loc).retry).style(Style::Tonal).icon(Icon::Refresh).id_salt("phone-st-retry")).clicked() {
                     out.push(Command::LoadStream(target.clone()));
                 }
             });
@@ -1489,17 +1502,18 @@ fn stream_album_body(
     out: &mut Vec<Command>,
     inner: &mut PageOut,
 ) {
+    let loc = state.prefs.resolved_locale();
     let when = phone::fmt_album_date(v.released, v.year, state.prefs.album_date);
     let mut meta_parts = Vec::new();
     if let Some(rt) = v.release_type {
-        meta_parts.push(release_type_label(rt).to_owned());
+        meta_parts.push(release_type_label(rt, loc).to_owned());
     }
     if let Some(w) = when {
         meta_parts.push(w);
     }
-    meta_parts.push(text::tracks(v.tracks.len() as u64));
+    meta_parts.push(text::tracks_in(loc, v.tracks.len() as u64));
     if !v.total_duration.is_zero() {
-        meta_parts.push(text::total(v.total_duration));
+        meta_parts.push(text::total_in(loc, v.total_duration));
     }
     let meta = meta_parts.join(" • ");
     let mut sec_parts = vec![id.service.display_name().to_owned()];
@@ -1528,7 +1542,7 @@ fn stream_album_body(
 
     if let Some(rel) = v.release.filter(|_| v.have.in_library > 0 || v.library.as_ref().is_some_and(|l| l.1.in_library > 0)) {
         ui.vertical_centered(|ui| {
-            if ui.add(AssistChip::new(streams_ui().open_in_library).icon(Icon::LibraryMusic).id_salt(("phone-st-lib", id))).clicked() {
+            if ui.add(AssistChip::new(streams_ui_in(loc).open_in_library).icon(Icon::LibraryMusic).id_salt(("phone-st-lib", id))).clicked() {
                 inner.nav = Some(Route::Release(rel));
             }
         });
@@ -1588,16 +1602,18 @@ fn stream_album_body(
             Radio,
             SaveYoutube,
         }
+        let m = mobile_in(loc);
+        let mn = menus_in(loc);
         let mut menu = Menu::new(("st-album-menu", id)).align_center(true);
         let mut acts = Vec::new();
-        menu = menu.item(MenuItem::new(mobile().tile_play_next).icon(Icon::QueueMusic).enabled(enabled));
+        menu = menu.item(MenuItem::new(m.tile_play_next).icon(Icon::QueueMusic).enabled(enabled));
         acts.push(StAlbumMenu::Next);
-        menu = menu.item(MenuItem::new(mobile().tile_to_queue).icon(Icon::PlaylistAdd).enabled(enabled));
+        menu = menu.item(MenuItem::new(m.tile_to_queue).icon(Icon::PlaylistAdd).enabled(enabled));
         acts.push(StAlbumMenu::Queue);
-        menu = menu.item(MenuItem::new(menus().radio_by_album).icon(Icon::Radio).enabled(enabled));
+        menu = menu.item(MenuItem::new(mn.radio_by_album).icon(Icon::Radio).enabled(enabled));
         acts.push(StAlbumMenu::Radio);
         if can_save_yt {
-            menu = menu.item(MenuItem::new(i18n::downloads().save_from_youtube).icon(Icon::Download));
+            menu = menu.item(MenuItem::new(i18n::downloads_in(loc).save_from_youtube).icon(Icon::Download));
             acts.push(StAlbumMenu::SaveYoutube);
         }
         if let Some(pick) = menu.attach(&resp[2])
@@ -1634,9 +1650,10 @@ fn stream_playlist_body(
     out: &mut Vec<Command>,
     inner: &mut PageOut,
 ) {
-    let mut meta_parts = vec![text::tracks(v.tracks.len() as u64)];
+    let loc = state.prefs.resolved_locale();
+    let mut meta_parts = vec![text::tracks_in(loc, v.tracks.len() as u64)];
     if !v.total_duration.is_zero() {
-        meta_parts.push(text::total(v.total_duration));
+        meta_parts.push(text::total_in(loc, v.total_duration));
     }
     let meta = meta_parts.join(" • ");
     paint_head(
@@ -1677,12 +1694,14 @@ fn stream_playlist_body(
     }
     if !Menu::attach_idle(&resp[1], ("st-pl-menu", id)) {
         let remotes = || v.tracks.iter().map(|t| t.remote.clone()).collect();
+        let m = mobile_in(loc);
+        let mn = menus_in(loc);
         let menu = Menu::new(("st-pl-menu", id))
             .align_center(true)
-            .item(MenuItem::new(mobile().tile_play_next).icon(Icon::QueueMusic).enabled(enabled))
-            .item(MenuItem::new(mobile().tile_to_queue).icon(Icon::PlaylistAdd).enabled(enabled))
-            .item(MenuItem::new(menus().radio_by_playlist).icon(Icon::Radio).enabled(enabled))
-            .item(MenuItem::new(menus().share).icon(Icon::Share));
+            .item(MenuItem::new(m.tile_play_next).icon(Icon::QueueMusic).enabled(enabled))
+            .item(MenuItem::new(m.tile_to_queue).icon(Icon::PlaylistAdd).enabled(enabled))
+            .item(MenuItem::new(mn.radio_by_playlist).icon(Icon::Radio).enabled(enabled))
+            .item(MenuItem::new(mn.share).icon(Icon::Share));
         match menu.attach(&resp[1]) {
             Some(0) => out.push(Command::PlayStreamNext(remotes())),
             Some(1) => out.push(Command::EnqueueStream(remotes())),
@@ -1821,21 +1840,15 @@ pub fn mix(ui: &mut Ui, frame: PageFrame, key: MixKey, world: Option<&str>, stat
     let title = lane.map_or("", |l| l.title.as_str());
     let mut inner = PageOut::default();
     let mut bar = page(ui, frame, ("phone-mix", key, world), title, COVER, |ui| {
-        let asked = Id::new(("phone-mix-world-asked", world));
         let Some(lanes) = lanes else {
-            let was_asked = ui.ctx().data(|d| d.get_temp::<bool>(asked).unwrap_or(false));
-            if !was_asked && let Some(w) = world {
-                ui.ctx().data_mut(|d| d.insert_temp(asked, true));
-                out.push(Command::LoadWorld(w.to_owned()));
-            }
             ui.add_space(frame.top + parts::BAR_H);
             parts::loading(ui);
             return;
         };
-        ui.ctx().data_mut(|d| d.remove::<bool>(asked));
+        let loc = state.prefs.resolved_locale();
         let Some(l) = lanes.iter().find(|l| l.key == key) else {
             ui.add_space(frame.top + parts::BAR_H + 16.0);
-            parts::error(ui, i18n_detail().gone_title);
+            parts::error(ui, detail_in(loc).gone_title);
             return;
         };
         let local_only = state.prefs.mixes_downloaded_only;
@@ -1851,9 +1864,9 @@ pub fn mix(ui: &mut Ui, frame: PageFrame, key: MixKey, world: Option<&str>, stat
         let count = (l.tracks.len() + new_rows.len()) as u64;
         let total: Duration = l.tracks.iter().filter_map(|t| t.duration).chain(new_rows.iter().filter_map(|t| t.duration)).sum();
         let meta = if total.is_zero() {
-            format!("{} • {}", i18n_detail().mix_kicker, text::tracks(count))
+            format!("{} • {}", detail_in(loc).mix_kicker, text::tracks_in(loc, count))
         } else {
-            format!("{} • {} • {}", i18n_detail().mix_kicker, text::tracks(count), text::total(total))
+            format!("{} • {} • {}", detail_in(loc).mix_kicker, text::tracks_in(loc, count), text::total_in(loc, total))
         };
         let artists_line = if l.artists.is_empty() { None } else { Some(l.artists.iter().take(4).cloned().collect::<Vec<_>>().join(", ")) };
         paint_head(
@@ -1875,21 +1888,28 @@ pub fn mix(ui: &mut Ui, frame: PageFrame, key: MixKey, world: Option<&str>, stat
             out.push(Command::PlayMix { id: l.id() });
         }
         let ids = || l.tracks.iter().map(|t| t.id).collect::<Vec<_>>();
-        if shuffle && !l.tracks.is_empty() {
-            let mut shuffled = ids();
-            shuffle_with_time(&mut shuffled, ui.ctx().input(|i| i.time));
-            out.push(Command::PlayTracks { tracks: shuffled, start: 0, context: l.origin() });
+        if shuffle {
+            if !l.tracks.is_empty() {
+                let mut shuffled = ids();
+                shuffle_with_time(&mut shuffled, ui.ctx().input(|i| i.time));
+                out.push(Command::PlayTracks { tracks: shuffled, start: 0, context: l.origin() });
+            } else if !new_rows.is_empty() {
+                let mut tracks: Vec<RemoteId> = new_rows.iter().map(|r| r.remote.clone()).collect();
+                shuffle_with_time(&mut tracks, ui.ctx().input(|i| i.time));
+                out.push(Command::PlayStreamTracks { tracks, start: 0, context: l.origin() });
+            }
         }
         let resp = util_row(ui, Id::new(("mix-util", key)), &[UtilBtn::new(Icon::Refresh), UtilBtn::new(Icon::MoreVert)]);
         if resp[0].clicked() {
             out.push(Command::RefreshMix { id: l.id() });
         }
         if !Menu::attach_idle(&resp[1], ("mix-menu", key)) {
+            let m = mobile_in(loc);
             let menu = Menu::new(("mix-menu", key))
                 .align_center(true)
-                .item(MenuItem::new(mobile().tile_play_next).icon(Icon::QueueMusic).enabled(!l.tracks.is_empty()))
-                .item(MenuItem::new(mobile().tile_to_queue).icon(Icon::PlaylistAdd).enabled(!l.tracks.is_empty()))
-                .item(MenuItem::new(mobile().save_queue_title).icon(Icon::LibraryMusic).enabled(!l.tracks.is_empty()));
+                .item(MenuItem::new(m.tile_play_next).icon(Icon::QueueMusic).enabled(!l.tracks.is_empty()))
+                .item(MenuItem::new(m.tile_to_queue).icon(Icon::PlaylistAdd).enabled(!l.tracks.is_empty()))
+                .item(MenuItem::new(m.save_queue_title).icon(Icon::LibraryMusic).enabled(!l.tracks.is_empty()));
             match menu.attach(&resp[1]) {
                 Some(0) => out.push(Command::PlayNext(ids())),
                 Some(1) => out.push(Command::Enqueue(ids())),
@@ -2037,7 +2057,7 @@ mod tests {
             ui.set_width(390.0);
             ui.spacing_mut().item_spacing.y = 0.0;
             let top = ui.next_widget_position().y;
-            assert_eq!(download_chips(ui, LIKED_PLAYLIST, true, MissingAction::Download(1), false), (false, false));
+            assert_eq!(download_chips(ui, LIKED_PLAYLIST, true, MissingAction::Download(1), false, Locale::Ru), (false, false));
             height = ui.next_widget_position().y - top;
         });
         rendered.textures_delta.clear();
@@ -2535,6 +2555,151 @@ mod tests {
         assert_eq!(
             pick(&song, m.radio_by_track, None),
             vec![Command::StartRadio { seed: RadioSeed::Track(track) }]
+        );
+    }
+
+    #[test]
+    fn scrolled_top_bar_blocks_taps_and_swipes_on_rows_underneath() {
+        use std::cell::Cell;
+
+        let ctx = artist_test_ctx();
+        let frame = test_frame();
+        let mut time = 0.0;
+        let tapped = Cell::new(false);
+        let swiped = Cell::new(false);
+        let back = Cell::new(false);
+        let draw = |ui: &mut Ui, _: &mut Vec<Command>| {
+            nikgob_md3e::update_drag_axis(ui.ctx(), 6.0);
+            nikgob_md3e::clear_occluded_rects(ui.ctx());
+            let po = page(ui, frame, "top-bar-block-test", "Scrolled Title", 0.0, |ui| {
+                for i in 0..24 {
+                    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), rows::ROW_H), Sense::hover());
+                    let g = crate::gesture::row(ui, r, Id::new(("top-bar-row", i)), true, false);
+                    if g.tap {
+                        tapped.set(true);
+                    }
+                    if g.swiped {
+                        swiped.set(true);
+                    }
+                }
+            });
+            if po.back {
+                back.set(true);
+            }
+        };
+
+        // Warm up, then scroll down past SOLID_AFTER + 48 so top_bar is solid (k == 1).
+        let _ = page_step(&ctx, &mut time, Vec::new(), draw);
+        let _ = page_step(&ctx, &mut time, Vec::new(), draw);
+        let drag_start = pos2(200.0, 600.0);
+        let _ = page_step(
+            &ctx,
+            &mut time,
+            vec![
+                egui::Event::PointerMoved(drag_start),
+                egui::Event::PointerButton { pos: drag_start, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE },
+            ],
+            draw,
+        );
+        let _ = page_step(&ctx, &mut time, vec![egui::Event::PointerMoved(pos2(200.0, 580.0))], draw);
+        let _ = page_step(&ctx, &mut time, vec![egui::Event::PointerMoved(pos2(200.0, 300.0))], draw);
+        let _ = page_step(
+            &ctx,
+            &mut time,
+            vec![
+                egui::Event::PointerButton { pos: pos2(200.0, 300.0), button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE },
+                egui::Event::PointerGone,
+            ],
+            draw,
+        );
+        for _ in 0..20 {
+            let _ = page_step(&ctx, &mut time, Vec::new(), draw);
+        }
+        tapped.set(false);
+        swiped.set(false);
+        back.set(false);
+
+        // Tap inside the opaque top bar (away from ←): must NOT tap underlying row.
+        let bar_mid = pos2(200.0, frame.top + parts::BAR_H * 0.5);
+        let _ = tap_page(&ctx, &mut time, bar_mid, draw);
+        assert!(!tapped.get(), "tap on opaque top bar must not click row underneath");
+
+        // Swipe right starting inside the opaque top bar: must NOT swipe underlying row.
+        let _ = page_step(
+            &ctx,
+            &mut time,
+            vec![
+                egui::Event::PointerMoved(bar_mid),
+                egui::Event::PointerButton { pos: bar_mid, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE },
+            ],
+            draw,
+        );
+        let bar_right = pos2(bar_mid.x + 90.0, bar_mid.y);
+        let _ = page_step(&ctx, &mut time, vec![egui::Event::PointerMoved(bar_right)], draw);
+        let _ = page_step(
+            &ctx,
+            &mut time,
+            vec![
+                egui::Event::PointerButton { pos: bar_right, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE },
+                egui::Event::PointerGone,
+            ],
+            draw,
+        );
+        assert!(!swiped.get(), "swipe on opaque top bar must not swipe row underneath");
+
+        // Tapping ← inside the opaque top bar still navigates back.
+        let back_pos = pos2(frame.rect.left() + 28.0, frame.top + parts::BAR_H * 0.5);
+        let _ = tap_page(&ctx, &mut time, back_pos, draw);
+        assert!(back.get(), "back button on opaque top bar must remain clickable");
+    }
+
+    #[test]
+    fn stream_only_mix_shuffle_plays_shuffled_stream_tracks() {
+        let ctx = artist_test_ctx();
+        let frame = test_frame();
+        let key = MixKey::Daily(0);
+        let new_tracks: Vec<StreamTrackRow> = (1..=6)
+            .map(|n| sample_stream_track(&format!("mix-{n}"), &format!("Mix Song {n}")))
+            .collect();
+        let original: Vec<RemoteId> = new_tracks.iter().map(|t| t.remote.clone()).collect();
+        let lane = nikgob_view::LaneCard {
+            key,
+            title: "Stream Mix".into(),
+            mix_title: None,
+            short_titles: Vec::new(),
+            artists: Vec::new(),
+            new_artists: Vec::new(),
+            covers: Vec::new(),
+            new_cover: None,
+            tracks: Vec::new(),
+            new_tracks,
+            blend_base: None,
+            queue: None,
+            why: None,
+        };
+        let expected_origin = lane.origin();
+        let mut state = ViewState::default();
+        state.prefs.mixes_with_new = true;
+        state.prefs.mixes_downloaded_only = false;
+        state.home.lanes.push(lane);
+
+        let labels = i18n::common_in(state.prefs.resolved_locale());
+        let mut time = 0.0;
+        let draw = |ui: &mut Ui, cmds: &mut Vec<Command>| {
+            mix(ui, frame, key, None, &state, cmds);
+        };
+        let (shapes, _) = page_step(&ctx, &mut time, Vec::new(), draw);
+        let shuffle_pos = find_text(&shapes, labels.shuffle).expect("mix shuffle button");
+        let cmds = tap_page(&ctx, &mut time, shuffle_pos, draw);
+        let mut expected = original.clone();
+        nikgob_core::fisher_yates_shuffle(&mut expected, time.to_bits() ^ 0x9e37_79b9_7f4a_7c15);
+        assert_eq!(
+            cmds,
+            vec![Command::PlayStreamTracks {
+                tracks: expected,
+                start: 0,
+                context: expected_origin,
+            }]
         );
     }
 }

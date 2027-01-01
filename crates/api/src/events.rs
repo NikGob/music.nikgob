@@ -30,8 +30,13 @@ use crate::error::{ApiError, query_value};
 use crate::state::PlayerState;
 use crate::{Closing, Shared};
 
-/// At most this many event streams at once.
+/// At most this many external HTTP event streams at once.
 pub const MAX_CLIENTS: usize = 16;
+/// At most this many concurrent event streams per external API token.
+pub const MAX_CLIENTS_PER_TOKEN: usize = 4;
+/// Separate cap for in-process paired mesh/connect streams so external HTTP
+/// clients can never starve device-to-device control streams.
+pub const MAX_PAIRED_CLIENTS: usize = 32;
 /// At most one event per this.
 pub const MIN_GAP: Duration = Duration::from_millis(100);
 /// A position this far (ms) from where the last event's clock puts it is
@@ -75,12 +80,47 @@ impl Coalescer {
 }
 
 /// Counts a client while its stream lives.
-struct Client(Arc<Shared>);
+struct Client {
+    sh: Arc<Shared>,
+    /// `None` for in-process paired streams; `Some(token_id)` for external HTTP tokens.
+    external_token: Option<String>,
+}
 
 impl Drop for Client {
     fn drop(&mut self) {
-        self.0.sse_clients.fetch_sub(1, Ordering::AcqRel);
+        match &self.external_token {
+            Some(token_id) => {
+                let mut map = self.sh.sse_external.lock();
+                if let Some(count) = map.get_mut(token_id) {
+                    *count = count.saturating_sub(1);
+                    if *count == 0 {
+                        map.remove(token_id);
+                    }
+                }
+            }
+            None => {
+                self.sh.sse_paired_clients.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
     }
+}
+
+fn try_acquire_sse(sh: &Arc<Shared>, token_id: &str, paired: bool) -> Option<Client> {
+    if paired {
+        if sh.sse_paired_clients.fetch_add(1, Ordering::AcqRel) >= MAX_PAIRED_CLIENTS {
+            sh.sse_paired_clients.fetch_sub(1, Ordering::AcqRel);
+            return None;
+        }
+        return Some(Client { sh: sh.clone(), external_token: None });
+    }
+    let mut map = sh.sse_external.lock();
+    let total: usize = map.values().sum();
+    let per_token = map.get(token_id).copied().unwrap_or(0);
+    if total >= MAX_CLIENTS || per_token >= MAX_CLIENTS_PER_TOKEN {
+        return None;
+    }
+    *map.entry(token_id.to_owned()).or_insert(0) += 1;
+    Some(Client { sh: sh.clone(), external_token: Some(token_id.to_owned()) })
 }
 
 struct Feed {
@@ -126,19 +166,19 @@ async fn next_event(mut f: Feed) -> Option<(Result<Event, Infallible>, Feed)> {
             // What changed meanwhile is in the state read now.
             f.changes.borrow_and_update();
         }
-        if !f.paired && !f.client.0.token_works(&f.token) {
+        if !f.paired && !f.client.sh.token_works(&f.token) {
             return None;
         }
         let (name, data, revision) = if f.zone {
             let (state, revision) = {
-                let st = f.client.0.rt.state();
+                let st = f.client.sh.rt.state();
                 (ZoneState::of(&st, nikgob_library::now_ms()), st.revision)
             };
             let send = f.known.zone_news(&state) || f.first;
             ("zone", send.then(|| serde_json::to_string(&state).unwrap_or_default()), revision)
         } else {
             let (state, revision) = {
-                let st = f.client.0.rt.state();
+                let st = f.client.sh.rt.state();
                 let mut s = PlayerState::of(&st, nikgob_library::now_ms());
                 if f.guest {
                     s = s.for_actor(nikgob_view::ApiActor::Guest);
@@ -179,15 +219,15 @@ pub async fn events(
     if zone && guest {
         return ApiError::of(axum::http::StatusCode::FORBIDDEN, "forbidden", "Zone stream is not available in guest mode").into_response();
     }
-    if sh.sse_clients.fetch_add(1, Ordering::AcqRel) >= MAX_CLIENTS {
-        sh.sse_clients.fetch_sub(1, Ordering::AcqRel);
+    let is_paired = paired.is_some();
+    let Some(client) = try_acquire_sse(&sh, &caller.token_id, is_paired) else {
         return ApiError::rate_limited().into_response();
-    }
+    };
     let feed = Feed {
         token: caller.token_id,
-        paired: paired.is_some(),
+        paired: is_paired,
         changes: sh.wake.subscribe(),
-        client: Client(sh),
+        client,
         closing: closing.0,
         known: Coalescer::default(),
         first: true,
@@ -272,5 +312,60 @@ mod tests {
         let mut more = later.clone();
         more.next.extend(zone(0, 0, 1).next);
         assert!(c.zone_news(&more), "the queue");
+    }
+
+    #[test]
+    fn sse_slots_enforce_per_token_cap_and_isolate_paired_streams() {
+        let tmp = tempfile::tempdir().unwrap();
+        let lib = nikgob_library::Library::open_in_memory().unwrap();
+        let rt = nikgob_runtime::Runtime::start(
+            nikgob_runtime::RuntimeConfig {
+                library: lib.clone(),
+                streams: Vec::new(),
+                library_dir: tmp.path().to_path_buf(),
+                prefs: nikgob_view::Prefs::default(),
+                prefs_path: None,
+                settings_path: None,
+                import: None,
+            },
+            Box::new(nikgob_runtime::NullPlayback),
+            Arc::new(|| {}),
+        );
+        let sh = Arc::new(Shared::new(crate::ApiContext {
+            runtime: rt.handle(),
+            library: lib,
+            wake: crate::Wake::new(),
+            media_roots: Vec::new(),
+        }));
+
+        // A single external token hits the per-token cap at MAX_CLIENTS_PER_TOKEN + 1.
+        let mut tok1 = Vec::new();
+        for _ in 0..MAX_CLIENTS_PER_TOKEN {
+            tok1.push(try_acquire_sse(&sh, "tok_1", false).expect("within per-token cap"));
+        }
+        assert!(try_acquire_sse(&sh, "tok_1", false).is_none(), "5th stream on same token must be rejected");
+
+        // Other external tokens can fill the remaining global external slots.
+        let mut others = Vec::new();
+        for t in 2..=4 {
+            for _ in 0..MAX_CLIENTS_PER_TOKEN {
+                others.push(try_acquire_sse(&sh, &format!("tok_{t}"), false).expect("within global cap"));
+            }
+        }
+        assert!(try_acquire_sse(&sh, "tok_5", false).is_none(), "global external cap reached");
+
+        // Even with external SSE completely saturated, paired mesh/connect streams still succeed.
+        let paired_stream = try_acquire_sse(&sh, "mesh:pi", true);
+        assert!(paired_stream.is_some(), "paired stream must not be starved by external HTTP tokens");
+
+        // Dropping a client frees its slot and cleans up empty map entries.
+        drop(tok1.pop());
+        assert!(try_acquire_sse(&sh, "tok_1", false).is_some());
+        drop(tok1);
+        drop(others);
+        drop(paired_stream);
+        assert!(sh.sse_external.lock().is_empty());
+        assert_eq!(sh.sse_paired_clients.load(Ordering::Acquire), 0);
+        drop(rt);
     }
 }

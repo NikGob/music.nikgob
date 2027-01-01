@@ -15,8 +15,6 @@ use nikgob_view::{
 };
 
 use super::super::PageState;
-#[cfg(target_os = "android")]
-use crate::no_rfd as rfd;
 use super::super::settings_help::{self, SettingId as Id};
 use super::rows::{self, Note, dimmed, group, item, row, row_note, segments, switch};
 use crate::{
@@ -41,13 +39,14 @@ pub(crate) enum SoloistDialog {
 }
 
 pub(super) fn show(ui: &mut Ui, state: &ViewState, p: &mut Prefs, pages: &mut PageState, out: &mut Vec<Command>) {
+    let loc = rows::current_locale(ui.ctx());
     spotify(ui, state, p, pages, out);
     youtube(ui, state, p, pages, out);
     soundcloud(ui, state, p, pages, out);
     deezer(ui, state, p);
     integrations(ui, p, pages, out);
 
-    let st = i18n::settings_tabs();
+    let st = i18n::settings_tabs_in(loc);
     group(ui, st.g_likes);
     switch(ui, Id::PushLikes, &mut p.push_likes);
     segments(ui, Id::AlbumLike, p);
@@ -65,9 +64,9 @@ pub(super) fn show(ui: &mut Ui, state: &ViewState, p: &mut Prefs, pages: &mut Pa
 /// An account as its row's value: who is signed in, or why it cannot be
 /// (not built in); nothing while signing in or signed out (the buttons
 /// say it), and a failure shows under the row.
-fn account_note(a: Option<&AccountView>) -> Option<Note<'_>> {
+fn account_note(a: Option<&AccountView>, loc: i18n::Locale) -> Option<Note<'_>> {
     let Some(a) = a.filter(|a| a.registered) else {
-        return Some(Note::Blocker(i18n::settings_tabs().not_in_this_build));
+        return Some(Note::Blocker(i18n::settings_tabs_in(loc).not_in_this_build));
     };
     match &a.account {
         Account::LoggedIn { name, .. } => Some(Note::Value(name.as_str())),
@@ -84,7 +83,8 @@ fn logged_in(a: Option<&AccountView>) -> bool {
 /// (the user's own key, then the sign-in) — in «Просто» one «Подключить»
 /// that opens them.
 fn spotify(ui: &mut Ui, state: &ViewState, p: &mut Prefs, pages: &mut PageState, out: &mut Vec<Command>) {
-    let st = i18n::settings_tabs();
+    let loc = rows::current_locale(ui.ctx());
+    let st = i18n::settings_tabs_in(loc);
     let acc = state.account(Service::Spotify);
     let registered = acc.is_some_and(|a| a.registered);
     group(ui, "Spotify");
@@ -95,7 +95,7 @@ fn spotify(ui: &mut Ui, state: &ViewState, p: &mut Prefs, pages: &mut PageState,
     dimmed(ui, !p.spotify_enabled, |ui| {
         let busy = acc.is_some_and(|a| a.busy || matches!(a.account, Account::LoggingIn(_)));
         let signed = logged_in(acc);
-        row_note(ui, Id::Spotify, account_note(acc), |ui| {
+        row_note(ui, Id::Spotify, account_note(acc, loc), |ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
             if busy {
                 ui.add(LoadingIndicator::new().size(32.0));
@@ -184,7 +184,8 @@ fn spotify(ui: &mut Ui, state: &ViewState, p: &mut Prefs, pages: &mut PageState,
 
 /// «Spotify Soloist»: the current setup step and any way to recover from it.
 fn soloist_row(ui: &mut Ui, st: &SoloistStatus, can: bool, pages: &mut PageState) {
-    let t = i18n::settings_tabs();
+    let loc = rows::current_locale(ui.ctx());
+    let t = i18n::settings_tabs_in(loc);
     let note = match &st.phase {
         SoloistPhase::NeedsKey if st.has_key => Some(Note::Error(t.key_rejected)),
         SoloistPhase::Pairing => Some(Note::Blocker(t.solo_waiting_pair)),
@@ -235,7 +236,7 @@ fn soloist_row(ui: &mut Ui, st: &SoloistStatus, can: bool, pages: &mut PageState
                             retry(pages);
                         }
                     } else {
-                        if button(ui, i18n::common().retry, Style::Tonal, "solo-retry") {
+                        if button(ui, i18n::common_in(loc).retry, Style::Tonal, "solo-retry") {
                             retry(pages);
                         }
                         if st.has_key && button(ui, t.solo_change_key, Style::Text, "solo-change-key") {
@@ -285,8 +286,9 @@ impl SoloistDialog {
 /// a Premium sign-in), then the key, then choosing the device in Spotify;
 /// each opens by itself when the step before is done.
 fn soloist_dialogs(ui: &mut Ui, st: &SoloistStatus, pages: &mut PageState, out: &mut Vec<Command>) {
-    let t = i18n::settings_tabs();
-    let c = i18n::common();
+    let loc = rows::current_locale(ui.ctx());
+    let t = i18n::settings_tabs_in(loc);
+    let c = i18n::common_in(loc);
     let phase_changed = pages.soloist_last_phase.as_ref() != Some(&st.phase);
     if st.phase == SoloistPhase::Pairing && pages.soloist_action != Some(SoloistAction::Retry) {
         pages.soloist_pair_since.get_or_insert_with(std::time::Instant::now);
@@ -318,10 +320,10 @@ fn soloist_dialogs(ui: &mut Ui, st: &SoloistStatus, pages: &mut PageState, out: 
         SoloistDialog::Download => {
             let size = st
                 .size
-                .map_or_else(String::new, |b| i18n::settings_tabs::fmt_solo_size_in(i18n::locale(), b));
+                .map_or_else(String::new, |b| i18n::settings_tabs::fmt_solo_size_in(loc, b));
             let r = Dialog::new("solo-dl-dialog", t.solo_sound_title)
                 .icon(Icon::Download)
-                .supporting(i18n::settings_tabs::fmt_solo_need_in(i18n::locale(), &size))
+                .supporting(i18n::settings_tabs::fmt_solo_need_in(loc, &size))
                 .action(t.not_now)
                 .action(t.download)
                 .show(&ctx, &mut open);
@@ -438,8 +440,9 @@ fn soloist_steps(ui: &mut Ui, stacked: bool, add: impl FnOnce(&mut Ui)) {
 }
 
 fn soloist_key_steps(ui: &mut Ui, key: &mut String, refused: bool) {
+    let loc = rows::current_locale(ui.ctx());
     let s = Theme::get(ui.ctx()).scheme;
-    let t = i18n::settings_tabs();
+    let t = i18n::settings_tabs_in(loc);
     step(ui, 1, t.solo_login_premium);
     numbered(ui, 2, 20.0, |ui| {
         ui.label(TypeRole::BodyMedium.style().rich_para(t.solo_create_key, s.on_surface));
@@ -470,10 +473,11 @@ fn soloist_key_steps(ui: &mut Ui, key: &mut String, refused: bool) {
 }
 
 fn soloist_pair_steps(ui: &mut Ui, st: &SoloistStatus, since: Option<std::time::Instant>) {
+    let loc = rows::current_locale(ui.ctx());
     let s = Theme::get(ui.ctx()).scheme;
-    let t = i18n::settings_tabs();
+    let t = i18n::settings_tabs_in(loc);
     step(ui, 1, t.solo_pair_step1);
-    step(ui, 2, &i18n::settings_tabs::fmt_pick_device_in(i18n::locale(), &st.device_name));
+    step(ui, 2, &i18n::settings_tabs::fmt_pick_device_in(loc, &st.device_name));
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 8.0;
         if let SoloistPhase::Failed(why) = &st.phase {
@@ -505,8 +509,9 @@ fn setup_steps(ui: &mut Ui, p: &Prefs, pages: &mut PageState, can: bool, out: &m
 
 /// The steps themselves, numbered (the first run shows them too).
 pub(crate) fn spotify_steps(ui: &mut Ui, p: &Prefs, pages: &mut PageState, can: bool, out: &mut Vec<Command>) {
+    let loc = rows::current_locale(ui.ctx());
     let s = Theme::get(ui.ctx()).scheme;
-    let t = i18n::settings_tabs();
+    let t = i18n::settings_tabs_in(loc);
     numbered(ui, 1, 32.0, |ui| {
         if ui.add(Button::new(t.open_dashboard).icon(Icon::OpenInNew).style(Style::Tonal).id_salt("sp-dash")).clicked() {
             open_url(DASHBOARD);
@@ -582,6 +587,7 @@ pub(crate) fn numbered(ui: &mut Ui, n: u32, line: f32, add: impl FnOnce(&mut Ui)
 /// «Spotify просит подождать до 14:05»: the service paused our calls (a
 /// blocker: its search and pages are silent until then).
 pub(crate) fn paused_line(ui: &mut Ui, a: &AccountView) {
+    let loc = rows::current_locale(ui.ctx());
     let s = Theme::get(ui.ctx()).scheme;
     if let Some(hm) = &a.paused_until_hm {
         let w = ui.available_width();
@@ -591,7 +597,7 @@ pub(crate) fn paused_line(ui: &mut Ui, a: &AccountView) {
                 egui::Label::new(
                     TypeRole::BodyMedium
                         .style()
-                        .rich_para(i18n::settings_tabs::fmt_asks_wait_until_in(i18n::locale(), &a.service.display_name(), hm), s.on_surface_variant),
+                        .rich_para(i18n::settings_tabs::fmt_asks_wait_until_in(loc, &a.service.display_name(), hm), s.on_surface_variant),
                 )
                 .wrap(),
             );
@@ -603,15 +609,16 @@ pub(crate) fn paused_line(ui: &mut Ui, a: &AccountView) {
 /// The service keeps refusing this account's sound (Spotify's audio keys):
 /// until when (an error), and «Повторить» to ask again now.
 fn refused_line(ui: &mut Ui, a: &AccountView, can: bool, out: &mut Vec<Command>) {
+    let loc = rows::current_locale(ui.ctx());
     let s = Theme::get(ui.ctx()).scheme;
     let Some(hm) = &a.audio_refused_until_hm else { return };
     let w = ui.available_width();
     ui.allocate_ui_with_layout(vec2(w, Size::S.height()), egui::Layout::left_to_right(egui::Align::Center), |ui| {
         Icon::Error.widget(false, s.error, 18.0).ui(ui);
-        let text = i18n::settings_tabs::fmt_no_audio_until_in(i18n::locale(), &a.service.display_name(), hm);
+        let text = i18n::settings_tabs::fmt_no_audio_until_in(loc, &a.service.display_name(), hm);
         ui.add(egui::Label::new(TypeRole::BodyMedium.style().rich_para(text, s.error)).wrap());
         if ui
-            .add(Button::new(i18n::common().retry).style(Style::Text).size(Size::S).enabled(can).id_salt(("retry-audio", a.service.as_str())))
+            .add(Button::new(i18n::common_in(loc).retry).style(Style::Text).size(Size::S).enabled(can).id_salt(("retry-audio", a.service.as_str())))
             .clicked()
         {
             out.push(Command::RetryStreamAudio(a.service));
@@ -624,6 +631,7 @@ fn refused_line(ui: &mut Ui, a: &AccountView, can: bool, out: &mut Vec<Command>)
 /// blocker), with a quiet way to do it. How the feed goes otherwise is not
 /// said.
 fn reconnect_line(ui: &mut Ui, a: &AccountView, can: bool, out: &mut Vec<Command>) {
+    let loc = rows::current_locale(ui.ctx());
     let s = Theme::get(ui.ctx()).scheme;
     let Some(note) = &a.suggestions_note else { return };
     let w = ui.available_width();
@@ -631,7 +639,7 @@ fn reconnect_line(ui: &mut Ui, a: &AccountView, can: bool, out: &mut Vec<Command
         Icon::Info.widget(false, s.on_surface_variant, 18.0).ui(ui);
         ui.add(egui::Label::new(TypeRole::BodyMedium.style().rich_para(note, s.on_surface_variant)).wrap());
         if ui
-            .add(Button::new(i18n::settings_tabs().reconnect).style(Style::Text).size(Size::S).enabled(can).id_salt(("reconnect", a.service.as_str())))
+            .add(Button::new(i18n::settings_tabs_in(loc).reconnect).style(Style::Text).size(Size::S).enabled(can).id_salt(("reconnect", a.service.as_str())))
             .clicked()
         {
             out.push(Command::StreamLogin { service: a.service, input: LoginInput::Browser });
@@ -643,6 +651,7 @@ fn reconnect_line(ui: &mut Ui, a: &AccountView, can: bool, out: &mut Vec<Command
 /// «Плейлисты и история» of a signed-in service: its own playlists and
 /// recent plays (its likes come by themselves after the sign-in).
 fn import_row(ui: &mut Ui, state: &ViewState, service: Service, out: &mut Vec<Command>) {
+    let loc = rows::current_locale(ui.ctx());
     let id = match service {
         Service::Spotify => Id::ImportSpotify,
         Service::Youtube | Service::Deezer => Id::ImportYouTube,
@@ -651,7 +660,7 @@ fn import_row(ui: &mut Ui, state: &ViewState, service: Service, out: &mut Vec<Co
     let ready = state.prefs.service_enabled(service);
     row(ui, id, |ui| {
         if ui
-            .add(Button::new(i18n::settings_tabs().import).icon(Icon::Download).style(Style::Tonal).enabled(ready).id_salt(("import", service.as_str())))
+            .add(Button::new(i18n::settings_tabs_in(loc).import).icon(Icon::Download).style(Style::Tonal).enabled(ready).id_salt(("import", service.as_str())))
             .clicked()
         {
             out.push(Command::ImportFromService(service));
@@ -662,9 +671,10 @@ fn import_row(ui: &mut Ui, state: &ViewState, service: Service, out: &mut Vec<Co
 /// The browser step of a running login: the link (the browser may not
 /// have opened by itself) with «Открыть» and «Копировать», or a device code.
 pub(crate) fn login_prompt(ui: &mut Ui, a: &AccountView, out: &mut Vec<Command>) {
+    let loc = rows::current_locale(ui.ctx());
     let s = Theme::get(ui.ctx()).scheme;
-    let t = i18n::settings_tabs();
-    let c = i18n::common();
+    let t = i18n::settings_tabs_in(loc);
+    let c = i18n::common_in(loc);
     let Account::LoggingIn(Some(prompt)) = &a.account else { return };
     let salt = a.service.as_str();
     let (url, code) = match prompt {
@@ -709,8 +719,9 @@ pub(crate) fn login_prompt(ui: &mut Ui, a: &AccountView, out: &mut Vec<Command>)
 /// The app's own sign-in window is open: what to do there, and «Отмена»
 /// (closes it; the window's saved Google session stays).
 fn window_prompt(ui: &mut Ui, a: &AccountView, text: &str, out: &mut Vec<Command>) {
+    let loc = rows::current_locale(ui.ctx());
     let s = Theme::get(ui.ctx()).scheme;
-    let t = i18n::settings_tabs();
+    let t = i18n::settings_tabs_in(loc);
     let salt = a.service.as_str();
     Card::outlined().id_salt(("login-window", salt)).show(ui, |ui| {
         ui.set_width(ui.available_width().min(640.0));
@@ -722,7 +733,7 @@ fn window_prompt(ui: &mut Ui, a: &AccountView, text: &str, out: &mut Vec<Command
         ui.add_space(4.0);
         ui.label(TypeRole::BodyMedium.style().rich_para(text, s.on_surface_variant));
         ui.add_space(8.0);
-        if ui.add(Button::new(i18n::common().cancel).style(Style::Text).size(Size::S).id_salt(("login-window-cancel", salt))).clicked() {
+        if ui.add(Button::new(i18n::common_in(loc).cancel).style(Style::Text).size(Size::S).id_salt(("login-window-cancel", salt))).clicked() {
             out.push(Command::StreamLogout(a.service));
         }
     });
@@ -763,7 +774,8 @@ fn deezer(ui: &mut Ui, state: &ViewState, p: &mut Prefs) {
 
 /// Discord Rich Presence and Scrobbling (ListenBrainz + Last.fm).
 fn integrations(ui: &mut Ui, p: &mut Prefs, pages: &mut PageState, out: &mut Vec<Command>) {
-    let st = i18n::settings_tabs();
+    let loc = rows::current_locale(ui.ctx());
+    let st = i18n::settings_tabs_in(loc);
     group(ui, st.g_integrations);
 
     switch(ui, Id::DiscordRpc, &mut p.discord_rpc);
@@ -787,7 +799,7 @@ fn integrations(ui: &mut Ui, p: &mut Prefs, pages: &mut PageState, out: &mut Vec
                     ui.spacing_mut().item_spacing.x = 8.0;
                     if ui
                         .add(
-                            Button::new(i18n::common().save)
+                            Button::new(i18n::common_in(loc).save)
                                 .style(Style::Tonal)
                                 .size(Size::S)
                                 .enabled(!pages.listenbrainz_token.trim().is_empty())
@@ -900,7 +912,7 @@ fn integrations(ui: &mut Ui, p: &mut Prefs, pages: &mut PageState, out: &mut Vec
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
                     if ui
-                        .add(Button::new(i18n::common().save).style(Style::Tonal).size(Size::S).enabled(can_save).id_salt("svc-lfm-save"))
+                        .add(Button::new(i18n::common_in(loc).save).style(Style::Tonal).size(Size::S).enabled(can_save).id_salt("svc-lfm-save"))
                         .clicked()
                     {
                         let k = std::mem::take(&mut pages.lastfm_key).trim().to_owned();
@@ -933,7 +945,8 @@ fn integrations(ui: &mut Ui, p: &mut Prefs, pages: &mut PageState, out: &mut Vec
 }
 
 fn youtube(ui: &mut Ui, state: &ViewState, p: &mut Prefs, pages: &mut PageState, out: &mut Vec<Command>) {
-    let st = i18n::settings_tabs();
+    let loc = rows::current_locale(ui.ctx());
+    let st = i18n::settings_tabs_in(loc);
     let acc = state.account(Service::Youtube);
     let registered = acc.is_some_and(|a| a.registered);
     group(ui, "YouTube Music");
@@ -941,7 +954,7 @@ fn youtube(ui: &mut Ui, state: &ViewState, p: &mut Prefs, pages: &mut PageState,
     let fallback = rows::shown(ui.ctx(), Id::YouTubeCookies);
     dimmed(ui, !p.youtube_enabled, |ui| {
         let busy = acc.is_some_and(|a| a.busy || matches!(a.account, Account::LoggingIn(_)));
-        row_note(ui, Id::YouTube, account_note(acc), |ui| {
+        row_note(ui, Id::YouTube, account_note(acc, loc), |ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
             if busy {
                 ui.add(LoadingIndicator::new().size(32.0));
@@ -997,7 +1010,8 @@ fn youtube(ui: &mut Ui, state: &ViewState, p: &mut Prefs, pages: &mut PageState,
 /// SoundCloud: the switch, the account (its sign-in window; the token as
 /// the fallback in «Подробно»), the import.
 fn soundcloud(ui: &mut Ui, state: &ViewState, p: &mut Prefs, pages: &mut PageState, out: &mut Vec<Command>) {
-    let st = i18n::settings_tabs();
+    let loc = rows::current_locale(ui.ctx());
+    let st = i18n::settings_tabs_in(loc);
     let acc = state.account(Service::Soundcloud);
     let registered = acc.is_some_and(|a| a.registered);
     group(ui, "SoundCloud");
@@ -1005,7 +1019,7 @@ fn soundcloud(ui: &mut Ui, state: &ViewState, p: &mut Prefs, pages: &mut PageSta
     let fallback = rows::shown(ui.ctx(), Id::SoundCloudToken);
     dimmed(ui, !p.soundcloud_enabled, |ui| {
         let busy = acc.is_some_and(|a| a.busy || matches!(a.account, Account::LoggingIn(_)));
-        row_note(ui, Id::SoundCloud, account_note(acc), |ui| {
+        row_note(ui, Id::SoundCloud, account_note(acc, loc), |ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
             if busy {
                 ui.add(LoadingIndicator::new().size(32.0));
@@ -1068,6 +1082,7 @@ fn soundcloud(ui: &mut Ui, state: &ViewState, p: &mut Prefs, pages: &mut PageSta
 /// SoundCloud's token login: the field (its ⓘ beside it with `help`) and
 /// «Войти» — Настройки' and the first run's.
 pub(crate) fn token_fields(ui: &mut Ui, pages: &mut PageState, can: bool, help: bool, out: &mut Vec<Command>) {
+    let loc = rows::current_locale(ui.ctx());
     ui.allocate_ui_with_layout(
         vec2(ui.available_width(), crate::components::textfield::HEIGHT),
         egui::Layout::left_to_right(egui::Align::Center),
@@ -1085,7 +1100,7 @@ pub(crate) fn token_fields(ui: &mut Ui, pages: &mut PageState, can: bool, help: 
     );
     ui.add_space(8.0);
     let text = pages.sc_token.trim().to_owned();
-    if ui.add(Button::new(i18n::settings_tabs().login).style(Style::Filled).enabled(can && !text.is_empty()).id_salt("sc-token-login")).clicked() {
+    if ui.add(Button::new(i18n::settings_tabs_in(loc).login).style(Style::Filled).enabled(can && !text.is_empty()).id_salt("sc-token-login")).clicked() {
         out.push(Command::StreamLogin { service: Service::Soundcloud, input: LoginInput::Cookies(text) });
         pages.sc_token.clear();
         pages.sc_form = false;
@@ -1094,13 +1109,14 @@ pub(crate) fn token_fields(ui: &mut Ui, pages: &mut PageState, can: bool, help: 
 
 /// The cookies login: how to get them, a paste field and a file picker.
 fn cookies_form(ui: &mut Ui, p: &Prefs, pages: &mut PageState, can: bool, out: &mut Vec<Command>) {
+    let loc = rows::current_locale(ui.ctx());
     let s = Theme::get(ui.ctx()).scheme;
     item(ui, Id::YouTubeCookies, |ui| {
         Card::filled().id_salt("yt-cookies").show(ui, |ui| {
             ui.set_width(ui.available_width().min(640.0));
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
-                ui.label(TypeRole::TitleSmall.style().rich(i18n::settings_tabs().cookies_title, s.on_surface));
+                ui.label(TypeRole::TitleSmall.style().rich(i18n::settings_tabs_in(loc).cookies_title, s.on_surface));
                 settings_help::help_button(ui, Id::YouTubeCookies);
             });
             ui.add_space(4.0);
@@ -1113,8 +1129,9 @@ fn cookies_form(ui: &mut Ui, p: &Prefs, pages: &mut PageState, can: bool, out: &
 /// The cookies login's steps, paste field, file picker and «Войти» —
 /// Настройки' card and the first run's.
 pub(crate) fn cookies_fields(ui: &mut Ui, p: &Prefs, pages: &mut PageState, can: bool, out: &mut Vec<Command>) {
+    let loc = rows::current_locale(ui.ctx());
     let s = Theme::get(ui.ctx()).scheme;
-    let t = i18n::settings_tabs();
+    let t = i18n::settings_tabs_in(loc);
     step(ui, 1, t.cookies_step1);
     step(ui, 2, t.cookies_step2);
     step(ui, 3, t.cookies_step3);
@@ -1139,17 +1156,23 @@ pub(crate) fn cookies_fields(ui: &mut Ui, p: &Prefs, pages: &mut PageState, can:
         );
     });
     ui.add_space(8.0);
+    let pick_key = egui::Id::new("yt-cookies-picked-file");
+    if let Some(f) = super::super::dialogs::take_picked_file(ui.ctx(), pick_key) {
+        match read_cookies_file_capped(&f) {
+            Ok(text) => pages.yt_cookies = text,
+            Err(e) => log::warn!("cannot read {}: {e}", f.display()),
+        }
+    }
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 8.0;
         if ui
             .add(Button::new(t.pick_cookies_file).icon(Icon::UploadFile).style(Style::Outlined).id_salt("yt-cookies-file"))
             .clicked()
-            && let Some(f) = rfd::FileDialog::new().set_title(t.cookies_file_title).add_filter("cookies.txt", &["txt"]).pick_file()
         {
-            match std::fs::read_to_string(&f) {
-                Ok(t) => pages.yt_cookies = t,
-                Err(e) => log::warn!("cannot read {}: {e}", f.display()),
-            }
+            let title = t.cookies_file_title.to_owned();
+            super::super::dialogs::pick_file_into(ui.ctx(), pick_key, move |d| {
+                d.set_title(title).add_filter("cookies.txt", &["txt"])
+            });
         }
         let text = pages.yt_cookies.trim().to_owned();
         if ui.add(Button::new(t.login).style(Style::Filled).enabled(can && !text.is_empty()).id_salt("yt-cookies-login")).clicked() {
@@ -1166,9 +1189,9 @@ pub(crate) fn cookies_fields(ui: &mut Ui, p: &Prefs, pages: &mut PageState, can:
 /// «Импорт истории»: the export files (years of listening; with a brief inline
 /// format hint and full instructions in the ⓘ) and the YouTube Music library's songs.
 fn imports(ui: &mut Ui, p: &mut Prefs, out: &mut Vec<Command>) {
-    let t = i18n::settings_tabs();
-    let exp = i18n::export_import();
     let loc = rows::current_locale(ui.ctx());
+    let t = i18n::settings_tabs_in(loc);
+    let exp = i18n::export_import_in(loc);
     let hint = match loc {
         i18n::Locale::Ru => "Подходит .zip или папка: Spotify («Расширенная история стриминга») и Google Takeout (YouTube / YouTube Music).",
         i18n::Locale::En => "Accepts a .zip or folder: Spotify (“Extended streaming history”) and Google Takeout (YouTube / YouTube Music).",
@@ -1197,8 +1220,35 @@ fn imports(ui: &mut Ui, p: &mut Prefs, out: &mut Vec<Command>) {
     switch(ui, Id::ImportSavedSongs, &mut p.import_saved_songs);
 }
 
+const MAX_COOKIES_FILE_BYTES: u64 = 2 * 1024 * 1024;
+
+fn read_cookies_file_capped(path: &std::path::Path) -> Result<String, String> {
+    use std::io::Read as _;
+    let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    let mut buf = Vec::new();
+    file.take(MAX_COOKIES_FILE_BYTES + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| e.to_string())?;
+    if buf.len() as u64 > MAX_COOKIES_FILE_BYTES {
+        return Err(format!("cookies file exceeds {} MiB limit", MAX_COOKIES_FILE_BYTES / (1024 * 1024)));
+    }
+    String::from_utf8(buf).map_err(|e| e.to_string())
+}
+
+fn is_safe_http_url(url: &str) -> bool {
+    let u = url.trim();
+    let ok_scheme = u.get(..8).is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+        || u.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("http://"));
+    ok_scheme && !u.chars().any(|c| c.is_control() || c.is_whitespace())
+}
+
 /// Opens a web page in the default browser.
 pub(crate) fn open_url(url: &str) {
+    let url = url.trim();
+    if !is_safe_http_url(url) {
+        log::warn!("refusing to open non-http(s) url");
+        return;
+    }
     // A test must never launch a program on the user's desktop.
     if cfg!(test) {
         panic!("a test tried to launch an external program");
@@ -1218,8 +1268,45 @@ pub(crate) fn open_url(url: &str) {
     }
 }
 
+#[cfg(test)]
+mod cookies_and_url_tests {
+    use super::{MAX_COOKIES_FILE_BYTES, is_safe_http_url, open_url, read_cookies_file_capped};
+
+    #[test]
+    fn open_url_rejects_non_http_schemes_and_control_chars() {
+        assert!(is_safe_http_url("https://accounts.spotify.com/authorize?client_id=abc"));
+        assert!(is_safe_http_url("http://127.0.0.1:8989/login"));
+        for bad in [
+            "",
+            "file:///C:/Windows/System32/calc.exe",
+            "cmd.exe",
+            "javascript:alert(1)",
+            "https://example.com/a\nb",
+            "https://example.com/a b",
+            "ms-msdt:/id",
+        ] {
+            assert!(!is_safe_http_url(bad), "expected rejected: {bad:?}");
+            // Must return early without hitting the test panic guard.
+            open_url(bad);
+        }
+    }
+
+    #[test]
+    fn cookies_file_read_enforces_size_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let ok_path = dir.path().join("cookies.txt");
+        std::fs::write(&ok_path, "# Netscape HTTP Cookie File\n").unwrap();
+        assert_eq!(read_cookies_file_capped(&ok_path).unwrap(), "# Netscape HTTP Cookie File\n");
+
+        let big_path = dir.path().join("huge.txt");
+        std::fs::write(&big_path, vec![b'a'; (MAX_COOKIES_FILE_BYTES + 16) as usize]).unwrap();
+        assert!(read_cookies_file_capped(&big_path).is_err());
+    }
+}
+
 /// A small «Копировать» that reads «Скопировано» for a moment.
 pub(super) fn copy_button(ui: &mut Ui, salt: impl std::hash::Hash + std::fmt::Debug, text: &str) {
+    let loc = rows::current_locale(ui.ctx());
     let key = egui::Id::new(("copied", &salt));
     let now = ui.ctx().input(|i| i.time);
     let at: Option<f64> = ui.ctx().data(|d| d.get_temp(key));
@@ -1227,7 +1314,7 @@ pub(super) fn copy_button(ui: &mut Ui, salt: impl std::hash::Hash + std::fmt::De
     if fresh {
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(200));
     }
-    let b = Button::new(if fresh { i18n::settings_tabs().copied } else { i18n::common().copy })
+    let b = Button::new(if fresh { i18n::settings_tabs_in(loc).copied } else { i18n::common_in(loc).copy })
         .icon(if fresh { Icon::Check } else { Icon::ContentCopy })
         .style(Style::Text)
         .size(Size::S)

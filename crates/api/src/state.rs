@@ -167,7 +167,11 @@ impl PlayerState {
             at_ms: now_ms,
             server_time_ms: now_ms,
             rate: if status == PlayStatus::Playing { p.rate.max(0.0) } else { 0.0 },
-            volume: p.volume.clamp(0.0, 1.0),
+            volume: if p.volume.is_finite() {
+                p.volume.clamp(0.0, st.prefs.volume_boost.max_volume())
+            } else {
+                0.0
+            },
             muted: p.muted,
             shuffle: p.shuffle,
             repeat: RepeatMode::of(p.repeat),
@@ -349,5 +353,21 @@ mod tests {
         assert!(!guest.track.as_ref().unwrap().liked);
         assert_eq!(guest.output.id, outputs::DEFAULT_ID);
         assert_eq!(guest.output.name, outputs::DEFAULT_NAME);
+    }
+
+    #[test]
+    fn boosted_volume_is_preserved_up_to_pref_cap() {
+        let mut st = fixture();
+        st.prefs.volume_boost = nikgob_view::VolumeBoost::Boost200;
+        st.player.volume = 1.5;
+        let boosted = PlayerState::of(&st, 100);
+        assert!((boosted.volume - 1.5).abs() < 1e-6);
+
+        st.player.volume = 1.0;
+        let normal = PlayerState::of(&st, 100);
+        assert_ne!(boosted.change_key(), normal.change_key());
+
+        st.player.volume = f32::NAN;
+        assert_eq!(PlayerState::of(&st, 100).volume, 0.0);
     }
 }

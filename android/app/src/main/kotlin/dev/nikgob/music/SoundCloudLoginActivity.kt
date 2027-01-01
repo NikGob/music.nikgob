@@ -55,7 +55,7 @@ class SoundCloudLoginActivity : AppCompatActivity() {
     private val poll = object : Runnable {
         override fun run() {
             val view = webView ?: return
-            if (delivered || isFinishing) return
+            if (delivered || isFinishing || isDestroyed) return
             val uri = Uri.parse(view.url.orEmpty())
             val host = uri.host.orEmpty().lowercase()
             if (uri.scheme == "https" && (host == "soundcloud.com" || host.endsWith(".soundcloud.com"))) {
@@ -132,23 +132,46 @@ class SoundCloudLoginActivity : AppCompatActivity() {
             view.settings.domStorageEnabled = true
             view.settings.allowFileAccess = false
             view.settings.allowContentAccess = false
+            // Strip "; wv" marker so Google does not refuse embedded WebView sign-in.
+            view.settings.userAgentString = view.settings.userAgentString.replace("; wv", "")
             CookieManager.getInstance().apply {
                 setAcceptCookie(true)
                 setAcceptThirdPartyCookies(view, true)
             }
             // A rejected or expired cookie must never be resubmitted on retry.
-            clearCookies()
+            if (savedInstanceState == null) {
+                clearCookies()
+            }
             view.webViewClient = object : WebViewClient() {
-                override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean =
-                    request.url.scheme != "https"
-
-                override fun onReceivedError(view: WebView, request: WebResourceRequest, error: WebResourceError) {
-                    if (request.isForMainFrame) deliver(NativeBridge.LOGIN_ERROR)
+                override fun shouldOverrideUrlLoading(
+                    view: WebView?,
+                    request: WebResourceRequest?,
+                ): Boolean {
+                    val url = request?.url ?: return true
+                    return url.scheme?.lowercase() != "https"
                 }
 
-                override fun onPageFinished(view: WebView, url: String) {
-                    val uri = Uri.parse(url)
-                    if (uri.host == "accounts.google.com" && uri.path.orEmpty().contains("rejected")) {
+                override fun onReceivedError(
+                    view: WebView?,
+                    request: WebResourceRequest?,
+                    error: WebResourceError?,
+                ) {
+                    if (request?.isForMainFrame == true) deliver(NativeBridge.LOGIN_ERROR)
+                }
+
+                override fun onPageFinished(view: WebView?, url: String?) {
+                    super.onPageFinished(view, url)
+                    val safeUrl = url ?: return
+                    val uri = try {
+                        Uri.parse(safeUrl)
+                    } catch (_: Throwable) {
+                        return
+                    }
+                    val host = uri.host?.lowercase() ?: return
+                    val path = uri.path?.lowercase().orEmpty()
+                    if ((host == "accounts.google.com" || host.endsWith(".accounts.google.com")) &&
+                        (path.contains("rejected") || path.contains("disallowed"))
+                    ) {
                         deliver(NativeBridge.LOGIN_REFUSED)
                     }
                 }
@@ -180,7 +203,7 @@ class SoundCloudLoginActivity : AppCompatActivity() {
         if (delivered) return
         delivered = true
         webView?.removeCallbacks(poll)
-        NativeBridge.onSoundCloudLoginResult(attemptId, status, cookie)
+        NativeBridge.finishSoundCloudLogin(attemptId, status, cookie)
         finish()
     }
 
@@ -193,11 +216,14 @@ class SoundCloudLoginActivity : AppCompatActivity() {
             destroy()
         }
         webView = null
-        if (!delivered && attemptId > 0L) {
-            NativeBridge.onSoundCloudLoginResult(attemptId, NativeBridge.LOGIN_CLOSED, "")
-        }
-        if (NativeBridge.shouldClearSoundCloudCookies(attemptId)) {
-            runCatching { clearCookies() }
+        if (isFinishing) {
+            if (!delivered && attemptId > 0L) {
+                delivered = true
+                NativeBridge.finishSoundCloudLogin(attemptId, NativeBridge.LOGIN_CLOSED, "")
+            }
+            if (NativeBridge.shouldClearSoundCloudCookies(attemptId)) {
+                runCatching { clearCookies() }
+            }
         }
         super.onDestroy()
     }

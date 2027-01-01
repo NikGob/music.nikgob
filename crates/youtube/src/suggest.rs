@@ -287,7 +287,7 @@ fn cover(v: &Value) -> Option<String> {
     let best = thumbs.iter().max_by_key(|t| {
         let w = t.get("width").and_then(Value::as_u64).unwrap_or(0);
         let h = t.get("height").and_then(Value::as_u64).unwrap_or(0);
-        w * h
+        w.saturating_mul(h)
     })?;
     let url = best.get("url").and_then(Value::as_str)?;
     let dim = |k: &str| best.get(k).and_then(Value::as_u64).unwrap_or(0) as u32;
@@ -302,9 +302,10 @@ fn duration_ms(s: &str) -> Option<u64> {
         return None;
     }
     for p in parts {
-        total = total * 60 + p.trim().parse::<u64>().ok()?;
+        let v = p.trim().parse::<u64>().ok()?;
+        total = total.checked_mul(60)?.checked_add(v)?;
     }
-    Some(total * 1000)
+    total.checked_mul(1000)
 }
 
 fn runs_of(v: Option<&Value>) -> Vec<Value> {

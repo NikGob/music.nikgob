@@ -433,6 +433,8 @@ pub(crate) fn copy_stats(lib: &Library, target: &str, profile: MeshProfile, peer
 
 /// A new plan: what `a` wants and this device lacks.
 pub(super) async fn replan(sh: &Arc<Shared>, lib: &Library, dirs: &Dirs, a: &Assigned, peers: &[String], st: &mut Puller, ctl: &Ctl) {
+    let sig_before = idle_signature(sh, lib, peers);
+    st.idle_sig = None;
     let mut ground = {
         let (l, a, p, d) = (lib.clone(), a.clone(), peers.to_vec(), dirs.clone());
         match blocking(move || ground(&l, &a, &p, &d)).await {
@@ -529,6 +531,7 @@ pub(super) async fn replan(sh: &Arc<Shared>, lib: &Library, dirs: &Dirs, a: &Ass
     st.planned_at = Some(Instant::now());
     st.plan_for = Some(a.clone());
     st.plan_opus_only = dirs.opus_only;
+    st.idle_sig = (st.queue.is_empty() && !st.cut && st.failed.is_empty()).then_some(sig_before);
     if let (Some((done, goal)), Some((masters_done, masters_goal))) = (songs_seen, masters_seen) {
         st.copy = Some(MeshCopy {
             done: done.saturating_add(masters_done),

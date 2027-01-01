@@ -48,6 +48,8 @@ pub(crate) struct InboxTorrents {
     staged: Vec<Staged>,
     /// Contents refused or given up on this run (see the module docs).
     skip: VecDeque<u64>,
+    /// Whether a single shared retry timer thread is already sleeping.
+    retry_scheduled: bool,
 }
 
 impl InboxTorrents {
@@ -178,24 +180,46 @@ impl Worker {
     }
 
     /// The client did not start: every staged torrent is tried again later
-    /// (`transient`), or given back now.
+    /// (`transient`), or given back now. Uses one shared retry timer thread so
+    /// multiple staged files never multiply each other's attempt counters.
     pub(crate) fn inbox_torrents_not_started(&mut self, transient: bool) {
         let staged = std::mem::take(&mut self.torrents.inbox.staged);
+        let mut min_attempts: Option<u32> = None;
         for mut s in staged {
             s.attempts += 1;
             if transient && s.attempts < MAX_ATTEMPTS {
-                let (later, staging, wait) = (self.later_tx.clone(), s.staging.clone(), RETRY_STEP * s.attempts);
-                let spawned = std::thread::Builder::new().name("nikgob-inbox-retry".into()).spawn(move || {
-                    std::thread::sleep(wait);
-                    let _ = later.send(Later::new("an Inbox torrent again", move |w| w.retry_inbox_torrent(&staging)));
-                });
-                if spawned.is_ok() {
-                    self.torrents.inbox.staged.push(s);
-                    continue;
-                }
+                min_attempts = Some(min_attempts.map_or(s.attempts, |m| m.min(s.attempts)));
+                self.torrents.inbox.staged.push(s);
+                continue;
             }
             give_back(&s.staging, &s.original);
             self.torrents.inbox.skip(s.key);
+        }
+        if let Some(attempts) = min_attempts
+            && !self.torrents.inbox.retry_scheduled
+        {
+            let (later, wait) = (self.later_tx.clone(), RETRY_STEP * attempts);
+            let spawned = std::thread::Builder::new().name("nikgob-inbox-retry".into()).spawn(move || {
+                std::thread::sleep(wait);
+                let _ = later.send(Later::new("Inbox torrents again", |w| w.retry_inbox_torrents()));
+            });
+            if spawned.is_ok() {
+                self.torrents.inbox.retry_scheduled = true;
+            } else {
+                let left = std::mem::take(&mut self.torrents.inbox.staged);
+                for s in left {
+                    give_back(&s.staging, &s.original);
+                    self.torrents.inbox.skip(s.key);
+                }
+            }
+        }
+    }
+
+    fn retry_inbox_torrents(&mut self) {
+        self.torrents.inbox.retry_scheduled = false;
+        let paths: Vec<PathBuf> = self.torrents.inbox.staged.iter().map(|s| s.staging.clone()).collect();
+        for staging in paths {
+            self.retry_inbox_torrent(&staging);
         }
     }
 

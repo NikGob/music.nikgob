@@ -177,15 +177,27 @@ pub fn show(ui: &mut Ui, state: &ViewState, pages: &mut PageState, out: &mut Vec
     // Without any download source nothing downloads by itself: say it first.
     if !torrents {
         Card::filled().id_salt("wish-no-torrents").show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.allocate_ui_with_layout(vec2(ui.available_width(), 40.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                ui.label(TypeRole::TitleSmall.style().rich(d.all_sources_off, s.on_surface));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let w = ui.available_width();
+            ui.set_width(w);
+            if w < 440.0 {
+                ui.vertical(|ui| {
+                    ui.add(egui::Label::new(TypeRole::TitleSmall.style().rich_para(d.all_sources_off, s.on_surface)).wrap());
+                    ui.add_space(8.0);
                     if ui.add(Button::new(d.where_from).icon(Icon::Settings).style(Style::Tonal).id_salt("wish-setup")).clicked() {
                         pages.open_setting(super::SettingId::DownloadSource(nikgob_view::SourceKey::Torrents));
                     }
                 });
-            });
+            } else {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 12.0;
+                    if ui.add(Button::new(d.where_from).icon(Icon::Settings).style(Style::Tonal).id_salt("wish-setup")).clicked() {
+                        pages.open_setting(super::SettingId::DownloadSource(nikgob_view::SourceKey::Torrents));
+                    }
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        ui.add(egui::Label::new(TypeRole::TitleSmall.style().rich_para(d.all_sources_off, s.on_surface)).wrap());
+                    });
+                });
+            }
         });
         ui.add_space(12.0);
     }
@@ -373,48 +385,56 @@ fn group_head(ui: &mut Ui, g: &WishlistGroup, waiting: u32, open: &[WishlistId],
     let d = nikgob_core::i18n::downloads();
     let more_word = nikgob_core::i18n::common().more;
     let salt = (&g.title, &g.subtitle, open.len());
-    ui.allocate_ui_with_layout(vec2(ui.available_width(), 56.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-        let title = if g.title.is_empty() { d.loose_tracks } else { g.title.as_str() };
-        ui.label(TypeRole::TitleMedium.style().rich(title, s.on_surface));
-        if !g.subtitle.is_empty() {
-            ui.label(TypeRole::BodyMedium.style().rich(format!("· {}", g.subtitle), s.on_surface_variant));
+    ui.allocate_ui_with_layout(vec2(ui.available_width(), 56.0), egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        // The rows' side padding: their ⋮ and this one in one column.
+        ui.add_space(16.0);
+        let more = ui.add(IconButton::new(Icon::MoreVert).size(Size::Xs).tooltip(more_word).id_salt(("wish-group-more", salt)));
+        let select = || match (artist_view, g.release, g.artist) {
+            (false, Some(r), _) => WishlistSelect::Album(r),
+            (true, _, Some(a)) => WishlistSelect::Artist(a),
+            _ => WishlistSelect::Items(open.to_vec()),
+        };
+        let download_all = nikgob_core::i18n::downloads::fmt_download_all_in(nikgob_core::i18n::locale(), waiting as usize);
+        // Nothing waiting: nothing to download from here.
+        let mut menu = Menu::new(("wish-group-menu", salt)).align_right(true);
+        if waiting > 0 {
+            menu = menu.item(MenuItem::new(download_all.clone()).icon(Icon::Download)).divider();
         }
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.spacing_mut().item_spacing.x = 8.0;
-            // The rows' side padding: their ⋮ and this one in one column.
-            ui.add_space(16.0);
-            let more = ui.add(IconButton::new(Icon::MoreVert).size(Size::Xs).tooltip(more_word).id_salt(("wish-group-more", salt)));
-            let select = || match (artist_view, g.release, g.artist) {
-                (false, Some(r), _) => WishlistSelect::Album(r),
-                (true, _, Some(a)) => WishlistSelect::Artist(a),
-                _ => WishlistSelect::Items(open.to_vec()),
-            };
-            let download_all = nikgob_core::i18n::downloads::fmt_download_all_in(nikgob_core::i18n::locale(), waiting as usize);
-            // Nothing waiting: nothing to download from here.
-            let mut menu = Menu::new(("wish-group-menu", salt)).align_right(true);
-            if waiting > 0 {
-                menu = menu.item(MenuItem::new(download_all.clone()).icon(Icon::Download)).divider();
+        let picked = menu.item(MenuItem::new(d.dismiss_group).icon(Icon::Block)).attach(&more);
+        match picked.map(|k| if waiting > 0 { k } else { k + 1 }) {
+            Some(0) => out.push(Command::WishlistDownload(select())),
+            Some(1) => out.push(Command::WishlistDismiss(open.to_vec())),
+            _ => {}
+        }
+        // One waiting item has its own button: no second one here.
+        if waiting >= 2
+            && ui
+                .add(
+                    Button::new(download_all)
+                        .icon(Icon::Download)
+                        .style(Style::Tonal)
+                        .size(Size::S)
+                        .id_salt(("wish-group-dl", salt)),
+                )
+                .clicked()
+        {
+            out.push(Command::WishlistDownload(select()));
+        }
+        // Allocate title + subtitle in the remaining width so long names truncate cleanly.
+        let left_w = ui.available_width().max(40.0);
+        ui.allocate_ui_with_layout(vec2(left_w, 56.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+            ui.set_max_width(left_w);
+            let title = if g.title.is_empty() { d.loose_tracks } else { g.title.as_str() };
+            let mut job = TypeRole::TitleMedium.style().job(title, s.on_surface);
+            if !g.subtitle.is_empty() {
+                job.append(
+                    &format!(" · {}", g.subtitle),
+                    0.0,
+                    TypeRole::BodyMedium.style().text_format(s.on_surface_variant),
+                );
             }
-            let picked = menu.item(MenuItem::new(d.dismiss_group).icon(Icon::Block)).attach(&more);
-            match picked.map(|k| if waiting > 0 { k } else { k + 1 }) {
-                Some(0) => out.push(Command::WishlistDownload(select())),
-                Some(1) => out.push(Command::WishlistDismiss(open.to_vec())),
-                _ => {}
-            }
-            // One waiting item has its own button: no second one here.
-            if waiting >= 2
-                && ui
-                    .add(
-                        Button::new(download_all)
-                            .icon(Icon::Download)
-                            .style(Style::Tonal)
-                            .size(Size::S)
-                            .id_salt(("wish-group-dl", salt)),
-                    )
-                    .clicked()
-            {
-                out.push(Command::WishlistDownload(select()));
-            }
+            ui.add(egui::Label::new(job).truncate());
         });
     });
 }

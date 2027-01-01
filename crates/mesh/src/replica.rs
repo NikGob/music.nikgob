@@ -116,6 +116,9 @@ pub(crate) const MIN_FREE: u64 = 2 << 30;
 const GAP: Duration = Duration::from_millis(200);
 /// The whole library is planned again at most this often.
 const PLAN_AGAIN: Duration = Duration::from_secs(120);
+/// Fallback replan interval while completely idle and neither local catalog nor
+/// any online owner peer's `sync_rev` has changed since the last clean plan.
+const PLAN_IDLE_FALLBACK: Duration = Duration::from_secs(30 * 60);
 /// A device's list of masters is asked again after this.
 const MASTERS_AGAIN: Duration = Duration::from_secs(30 * 60);
 /// Jobs kept from one plan (the next plan comes when they are done).
@@ -516,6 +519,10 @@ struct Waiting {
     until: Instant,
 }
 
+/// Snapshot of local catalog and online owner peer sync revisions captured
+/// when a clean replan produced an empty queue with no pending retries.
+type IdleSig = (u64, Vec<(String, Option<u64>)>);
+
 /// What the loop keeps between turns.
 #[derive(Default)]
 struct Puller {
@@ -524,6 +531,9 @@ struct Puller {
     planned_at: Option<Instant>,
     plan_for: Option<Assigned>,
     plan_opus_only: bool,
+    /// `(local_change_log_rev, sorted (peer, peer_sync_rev))` captured when a
+    /// clean replan produced an empty queue with no pending retries.
+    idle_sig: Option<IdleSig>,
     /// The last plan was cut at [`QUEUE_MAX`]: the next comes as soon as
     /// it is done, the round goes on.
     cut: bool,
@@ -969,22 +979,29 @@ type Done = (Job, u64, String, PullOutcome);
 const ACTIVE_TICK: Duration = Duration::from_secs(1);
 
 /// How long the loop sleeps when no pulls are running and the queue is empty:
-/// until [`PLAN_AGAIN`] (or woken earlier by `poke`).
-pub(crate) fn idle_wait(planned_at: Option<Instant>, paused: bool, now: Instant) -> Duration {
+/// until `interval` after `planned_at` (or woken earlier by `poke`).
+pub(crate) fn idle_wait_for(planned_at: Option<Instant>, interval: Duration, paused: bool, now: Instant) -> Duration {
     if paused {
-        return PLAN_AGAIN;
+        return interval;
     }
     match planned_at {
         Some(t) => {
             let elapsed = now.saturating_duration_since(t);
-            if elapsed >= PLAN_AGAIN {
-                PLAN_AGAIN
+            if elapsed >= interval {
+                interval
             } else {
-                PLAN_AGAIN - elapsed
+                interval - elapsed
             }
         }
-        None => PLAN_AGAIN,
+        None => interval,
     }
+}
+
+/// How long the loop sleeps when no pulls are running and the queue is empty:
+/// until [`PLAN_AGAIN`] (or woken earlier by `poke`).
+#[cfg(test)]
+pub(crate) fn idle_wait(planned_at: Option<Instant>, paused: bool, now: Instant) -> Duration {
+    idle_wait_for(planned_at, PLAN_AGAIN, paused, now)
 }
 
 /// Pulls what this device should hold, until the mesh stops (it is aborted
@@ -1009,7 +1026,8 @@ pub(crate) async fn run(sh: Arc<Shared>) {
     loop {
         let paused = ctl.stop.load(Ordering::Relaxed);
         let wait = if tasks.is_empty() && st.queue.is_empty() {
-            idle_wait(st.planned_at, paused, Instant::now())
+            let interval = if st.idle_sig.is_some() { PLAN_IDLE_FALLBACK } else { PLAN_AGAIN };
+            idle_wait_for(st.planned_at, interval, paused, Instant::now())
         } else if tasks.is_empty() && paused {
             PLAN_AGAIN
         } else {
@@ -1092,8 +1110,16 @@ fn drop_plan(st: &mut Puller, ctl: &Ctl) {
     st.queue.clear();
     st.plan_for = None;
     st.planned_at = None;
+    st.idle_sig = None;
     st.cut = false;
     st.copy = None;
+    st.masters.clear();
+    st.masters.shrink_to_fit();
+}
+
+pub(super) fn idle_signature(sh: &Shared, lib: &Library, peers: &[String]) -> IdleSig {
+    let peer_revs = peers.iter().map(|p| (p.clone(), sh.peer_sync_rev(p))).collect();
+    (lib.change_log_rev(), peer_revs)
 }
 
 /// One turn: whether this device keeps copies now, a plan when due, the
@@ -1163,11 +1189,20 @@ async fn turn(sh: &Arc<Shared>, lib: &Library, me: &str, ctl: &Arc<Ctl>, st: &mu
         show(sh, st, ctl, tasks, true);
         return;
     }
-    let due = st.planned_at.is_none_or(|t| t.elapsed() >= PLAN_AGAIN)
+    let sig = idle_signature(sh, lib, &peers);
+    if st.idle_sig.as_ref() != Some(&sig) {
+        st.idle_sig = None;
+    }
+    let interval = if st.idle_sig.is_some() { PLAN_IDLE_FALLBACK } else { PLAN_AGAIN };
+    let due = st.planned_at.is_none_or(|t| t.elapsed() >= interval)
         || st.cut
         || st.plan_for.as_ref().is_none_or(|p| !same_plan(p, &a) || st.plan_opus_only != dirs.opus_only);
     if st.queue.is_empty() && tasks.is_empty() && due && !peers.is_empty() {
         replan(sh, lib, &dirs, &a, &peers, st, ctl).await;
+    }
+    if st.queue.is_empty() && tasks.is_empty() && !st.masters.is_empty() {
+        st.masters.clear();
+        st.masters.shrink_to_fit();
     }
     if tasks.is_empty() && !st.in_flight.is_empty() {
         st.in_flight.clear();
@@ -1272,6 +1307,10 @@ mod tuning_tests {
         assert_eq!(idle_wait(Some(t0), false, t0 + Duration::from_secs(40)), PLAN_AGAIN - Duration::from_secs(40));
         assert_eq!(idle_wait(Some(t0), false, t0 + PLAN_AGAIN), PLAN_AGAIN);
         assert_eq!(idle_wait(Some(t0), true, t0 + Duration::from_secs(10)), PLAN_AGAIN);
+        assert_eq!(
+            idle_wait_for(Some(t0), PLAN_IDLE_FALLBACK, false, t0 + Duration::from_secs(60)),
+            PLAN_IDLE_FALLBACK - Duration::from_secs(60)
+        );
     }
 
     #[test]

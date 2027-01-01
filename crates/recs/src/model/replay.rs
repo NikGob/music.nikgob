@@ -105,7 +105,7 @@ impl ReplayReport {
 fn rank_of(scores: &[f32], target: usize) -> f32 {
     let s = scores[target];
     let above = scores.iter().filter(|v| **v > s).count();
-    let ties = scores.iter().filter(|v| **v == s).count() - 1;
+    let ties = scores.iter().filter(|v| **v == s).count().saturating_sub(1);
     above as f32 + 1.0 + ties as f32 / 2.0
 }
 

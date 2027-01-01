@@ -693,10 +693,11 @@ fn slsk_share(ui: &mut Ui, k: &SlskSharingView, pages: &mut PageState, out: &mut
             .trailing_text(super::settings::fmt_speed(k.upload_limit_kbps))
             .id_salt("share-slsk-speed"),
         _ => ListItem::new(words.uploads_at_once).id_salt("share-slsk-slots").trailing(move |ui| {
-            // Five buttons of 48 and their 2 dp gaps, at the row's end.
+            // Five buttons and their 2 dp gaps, scaled down on narrow windows so the label never clips.
             let at = k.upload_slots.saturating_sub(1) as usize;
-            ui.allocate_ui_with_layout(vec2(5.0 * 48.0 + 8.0, 40.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                if let Some(i) = ConnectedGroup::new("share-slsk-slots-group", labels).equal_width(48.0).show(ui, at) {
+            let btn_w = if ui.ctx().content_rect().width() < 460.0 { 34.0 } else { 48.0 };
+            ui.allocate_ui_with_layout(vec2(5.0 * btn_w + 8.0, 40.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                if let Some(i) = ConnectedGroup::new("share-slsk-slots-group", labels).equal_width(btn_w).show(ui, at) {
                     slots.set(Some(i as u32 + 1));
                 }
             });

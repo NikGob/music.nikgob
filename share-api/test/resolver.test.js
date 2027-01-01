@@ -269,4 +269,255 @@ describe('resolveCardMetadata', () => {
 		assert.equal(result.tracks.length, 1);
 		assert.equal(result.tracks[0].title, 'One More Time');
 	});
+
+	it('does not issue duplicate iTunes UPC lookups when the first lookup succeeds', async () => {
+		const upcCalls = [];
+		globalThis.fetch = async (url) => {
+			const href = String(url);
+			if (href.startsWith('https://api.deezer.com/album/302127')) {
+				return jsonResponse({
+					id: 302127,
+					title: 'Discovery',
+					upc: '724384960650',
+					artist: { name: 'Daft Punk' },
+					tracks: { data: [] }
+				});
+			}
+			if (href.startsWith('https://itunes.apple.com/lookup?upc=')) {
+				upcCalls.push(href);
+				return jsonResponse({
+					results: [
+						{
+							wrapperType: 'collection',
+							collectionViewUrl: 'https://itunes.apple.com/us/album/discovery/697194953',
+							artworkUrl100: 'https://is1.mzstatic.com/image/thumb/Music/x/100x100bb.jpg'
+						}
+					]
+				});
+			}
+			return new Response('', { status: 404 });
+		};
+		const result = await resolveCardMetadata(
+			payload({
+				kind: 'album',
+				title: 'Discovery',
+				links: { deezer: 'https://www.deezer.com/album/302127' }
+			})
+		);
+		assert.equal(result.links.apple_music, 'https://music.apple.com/us/album/discovery/697194953');
+		assert.equal(upcCalls.length, 1);
+		assert.equal(upcCalls[0], 'https://itunes.apple.com/lookup?upc=724384960650&entity=song');
+	});
+
+	it('overwrites spoofed caller metadata with canonical provider metadata when canonicalize is enabled', async () => {
+		globalThis.fetch = async (url) => {
+			const href = String(url);
+			if (href.startsWith('https://api.deezer.com/track/isrc:GBDUW0000059')) {
+				return jsonResponse({
+					id: 3135556,
+					title: 'Harder, Better, Faster, Stronger',
+					duration: 224,
+					isrc: 'GBDUW0000059',
+					artist: { name: 'Daft Punk' },
+					album: {
+						id: 302127,
+						title: 'Discovery',
+						cover_xl: 'https://e-cdns-images.dzcdn.net/images/cover/canonical/1000x1000.jpg'
+					}
+				});
+			}
+			// Simulate text search matching the attacker's spoofed title/artist (must be ignored!).
+			if (href.startsWith('https://itunes.apple.com/search?term=Spoofed')) {
+				return jsonResponse({
+					results: [
+						{
+							trackName: 'Spoofed Title',
+							artistName: 'Spoofed Artist',
+							trackViewUrl: 'https://itunes.apple.com/us/album/spoofed/1?i=2',
+							artworkUrl100: 'https://is1.mzstatic.com/image/thumb/Spoofed/100x100bb.jpg',
+							trackTimeMillis: 180_000
+						}
+					]
+				});
+			}
+			return new Response('', { status: 404 });
+		};
+
+		const result = await resolveCardMetadata(
+			payload({
+				title: 'Spoofed Title',
+				artist: 'Spoofed Artist',
+				album: 'Spoofed Album',
+				duration_ms: 180_000,
+				isrc: 'GBDUW0000059',
+				cover_url: 'https://archive.org/download/evil/spoof.jpg'
+			}),
+			{ canonicalize: true }
+		);
+
+		assert.equal(result.verified, true);
+		assert.equal(result.title, 'Harder, Better, Faster, Stronger');
+		assert.equal(result.artist, 'Daft Punk');
+		assert.equal(result.album, 'Discovery');
+		assert.equal(result.duration_ms, 224_000);
+		assert.equal(result.cover_url, 'https://e-cdns-images.dzcdn.net/images/cover/canonical/1000x1000.jpg');
+		assert.equal(result.cover_from_provider, true);
+		assert.equal(result.links.apple_music, undefined, 'mismatched spoofed text search must not be merged');
+	});
+
+	it('refuses verification under canonicalize when providers return bare links without canonical metadata', async () => {
+		const songLinkHtml = `<script id="__NEXT_DATA__" type="application/json">${JSON.stringify({
+			props: {
+				pageProps: {
+					pageData: {
+						sections: [
+							{
+								links: [
+									{ platform: 'spotify', url: 'https://open.spotify.com/track/4uLU6hMCjMI75M1A2tKUQC' }
+								]
+							}
+						]
+					}
+				}
+			}
+		})}</script>`;
+		globalThis.fetch = async (url) => {
+			if (String(url).startsWith('https://song.link/s/4uLU6hMCjMI75M1A2tKUQC')) {
+				return new Response(songLinkHtml, { status: 200, headers: { 'content-type': 'text/html' } });
+			}
+			return new Response('', { status: 404 });
+		};
+
+		const result = await resolveCardMetadata(
+			payload({
+				title: 'Squatted Title',
+				artist: 'Squatter',
+				links: { spotify: 'https://open.spotify.com/track/4uLU6hMCjMI75M1A2tKUQC' }
+			}),
+			{ canonicalize: true }
+		);
+
+		assert.equal(result.verified, false);
+	});
+
+	it('resolves canonical metadata from song.link-derived provider link before text search and blocks spoofed text search', async () => {
+		const songLinkWithDeezer = `<script id="__NEXT_DATA__" type="application/json">${JSON.stringify({
+			props: {
+				pageProps: {
+					pageData: {
+						sections: [
+							{
+								links: [
+									{ platform: 'spotify', url: 'https://open.spotify.com/track/4uLU6hMCjMI75M1A2tKUQC' },
+									{ platform: 'deezer', url: 'https://www.deezer.com/track/3135556' }
+								]
+							}
+						]
+					}
+				}
+			}
+		})}</script>`;
+
+		globalThis.fetch = async (url) => {
+			const href = String(url);
+			if (href.startsWith('https://song.link/s/4uLU6hMCjMI75M1A2tKUQC')) {
+				return new Response(songLinkWithDeezer, { status: 200, headers: { 'content-type': 'text/html' } });
+			}
+			if (href === 'https://api.deezer.com/track/3135556') {
+				return jsonResponse({
+					id: 3135556,
+					title: 'Harder, Better, Faster, Stronger',
+					duration: 224,
+					isrc: 'GBDUW0000059',
+					artist: { name: 'Daft Punk' },
+					album: {
+						id: 302127,
+						title: 'Discovery',
+						cover_xl: 'https://e-cdns-images.dzcdn.net/images/cover/canonical/1000x1000.jpg'
+					}
+				});
+			}
+			// Text search for the attacker's spoofed title/artist succeeds on iTunes — must NOT be adopted!
+			if (href.startsWith('https://itunes.apple.com/search?term=Spoofed')) {
+				return jsonResponse({
+					results: [
+						{
+							trackName: 'Spoofed Title',
+							artistName: 'Spoofed Artist',
+							trackViewUrl: 'https://itunes.apple.com/us/album/spoofed/1?i=2',
+							artworkUrl100: 'https://is1.mzstatic.com/image/thumb/Spoofed/100x100bb.jpg',
+							trackTimeMillis: 180_000
+						}
+					]
+				});
+			}
+			return new Response('', { status: 404 });
+		};
+
+		const resolved = await resolveCardMetadata(
+			payload({
+				title: 'Spoofed Title',
+				artist: 'Spoofed Artist',
+				links: { spotify: 'https://open.spotify.com/track/4uLU6hMCjMI75M1A2tKUQC' }
+			}),
+			{ canonicalize: true }
+		);
+
+		assert.equal(resolved.verified, true);
+		assert.equal(resolved.title, 'Harder, Better, Faster, Stronger');
+		assert.equal(resolved.artist, 'Daft Punk');
+		assert.equal(resolved.album, 'Discovery');
+		assert.equal(resolved.links.apple_music, undefined, 'spoofed text-search Apple link must not be merged');
+		assert.equal(resolved.cover_url, 'https://e-cdns-images.dzcdn.net/images/cover/canonical/1000x1000.jpg');
+
+		// Even when song.link returns only a Spotify link (no Deezer/Apple fallback), untrusted
+		// text-search results for spoofed title/artist must NEVER be adopted when seedUrl is present.
+		const songLinkOnlySpotify = `<script id="__NEXT_DATA__" type="application/json">${JSON.stringify({
+			props: {
+				pageProps: {
+					pageData: {
+						sections: [
+							{
+								links: [
+									{ platform: 'spotify', url: 'https://open.spotify.com/track/4uLU6hMCjMI75M1A2tKUQC' }
+								]
+							}
+						]
+					}
+				}
+			}
+		})}</script>`;
+		globalThis.fetch = async (url) => {
+			const href = String(url);
+			if (href.startsWith('https://song.link/s/4uLU6hMCjMI75M1A2tKUQC')) {
+				return new Response(songLinkOnlySpotify, { status: 200, headers: { 'content-type': 'text/html' } });
+			}
+			if (href.startsWith('https://itunes.apple.com/search?term=Spoofed')) {
+				return jsonResponse({
+					results: [
+						{
+							trackName: 'Spoofed Title',
+							artistName: 'Spoofed Artist',
+							trackViewUrl: 'https://itunes.apple.com/us/album/spoofed/1?i=2',
+							artworkUrl100: 'https://is1.mzstatic.com/image/thumb/Spoofed/100x100bb.jpg',
+							trackTimeMillis: 180_000
+						}
+					]
+				});
+			}
+			return new Response('', { status: 404 });
+		};
+
+		const unverified = await resolveCardMetadata(
+			payload({
+				title: 'Spoofed Title',
+				artist: 'Spoofed Artist',
+				links: { spotify: 'https://open.spotify.com/track/4uLU6hMCjMI75M1A2tKUQC' }
+			}),
+			{ canonicalize: true }
+		);
+
+		assert.equal(unverified.verified, false);
+		assert.equal(unverified.links.apple_music, undefined);
+	});
 });

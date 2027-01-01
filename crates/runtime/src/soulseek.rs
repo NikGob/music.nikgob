@@ -39,6 +39,7 @@ pub(crate) struct SoulseekService {
     running: Option<Running>,
     applied: Option<SoulseekSettings>,
     library_dir: PathBuf,
+    downloads_dir: Option<PathBuf>,
     /// The share index cache; None = not kept.
     state_dir: Option<PathBuf>,
     /// Counts the clients started (a new one counts its uploads from 0).
@@ -77,7 +78,20 @@ fn same_session(a: &SoulseekSettings, b: &SoulseekSettings) -> bool {
 
 impl SoulseekService {
     pub(crate) fn new(library_dir: PathBuf, state_dir: Option<PathBuf>) -> Self {
-        Self { running: None, applied: None, library_dir, state_dir, generation: 0, phases: Phases::default() }
+        Self {
+            running: None,
+            applied: None,
+            library_dir,
+            downloads_dir: None,
+            state_dir,
+            generation: 0,
+            phases: Phases::default(),
+        }
+    }
+
+    pub(crate) fn with_downloads_dir(mut self, dir: Option<PathBuf>) -> Self {
+        self.downloads_dir = dir;
+        self
     }
 
     /// Which client runs: changes whenever one is started.
@@ -117,7 +131,7 @@ impl SoulseekService {
 
     /// Starts, restarts, changes or stops the source to match `s`.
     pub(crate) fn apply(&mut self, s: &SoulseekSettings) {
-        if self.applied.as_ref() == Some(s) {
+        if self.applied.as_ref() == Some(s) && (!s.enabled || self.running.is_some()) {
             return;
         }
         if let (Some(old), Some(r)) = (&self.applied, &self.running)
@@ -139,7 +153,10 @@ impl SoulseekService {
                 self.generation += 1;
                 self.running = Some(r);
             }
-            Err(e) => log::warn!("soulseek: not started: {e}"),
+            Err(e) => {
+                self.applied = None;
+                log::warn!("soulseek: not started: {e}");
+            }
         }
     }
 
@@ -153,7 +170,7 @@ impl SoulseekService {
             username: s.username.clone(),
             password: s.password.clone(),
             listen_port: s.listen_port,
-            share_folders: shared_folders(&self.library_dir),
+            share_folders: shared_folders(&self.library_dir, self.downloads_dir.as_deref()),
             share: share_of(s),
             state_dir: self.state_dir.clone(),
             ..Config::default()
@@ -400,7 +417,7 @@ pub(crate) fn folder_listing(offer: &Offer) -> Option<Vec<(String, Option<u32>)>
             files
                 .iter()
                 .filter(|f| is_audio(f))
-                .map(|f| (f.file_name().to_owned(), f.duration.map(|d| d * 1000)))
+                .map(|f| (f.file_name().to_owned(), f.duration.map(|d| d.saturating_mul(1000))))
                 .collect(),
         ),
         SlskHandle::File(_) => None,
@@ -474,7 +491,7 @@ pub(crate) fn track_offers(results: &[SearchResult], want: &Want) -> Vec<Offer> 
             artist: None,
             track_title: None,
             album: None,
-            duration_ms: r.duration.map(|d| d * 1000),
+            duration_ms: r.duration.map(|d| d.saturating_mul(1000)),
             isrc: None,
             scope: OfferScope::Track,
             format: Some(format_of(r)),
@@ -511,7 +528,7 @@ pub(crate) fn album_offers(albums: &[AlbumResult]) -> Vec<Offer> {
                 isrc: None,
                 scope: OfferScope::Album,
                 format: Some(format_of(first)),
-                size_bytes: Some(files.iter().map(|f| f.size).sum()),
+                size_bytes: Some(files.iter().fold(0u64, |acc, f| acc.saturating_add(f.size))),
                 seeders: Some(u32::from(a.free_slot)),
                 info_url: None,
                 handle: serde_json::to_string(&SlskHandle::Folder { user: a.user.clone(), folder: a.folder.clone(), files })
@@ -581,7 +598,7 @@ impl SlskSource {
                 DownloadState::Done { path } => return Ok(path),
                 DownloadState::Failed { reason } => return Err(source_error(nikgob_soulseek::Error::Denied(reason))),
                 DownloadState::Transferring { received, bytes_per_sec, .. } => {
-                    progress(before + received, Some(total));
+                    progress(before.saturating_add(received), Some(total));
                     SlskPhase::Transferring { bps: bytes_per_sec }
                 }
                 DownloadState::Queued { place } => SlskPhase::Queued(place),
@@ -668,13 +685,13 @@ impl Source for SlskSource {
             if files.is_empty() {
                 return Err(SourceError::NothingToFetch);
             }
-            let total: u64 = files.iter().map(|f| f.size).sum();
-            let mut before = 0;
+            let total: u64 = files.iter().fold(0u64, |acc, f| acc.saturating_add(f.size));
+            let mut before = 0u64;
             let mut out = Vec::new();
             for f in files {
                 let size = f.size;
                 out.push(self.get(f, dest.to_path_buf(), progress.clone(), before, total).await?);
-                before += size;
+                before = before.saturating_add(size);
             }
             Ok(Fetched::Files(out))
         })
@@ -866,7 +883,7 @@ mod tests {
         std::fs::create_dir_all(lib.path().join("Trash")).unwrap();
         std::fs::write(lib.path().join("Trash").join("y.flac"), b"y").unwrap();
         let state = tempfile::tempdir().unwrap();
-        let mut svc = SoulseekService::new(lib.path().to_path_buf(), Some(state.path().to_path_buf()));
+        let mut svc = SoulseekService::new(lib.path().join("Music"), Some(state.path().to_path_buf()));
         let mut s = SoulseekSettings { server: addr.to_string(), listen_port: 0, ..SoulseekSettings::default() };
         // Off by default.
         svc.apply(&s);
@@ -1024,19 +1041,39 @@ mod tests {
     }
 }
 
-/// What the library shares: its songs (`Music`) and finished downloads
-/// (`Downloads`), not the trash, the inbox or the player's own artist
-/// photos beside them.
-fn shared_folders(library: &std::path::Path) -> Vec<PathBuf> {
-    if library.as_os_str().is_empty() {
-        return Vec::new();
+/// What the library shares: its managed music directory (`library_dir`,
+/// typically `<root>/Music`) and finished downloads directory (`downloads_dir`,
+/// typically `<root>/Downloads`), never the trash, inbox or artist photos.
+fn shared_folders(library_dir: &Path, downloads_dir: Option<&Path>) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    if !library_dir.as_os_str().is_empty() && library_dir.is_dir() {
+        out.push(library_dir.to_path_buf());
     }
-    ["Music", "Downloads"].into_iter().map(|d| library.join(d)).filter(|d| d.is_dir()).collect()
+    let dl = downloads_dir
+        .filter(|d| !d.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+        .or_else(|| {
+            if library_dir.file_name().is_some_and(|n| n.eq_ignore_ascii_case("Music")) {
+                library_dir.parent().map(|p| p.join("Downloads"))
+            } else {
+                None
+            }
+        });
+    if let Some(dl) = dl
+        && dl.is_dir()
+        && !out.iter().any(|p| p == &dl)
+    {
+        out.push(dl);
+    }
+    out
 }
 
 #[cfg(test)]
 mod share_tests {
-    use super::shared_folders;
+    use super::{SoulseekService, album_offers, shared_folders, track_offers};
+    use nikgob_core::settings::{SoulseekMode, SoulseekSettings};
+    use nikgob_core::source::Want;
+    use nikgob_soulseek::{AlbumResult, SearchResult};
 
     #[test]
     fn only_the_songs_and_downloads_are_shared() {
@@ -1044,7 +1081,63 @@ mod share_tests {
         for d in ["Music", "Downloads", "Trash", "Inbox", "Artists"] {
             std::fs::create_dir_all(dir.path().join(d)).unwrap();
         }
-        assert_eq!(shared_folders(dir.path()), vec![dir.path().join("Music"), dir.path().join("Downloads")]);
-        assert!(shared_folders(std::path::Path::new("")).is_empty());
+        let music = dir.path().join("Music");
+        let downloads = dir.path().join("Downloads");
+        assert_eq!(shared_folders(&music, Some(&downloads)), vec![music.clone(), downloads.clone()]);
+        // Even without explicit downloads_dir, a `<root>/Music` library shares `<root>/Music` + sibling `Downloads`.
+        assert_eq!(shared_folders(&music, None), vec![music, downloads]);
+        assert!(shared_folders(std::path::Path::new(""), None).is_empty());
+    }
+
+    #[test]
+    fn failed_start_does_not_lock_out_retry() {
+        let mut svc = SoulseekService::new(std::path::PathBuf::new(), None);
+        let bad = SoulseekSettings {
+            enabled: true,
+            mode: SoulseekMode::Remote,
+            remote_url: "not a valid url".into(),
+            ..SoulseekSettings::default()
+        };
+        svc.apply(&bad);
+        assert!(svc.source().is_none());
+        assert!(svc.applied.is_none(), "failed start must not poison applied cache");
+        // Retrying with the same settings must attempt start again instead of returning early.
+        svc.apply(&bad);
+        assert!(svc.source().is_none());
+    }
+
+    #[test]
+    fn untrusted_duration_and_size_saturate_without_overflow() {
+        let file = SearchResult {
+            user: "peer".into(),
+            path: "Artist\\Album\\01 Song.flac".into(),
+            size: u64::MAX - 10,
+            format: "FLAC".into(),
+            bitrate: None,
+            sample_rate: Some(44_100),
+            bit_depth: Some(16),
+            duration: Some(u32::MAX),
+            lossless: true,
+            free_slot: true,
+            ..SearchResult::default()
+        };
+        let want = Want { title: Some("Song".into()), ..Want::default() };
+        let offers = track_offers(&[file.clone()], &want);
+        assert_eq!(offers.len(), 1);
+        assert_eq!(offers[0].duration_ms, Some(u32::MAX));
+
+        let album = AlbumResult {
+            user: "peer".into(),
+            folder: "Artist\\Album".into(),
+            files: vec![file.clone(), file],
+            size: u64::MAX,
+            format: "FLAC".into(),
+            lossless: true,
+            free_slot: true,
+            queue_length: 0,
+        };
+        let a_offers = album_offers(&[album]);
+        assert_eq!(a_offers.len(), 1);
+        assert_eq!(a_offers[0].size_bytes, Some(u64::MAX));
     }
 }

@@ -69,6 +69,9 @@ fn read_stdin(on_line: impl Fn(Command) + Send + 'static, on_end: impl FnOnce() 
 }
 
 #[cfg(windows)]
+pub(crate) use host::hide_from_switcher;
+
+#[cfg(windows)]
 mod host {
     use std::borrow::Cow;
     use std::path::PathBuf;
@@ -100,7 +103,7 @@ mod host {
     /// Keeps the off-screen window out of Alt+Tab and Task View (a tool
     /// window; the taskbar already leaves it out).
     #[allow(unsafe_code)]
-    fn hide_from_switcher(window: &Window) {
+    pub(crate) fn hide_from_switcher(window: &Window) {
         use windows_sys::Win32::UI::WindowsAndMessaging::{
             GWL_EXSTYLE, GetWindowLongPtrW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
             SetWindowLongPtrW, SetWindowPos, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,

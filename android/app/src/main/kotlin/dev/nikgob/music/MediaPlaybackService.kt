@@ -89,6 +89,10 @@ class MediaPlaybackService : Service() {
         private const val HEALTH_CHECK_INTERVAL_MS = 30_000L
         private const val PLAYBACK_STATE_HEARTBEAT_MS = 120_000L
         private const val WAKE_LOCK_TIMEOUT_MS = 10 * 60 * 1000L
+        // Grace delay before stopping an idle service after the Activity moves
+        // to the background (avoids churn across brief transitions like QR scan
+        // or in-app OAuth activities).
+        private const val IDLE_BACKGROUND_STOP_MS = 10_000L
         private val taskShutdownStarted = AtomicBoolean(false)
     }
 
@@ -140,6 +144,7 @@ class MediaPlaybackService : Service() {
     private var wakeLock: PowerManager.WakeLock? = null
     private var hasFocus = false
     private var focusLostTransient = false
+    private var focusLostPermanent = false
     private var focusRegistered = false
     @Volatile
     private var inForeground = false
@@ -150,6 +155,7 @@ class MediaPlaybackService : Service() {
     private var pausedDetachScheduled = false
     private var stopTeardownScheduled = false
     private var healthCheckScheduled = false
+    private var idleBackgroundStopScheduled = false
     @Volatile
     private var artLoadGen: Long = 0L
     private var currentArtKey: String? = null
@@ -204,6 +210,32 @@ class MediaPlaybackService : Service() {
                 speed = 0L,
                 mediaHoldingForeground = false,
             )
+        }
+        updateMulticastLock(snap)
+        if (!NativeBridge.isActivityForeground() && !shouldKeepServiceAliveInBackground(snap)) {
+            scheduleIdleBackgroundStop()
+        } else {
+            cancelIdleBackgroundStop()
+        }
+    }
+
+    private fun hasForegroundExecution(): Boolean =
+        inForeground || DataSyncService.isHoldingForeground() || NativeBridge.isActivityForeground()
+
+    private fun shouldKeepServiceAliveInBackground(snap: NoticeSnapshot? = lastSnapshot): Boolean {
+        return inForeground ||
+            pausedDetachScheduled ||
+            stopTeardownScheduled ||
+            (snap != null && (snap.active || (snap.syncActive && hasForegroundExecution())))
+    }
+
+    private val pendingIdleBackgroundStop = Runnable {
+        idleBackgroundStopScheduled = false
+        if (NativeBridge.isActivityForeground()) return@Runnable
+        if (!shouldKeepServiceAliveInBackground()) {
+            Log.i(TAG, "media-service: idle in background -> releasing multicast lock and stopping service")
+            releaseMulticastLock()
+            stopSelf()
         }
     }
 
@@ -298,18 +330,21 @@ class MediaPlaybackService : Service() {
             AudioManager.AUDIOFOCUS_GAIN -> {
                 hasFocus = true
                 focusLostTransient = false
+                focusLostPermanent = false
                 focusRegistered = true
                 NativeBridge.onAudioFocus(NativeBridge.FOCUS_GAIN)
             }
             AudioManager.AUDIOFOCUS_LOSS -> {
                 hasFocus = false
                 focusLostTransient = false
+                focusLostPermanent = true
                 focusRegistered = false
                 NativeBridge.onAudioFocus(NativeBridge.FOCUS_LOSS)
             }
             AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> {
                 hasFocus = false
                 focusLostTransient = true
+                focusLostPermanent = false
                 NativeBridge.onAudioFocus(NativeBridge.FOCUS_LOSS_TRANSIENT)
             }
             AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> {
@@ -331,6 +366,7 @@ class MediaPlaybackService : Service() {
         super.onCreate()
         NativeBridge.initContext(this)
         NativeBridge.ensureConnectivityTracker(applicationContext)
+        NativeBridge.ensurePhysicalWifiTracker(applicationContext)
         NativeBridge.syncConnectivityState(applicationContext, force = false)
         if (!NativeBridge.hasActivity()) {
             NativeBridge.ensureHostStarted(this)
@@ -401,6 +437,7 @@ class MediaPlaybackService : Service() {
                         ) {
                             explicitStopRequested = false
                             focusLostTransient = false
+                            focusLostPermanent = false
                             NativeBridge.clearExplicitStop()
                             promoteForegroundForPendingAction()
                         }
@@ -414,6 +451,7 @@ class MediaPlaybackService : Service() {
                     Log.i(TAG, "media-session: onPlay")
                     explicitStopRequested = false
                     focusLostTransient = false
+                    focusLostPermanent = false
                     NativeBridge.clearExplicitStop()
                     promoteForegroundForPendingAction()
                     NativeBridge.onMediaAction(NativeBridge.ACTION_PLAY)
@@ -434,6 +472,7 @@ class MediaPlaybackService : Service() {
                     Log.i(TAG, "media-session: onSkipToNext")
                     explicitStopRequested = false
                     focusLostTransient = false
+                    focusLostPermanent = false
                     NativeBridge.clearExplicitStop()
                     promoteForegroundForPendingAction()
                     NativeBridge.onMediaAction(NativeBridge.ACTION_NEXT)
@@ -443,6 +482,7 @@ class MediaPlaybackService : Service() {
                     Log.i(TAG, "media-session: onSkipToPrevious")
                     explicitStopRequested = false
                     focusLostTransient = false
+                    focusLostPermanent = false
                     NativeBridge.clearExplicitStop()
                     promoteForegroundForPendingAction()
                     NativeBridge.onMediaAction(NativeBridge.ACTION_PREVIOUS)
@@ -461,12 +501,14 @@ class MediaPlaybackService : Service() {
             })
         }
 
-        acquireMulticastLock()
+        updateMulticastLock()
         NativeBridge.attachService(this)
         NativeBridge.requestMediaNotice()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        cancelIdleBackgroundStop()
+        updateMulticastLock()
         NativeBridge.ensureConnectivityTracker(applicationContext)
         NativeBridge.syncConnectivityState(applicationContext, force = false)
         if (intent != null) {
@@ -510,6 +552,7 @@ class MediaPlaybackService : Service() {
                 ) {
                     explicitStopRequested = false
                     focusLostTransient = false
+                    focusLostPermanent = false
                     NativeBridge.clearExplicitStop()
                 }
                 NativeBridge.onMediaAction(actionCode)
@@ -530,6 +573,7 @@ class MediaPlaybackService : Service() {
         cancelHealthCheck()
         cancelPausedDetach()
         cancelStopTeardown()
+        cancelIdleBackgroundStop()
         lastActiveSnapshot = null
         releaseWakeLock()
         setNoisyReceiver(false)
@@ -548,6 +592,8 @@ class MediaPlaybackService : Service() {
     }
 
     fun onAppEnteredForeground() {
+        cancelIdleBackgroundStop()
+        updateMulticastLock()
         val snap = lastSnapshot ?: return
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         val isPlayingNow = snap.active && (snap.playing || snap.buffering)
@@ -558,7 +604,7 @@ class MediaPlaybackService : Service() {
                 val art = snap.artKey?.let { artCache.get(it) } ?: requestArtAsync(snap)
                 publishState(snap, art, forceStartForeground = true)
             }
-            if (!focusLostTransient) {
+            if (!focusLostTransient && !focusLostPermanent) {
                 if (!hasFocus) {
                     if (requestFocus()) {
                         setNoisyReceiver(true)
@@ -584,9 +630,38 @@ class MediaPlaybackService : Service() {
         }
     }
 
+    fun onAppEnteredBackground() {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            mainHandler.post { onAppEnteredBackground() }
+            return
+        }
+        updateMulticastLock()
+        if (!shouldKeepServiceAliveInBackground()) {
+            scheduleIdleBackgroundStop()
+        }
+    }
+
+    fun onDataSyncForegroundChanged() {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            mainHandler.post { onDataSyncForegroundChanged() }
+            return
+        }
+        updateMulticastLock()
+        if (!NativeBridge.isActivityForeground() && !shouldKeepServiceAliveInBackground()) {
+            scheduleIdleBackgroundStop()
+        } else {
+            cancelIdleBackgroundStop()
+        }
+    }
+
+    fun trimArtCache() {
+        artCache.evictAll()
+    }
+
     private fun promoteForegroundForPendingAction() {
         cancelPausedDetach()
         cancelStopTeardown()
+        cancelIdleBackgroundStop()
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         if (!inForeground || foregroundId != NOTIFICATION_ID || !isPlaybackNotificationActive(nm)) {
             safeStartForeground(
@@ -614,6 +689,7 @@ class MediaPlaybackService : Service() {
         pausedDetachScheduled = false
         stopTeardownScheduled = false
         healthCheckScheduled = false
+        idleBackgroundStopScheduled = false
         releaseWakeLock()
         setNoisyReceiver(false)
         abandonFocus()
@@ -633,6 +709,7 @@ class MediaPlaybackService : Service() {
         pausedDetachScheduled = false
         stopTeardownScheduled = false
         healthCheckScheduled = false
+        idleBackgroundStopScheduled = false
         releaseWakeLock()
         NativeBridge.onExplicitStop()
         NativeBridge.onMediaAction(NativeBridge.ACTION_STOP)
@@ -642,18 +719,14 @@ class MediaPlaybackService : Service() {
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         nm.cancel(NOTIFICATION_ID)
         DataSyncService.stopNow(this, removeNotification = true)
+        releaseMulticastLock()
         stopSelf()
-        Thread({
-            val worker = Thread({ runCatching { NativeBridge.shutdownHost() } }, "nikgob-shutdown-worker").apply {
-                isDaemon = true
-                start()
-            }
-            runCatching { worker.join(2500L) }
-            exitProcess(0)
-        }, "nikgob-shutdown").apply {
+        val worker = Thread({ runCatching { NativeBridge.shutdownHost() } }, "nikgob-shutdown-worker").apply {
             isDaemon = true
             start()
         }
+        runCatching { worker.join(900L) }
+        exitProcess(0)
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -663,6 +736,7 @@ class MediaPlaybackService : Service() {
         pausedDetachScheduled = false
         stopTeardownScheduled = false
         healthCheckScheduled = false
+        idleBackgroundStopScheduled = false
         NativeBridge.detachService(this)
         artExecutor.shutdownNow()
         setNoisyReceiver(false)
@@ -713,6 +787,7 @@ class MediaPlaybackService : Service() {
         Log.i(TAG, "media-service: notice active=${snap.active} playing=${snap.playing} buffering=${snap.buffering} sync=${snap.syncActive} title=${snap.title}")
 
         if (!snap.active) {
+            focusLostPermanent = false
             val kept = lastActiveSnapshot
             if (!explicitStopRequested && kept != null && (wasPlayingOrBuffering || stopTeardownScheduled)) {
                 // Hold the active MediaSession + foreground briefly across
@@ -744,20 +819,27 @@ class MediaPlaybackService : Service() {
             return
         }
 
+        if (snap.active) {
+            cancelIdleBackgroundStop()
+        }
         if (snap.playing || snap.buffering) {
             // Only suppress focus re-acquisition for a stale in-flight notice of
-            // the same track during a transient audio-focus pause. Any fresh
-            // transition into playing/buffering (or switching to a new track) is
-            // an explicit resume and must re-request focus, noisy receiver, and
-            // WakeLock.
-            val isStaleTransientEcho = focusLostTransient &&
+            // the same track after a transient or permanent audio-focus loss.
+            // Any fresh transition into playing/buffering (or switching to a new
+            // track) is an explicit resume and must re-request focus, noisy
+            // receiver, and WakeLock.
+            val isStaleFocusLossEcho = (focusLostTransient || focusLostPermanent) &&
                 wasPlayingOrBuffering &&
                 (snap.trackId.isEmpty() || snap.trackId == prevSnap?.trackId)
-            if (isStaleTransientEcho) {
-                Log.i(TAG, "media-service: preserving transient audio-focus pause")
+            if (isStaleFocusLossEcho) {
+                Log.i(
+                    TAG,
+                    "media-service: preserving audio-focus pause (transient=$focusLostTransient, permanent=$focusLostPermanent)",
+                )
                 return
             }
             focusLostTransient = false
+            focusLostPermanent = false
             explicitStopRequested = false
             NativeBridge.clearExplicitStop()
             cancelStopTeardown()
@@ -786,6 +868,9 @@ class MediaPlaybackService : Service() {
                 NativeBridge.onMediaAction(NativeBridge.ACTION_PAUSE)
             }
         } else {
+            if (focusLostPermanent) {
+                abandonFocus()
+            }
             if (explicitStopRequested) {
                 // Ignore the paused echo immediately after an explicit ACTION_STOP
                 // so the cleared notification and session do not resurrect.
@@ -985,6 +1070,18 @@ class MediaPlaybackService : Service() {
         if (!healthCheckScheduled) return
         healthCheckScheduled = false
         mainHandler.removeCallbacks(healthCheckRunnable)
+    }
+
+    private fun scheduleIdleBackgroundStop() {
+        if (idleBackgroundStopScheduled) return
+        idleBackgroundStopScheduled = true
+        mainHandler.postDelayed(pendingIdleBackgroundStop, IDLE_BACKGROUND_STOP_MS)
+    }
+
+    private fun cancelIdleBackgroundStop() {
+        if (!idleBackgroundStopScheduled) return
+        idleBackgroundStopScheduled = false
+        mainHandler.removeCallbacks(pendingIdleBackgroundStop)
     }
 
     private fun stopForegroundCompat(flags: Int) {
@@ -1331,13 +1428,14 @@ class MediaPlaybackService : Service() {
     }
 
     private fun requestFocus(): Boolean {
-        if (hasFocus && !focusLostTransient) {
+        if (hasFocus && !focusLostTransient && !focusLostPermanent) {
             return true
         }
         val res = audioManager.requestAudioFocus(focusRequest)
         hasFocus = (res == AudioManager.AUDIOFOCUS_REQUEST_GRANTED)
         if (hasFocus) {
             focusLostTransient = false
+            focusLostPermanent = false
             focusRegistered = true
             return true
         }
@@ -1352,11 +1450,12 @@ class MediaPlaybackService : Service() {
     }
 
     private fun abandonFocus() {
-        if (focusRegistered || hasFocus || focusLostTransient) {
+        if (focusRegistered || hasFocus || focusLostTransient || focusLostPermanent) {
             audioManager.abandonAudioFocusRequest(focusRequest)
             focusRegistered = false
             hasFocus = false
             focusLostTransient = false
+            focusLostPermanent = false
         }
     }
 
@@ -1399,11 +1498,23 @@ class MediaPlaybackService : Service() {
         }
     }
 
+    private fun updateMulticastLock(snap: NoticeSnapshot? = lastSnapshot) {
+        val needed = NativeBridge.isActivityForeground() ||
+            (snap?.syncActive == true && hasForegroundExecution())
+        if (needed) {
+            acquireMulticastLock()
+        } else {
+            releaseMulticastLock()
+        }
+    }
+
     private fun acquireMulticastLock() {
+        if (multicastLock?.isHeld == true) return
         try {
             val wifi = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager ?: return
-            val lock = wifi.createMulticastLock("nikgob-mesh-mdns")
-            lock.setReferenceCounted(false)
+            val lock = multicastLock ?: wifi.createMulticastLock("nikgob-mesh-mdns").apply {
+                setReferenceCounted(false)
+            }
             lock.acquire()
             multicastLock = lock
         } catch (_: Throwable) {

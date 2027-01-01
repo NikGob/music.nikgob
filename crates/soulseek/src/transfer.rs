@@ -474,9 +474,16 @@ pub(crate) async fn incoming_file(inner: Arc<Inner>, user: String, mut s: TcpStr
         debug!("soulseek: file connection from {user} for an unknown transfer");
         return;
     };
+    if e.busy
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        debug!("soulseek: duplicate file connection for {} from {user}, ignoring", e.name);
+        return;
+    }
     if let Err(err) = receive(&inner, &e, s).await {
         debug!("soulseek: transfer of {} from {user} stopped: {err}", e.name);
-        e.busy.store(false, Ordering::Relaxed);
+        e.busy.store(false, Ordering::Release);
         if !e.cancel.is_cancelled() {
             retry(&inner, &e, &err.to_string());
         }
@@ -484,8 +491,10 @@ pub(crate) async fn incoming_file(inner: Arc<Inner>, user: String, mut s: TcpStr
 }
 
 async fn receive(inner: &Arc<Inner>, e: &Arc<DownloadEntry>, mut s: TcpStream) -> Result<(), Error> {
-    e.busy.store(true, Ordering::Relaxed);
     let size = e.size.load(Ordering::Relaxed);
+    if size == 0 {
+        return Err(Error::Protocol("zero-length transfer".into()));
+    }
     tokio::fs::create_dir_all(&e.dir).await?;
     let part = e.dir.join(partial_name(&e.user, &e.path, e.listed, &e.name));
     let mut offset = tokio::fs::metadata(&part).await.map_or(0, |m| m.len());
@@ -753,9 +762,17 @@ impl Inner {
             _ = cancel.cancelled() => return Err(Error::Cancelled),
             r = self.connect(&q.user, ConnType::F) => r?,
         };
-        s.write_u32_le(token).await?;
-        s.flush().await?;
-        let offset = timeout(self.cfg.timeouts.transfer, s.read_u64_le()).await.map_err(|_| Error::Timeout)??;
+        tokio::select! {
+            _ = cancel.cancelled() => return Err(Error::Cancelled),
+            r = timeout(self.cfg.timeouts.transfer, async {
+                s.write_u32_le(token).await?;
+                s.flush().await
+            }) => r.map_err(|_| Error::Timeout)??,
+        }
+        let offset = tokio::select! {
+            _ = cancel.cancelled() => return Err(Error::Cancelled),
+            r = timeout(self.cfg.timeouts.transfer, s.read_u64_le()) => r.map_err(|_| Error::Timeout)??,
+        };
         if offset > q.size {
             return Err(Error::Protocol(format!("offset {offset} past the end")));
         }
@@ -776,13 +793,19 @@ impl Inner {
                 _ = cancel.cancelled() => return Err(Error::Cancelled),
                 _ = self.limiter.take(n) => {}
             }
-            s.write_all(&buf[..n]).await?;
+            tokio::select! {
+                _ = cancel.cancelled() => return Err(Error::Cancelled),
+                r = timeout(self.cfg.timeouts.transfer, s.write_all(&buf[..n])) => r.map_err(|_| Error::Timeout)??,
+            }
             sent += n as u64;
             self.uploaded_bytes.fetch_add(n as u64, Ordering::Relaxed);
             progress.sent.store(sent, Ordering::Relaxed);
             progress.moved.fetch_add(n as u64, Ordering::Relaxed);
         }
-        s.flush().await?;
+        tokio::select! {
+            _ = cancel.cancelled() => return Err(Error::Cancelled),
+            r = timeout(self.cfg.timeouts.transfer, s.flush()) => r.map_err(|_| Error::Timeout)??,
+        }
         // The downloader closes the connection once it has everything.
         let mut one = [0u8; 1];
         let _ = timeout(self.cfg.timeouts.transfer, s.read(&mut one)).await;
@@ -812,12 +835,18 @@ impl Inner {
                         });
                         e.fail("the file is too large");
                     }
-                    Some(e) if !e.busy.load(Ordering::Relaxed) => {
+                    Some(e) if !e.busy.load(Ordering::Acquire) && size != Some(0) => {
                         e.unanswered.store(0, Ordering::Relaxed);
                         if let Some(s) = size {
                             e.size.store(s, Ordering::Relaxed);
                         }
-                        self.downloads.lock().ready.insert((user.to_owned(), token), e.clone());
+                        {
+                            let mut dl = self.downloads.lock();
+                            // Replace any stale ready token for the same download so two F
+                            // sockets cannot race on the same `.part` file.
+                            dl.ready.retain(|_, v| !Arc::ptr_eq(v, &e));
+                            dl.ready.insert((user.to_owned(), token), e.clone());
+                        }
                         e.set(DownloadState::Connecting);
                         h.send(&PeerMsg::TransferResponse { token, allowed: true, size: None, reason: None });
                         // The file connection must follow; if it does not, ask again.

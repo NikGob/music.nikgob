@@ -8,14 +8,7 @@ import android.content.Context
 import android.content.res.Configuration
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.net.ConnectivityManager
-import android.net.LinkProperties
-import android.net.Network
-import android.net.NetworkCapabilities
-import android.net.NetworkRequest
 import android.net.Uri
-import java.net.Inet4Address
-import java.net.Inet6Address
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -59,6 +52,7 @@ class MainActivity : GameActivity() {
         private val LAUNCH_OVERLAY_BG = 0xFF141218.toInt()
         private const val LAUNCH_OVERLAY_FADE_MS = 180L
         private const val LAUNCH_OVERLAY_TIMEOUT_MS = 3500L
+        private const val MAX_IME_TRACKED_UTF16 = 512
     }
 
     // Always enabled so pressing Back on root Главная asks Rust to move the
@@ -74,13 +68,6 @@ class MainActivity : GameActivity() {
     private var launchOverlay: View? = null
     private var overlayDismissed = false
     private val overlayTimeoutRunnable = Runnable { hideLaunchOverlay() }
-
-    private var wifiCallback: ConnectivityManager.NetworkCallback? = null
-    private var vpnCallback: ConnectivityManager.NetworkCallback? = null
-    @Volatile
-    private var activeWifi: Network? = null
-    @Volatile
-    private var tailscaleActive: Boolean = false
 
     protected override fun createSurfaceView(): InputEnabledSurfaceView {
         return ImeSurfaceView().also { view ->
@@ -141,9 +128,54 @@ class MainActivity : GameActivity() {
     ) {
         private val hostTargetView: View = targetView
         private var composingText: String = ""
+        private val recentBeforeCursor = StringBuilder()
 
         fun resetComposing() {
             composingText = ""
+            recentBeforeCursor.setLength(0)
+        }
+
+        private fun appendTracked(text: String) {
+            if (text.isEmpty()) return
+            recentBeforeCursor.append(text)
+            if (recentBeforeCursor.length > MAX_IME_TRACKED_UTF16) {
+                var drop = recentBeforeCursor.length - MAX_IME_TRACKED_UTF16
+                if (drop < recentBeforeCursor.length &&
+                    Character.isLowSurrogate(recentBeforeCursor[drop]) &&
+                    Character.isHighSurrogate(recentBeforeCursor[drop - 1])
+                ) {
+                    drop += 1
+                }
+                recentBeforeCursor.delete(0, drop)
+            }
+        }
+
+        private fun consumeTrackedUtf16ToCodePoints(utf16Count: Int): Int {
+            if (utf16Count <= 0) return 0
+            val avail = recentBeforeCursor.length
+            if (avail == 0) return utf16Count
+            val known = minOf(utf16Count, avail)
+            var start = avail - known
+            if (start > 0 &&
+                Character.isLowSurrogate(recentBeforeCursor[start]) &&
+                Character.isHighSurrogate(recentBeforeCursor[start - 1])
+            ) {
+                start -= 1
+            }
+            val codePoints = Character.codePointCount(recentBeforeCursor, start, avail)
+            recentBeforeCursor.delete(start, avail)
+            val unknownRemainder = (utf16Count - known).coerceAtLeast(0)
+            return codePoints + unknownRemainder
+        }
+
+        private fun consumeTrackedCodePoints(codePointCount: Int) {
+            var remaining = codePointCount
+            while (remaining > 0 && recentBeforeCursor.isNotEmpty()) {
+                val cp = Character.codePointBefore(recentBeforeCursor, recentBeforeCursor.length)
+                val units = Character.charCount(cp)
+                recentBeforeCursor.delete(recentBeforeCursor.length - units, recentBeforeCursor.length)
+                remaining -= 1
+            }
         }
 
         private fun dispatchKeyToHost(ev: KeyEvent): Boolean {
@@ -174,8 +206,14 @@ class MainActivity : GameActivity() {
         }
 
         override fun commitText(text: CharSequence?, newCursorPosition: Int): Boolean {
+            val committed = text?.toString() ?: ""
             composingText = ""
-            NativeBridge.onImeCommit(text?.toString() ?: "")
+            if (newCursorPosition > 0) {
+                appendTracked(committed)
+            } else {
+                recentBeforeCursor.setLength(0)
+            }
+            NativeBridge.onImeCommit(committed)
             return true
         }
 
@@ -183,27 +221,28 @@ class MainActivity : GameActivity() {
             if (composingText.isNotEmpty()) {
                 val committed = composingText
                 composingText = ""
+                appendTracked(committed)
                 NativeBridge.onImeCommit(committed)
             }
             return true
         }
 
         override fun deleteSurroundingText(beforeLength: Int, afterLength: Int): Boolean {
-            if (beforeLength > 0 || afterLength > 0) {
-                NativeBridge.onImeDeleteSurrounding(
-                    beforeLength.coerceAtLeast(0),
-                    afterLength.coerceAtLeast(0),
-                )
+            val beforeUtf16 = beforeLength.coerceAtLeast(0)
+            val afterUtf16 = afterLength.coerceAtLeast(0)
+            if (beforeUtf16 > 0 || afterUtf16 > 0) {
+                val beforeChars = consumeTrackedUtf16ToCodePoints(beforeUtf16)
+                NativeBridge.onImeDeleteSurrounding(beforeChars, afterUtf16)
             }
             return true
         }
 
         override fun deleteSurroundingTextInCodePoints(beforeLength: Int, afterLength: Int): Boolean {
-            if (beforeLength > 0 || afterLength > 0) {
-                NativeBridge.onImeDeleteSurrounding(
-                    beforeLength.coerceAtLeast(0),
-                    afterLength.coerceAtLeast(0),
-                )
+            val beforeChars = beforeLength.coerceAtLeast(0)
+            val afterChars = afterLength.coerceAtLeast(0)
+            if (beforeChars > 0 || afterChars > 0) {
+                consumeTrackedCodePoints(beforeChars)
+                NativeBridge.onImeDeleteSurrounding(beforeChars, afterChars)
             }
             return true
         }
@@ -228,6 +267,9 @@ class MainActivity : GameActivity() {
                     if (ev.isShiftPressed) {
                         return dispatchKeyToHost(ev)
                     }
+                    if (pressed) {
+                        recentBeforeCursor.setLength(0)
+                    }
                     NativeBridge.onImeKey(keyCode, pressed)
                     return true
                 }
@@ -244,6 +286,13 @@ class MainActivity : GameActivity() {
                         composingText = ""
                         NativeBridge.onImeCommit(committed)
                     }
+                    if (pressed) {
+                        if (keyCode == KeyEvent.KEYCODE_DEL) {
+                            consumeTrackedCodePoints(1)
+                        } else {
+                            recentBeforeCursor.setLength(0)
+                        }
+                    }
                     NativeBridge.onImeKey(keyCode, pressed)
                     return true
                 }
@@ -252,7 +301,9 @@ class MainActivity : GameActivity() {
             if (ch != 0 && (ch and KeyCharacterMap.COMBINING_ACCENT) == 0 && ch >= 0x20) {
                 if (pressed) {
                     composingText = ""
-                    NativeBridge.onImeCommit(String(Character.toChars(ch)))
+                    val text = String(Character.toChars(ch))
+                    appendTracked(text)
+                    NativeBridge.onImeCommit(text)
                 }
                 return true
             }
@@ -265,6 +316,7 @@ class MainActivity : GameActivity() {
                 composingText = ""
                 NativeBridge.onImeCommit(committed)
             }
+            recentBeforeCursor.setLength(0)
             NativeBridge.onImeKey(KeyEvent.KEYCODE_ENTER, true)
             NativeBridge.onImeKey(KeyEvent.KEYCODE_ENTER, false)
             return true
@@ -276,16 +328,16 @@ class MainActivity : GameActivity() {
         NativeBridge.initContext(this)
         NativeBridge.pushSystemLocaleAndCacheDir(this)
         NativeBridge.ensureSslCertDir()
-        // Push initial connectivity before super.onCreate() spawns android_main
-        // so PhoneConfig.network_offline sees the OS state on cold offline launch.
+        // Push initial connectivity and physical Wi-Fi/VPN tracking before
+        // super.onCreate() spawns android_main so PhoneHost starts with accurate OS state.
         NativeBridge.ensureConnectivityTracker(applicationContext)
+        NativeBridge.ensurePhysicalWifiTracker(applicationContext)
         NativeBridge.syncConnectivityState(applicationContext, force = false)
         super.onCreate(savedInstanceState)
         installLaunchOverlay()
 
         NativeBridge.initContext(this)
         NativeBridge.attachActivity(this)
-        registerPhysicalWifiTracker()
         ensurePlaybackServiceStarted()
         requestNotificationPermissionIfNeeded()
 
@@ -363,6 +415,7 @@ class MainActivity : GameActivity() {
     override fun onStop() {
         NativeBridge.onAppForeground(false)
         NativeBridge.setActivityForeground(false)
+        NativeBridge.onActivityBackground()
         super.onStop()
     }
 
@@ -371,7 +424,6 @@ class MainActivity : GameActivity() {
         mainHandler.removeCallbacksAndMessages(null)
         launchOverlay = null
         ViewCompat.setOnApplyWindowInsetsListener(window.decorView, null)
-        unregisterPhysicalWifiTracker()
         NativeBridge.detachActivity(this)
         super.onDestroy()
         imeSurfaceView = null
@@ -425,128 +477,32 @@ class MainActivity : GameActivity() {
             .start()
     }
 
+    @Suppress("DEPRECATION")
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
-        // Do not wipe cover textures on routine app minimize (TRIM_MEMORY_UI_HIDDEN).
-        if (level >= TRIM_MEMORY_BACKGROUND ||
+        // Android 14+ (API 34+) only dispatches TRIM_MEMORY_UI_HIDDEN (20) and
+        // TRIM_MEMORY_BACKGROUND (40); trim caches on both so backgrounded
+        // cover textures and decoded bytes are released before LMK pressure.
+        if (level >= TRIM_MEMORY_UI_HIDDEN ||
             level == TRIM_MEMORY_RUNNING_LOW ||
             level == TRIM_MEMORY_RUNNING_CRITICAL
         ) {
             NativeBridge.onLowMemory()
+            if (level >= TRIM_MEMORY_BACKGROUND) {
+                NativeBridge.trimMediaArtCache()
+            }
         }
+    }
+
+    override fun onLowMemory() {
+        super.onLowMemory()
+        NativeBridge.onLowMemory()
+        NativeBridge.trimMediaArtCache()
     }
 
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
         NativeBridge.onSystemLocaleChanged(java.util.Locale.getDefault().toLanguageTag())
-    }
-
-    /**
-     * Tracks the physical Wi-Fi network (excluding VPN transports) AND any
-     * active VPN network (detecting Tailscale 100.64.0.0/10 or
-     * fd7a:115c:a1e0::/48) so Rust binds LAN mesh sockets to Wi-Fi when a
-     * non-Tailscale VPN is on, while leaving iroh unbound when Tailscale is on
-     * so both LAN and Tailscale peers are reachable.
-     */
-    private fun registerPhysicalWifiTracker() {
-        val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
-        val wifiReq = NetworkRequest.Builder()
-            .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
-            .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
-            .build()
-        val wcb = object : ConnectivityManager.NetworkCallback() {
-            override fun onAvailable(network: Network) {
-                activeWifi = network
-                pushNetworkState()
-            }
-
-            override fun onLost(network: Network) {
-                if (activeWifi == network) {
-                    activeWifi = null
-                    pushNetworkState()
-                }
-            }
-        }
-        val vpnReq = NetworkRequest.Builder()
-            .addTransportType(NetworkCapabilities.TRANSPORT_VPN)
-            .removeCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
-            .build()
-        val vcb = object : ConnectivityManager.NetworkCallback() {
-            override fun onAvailable(network: Network) {
-                tailscaleActive = isTailscaleLink(cm.getLinkProperties(network))
-                pushNetworkState()
-            }
-
-            override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
-                tailscaleActive = isTailscaleLink(linkProperties)
-                pushNetworkState()
-            }
-
-            override fun onLost(network: Network) {
-                tailscaleActive = false
-                pushNetworkState()
-            }
-        }
-        try {
-            cm.registerNetworkCallback(wifiReq, wcb)
-            wifiCallback = wcb
-        } catch (_: Throwable) {
-        }
-        try {
-            cm.registerNetworkCallback(vpnReq, vcb)
-            vpnCallback = vcb
-        } catch (_: Throwable) {
-        }
-    }
-
-    private fun pushNetworkState() {
-        val handle = activeWifi?.networkHandle ?: 0L
-        NativeBridge.onWifiNetwork(handle, tailscaleActive)
-        NativeBridge.syncConnectivityState(applicationContext, force = false)
-    }
-
-    private fun isTailscaleLink(lp: LinkProperties?): Boolean {
-        if (lp == null) return false
-        for (la in lp.linkAddresses) {
-            val addr = la.address
-            if (addr is Inet4Address) {
-                val b = addr.address
-                if (b.size == 4 && (b[0].toInt() and 0xFF) == 100 && (b[1].toInt() and 0xC0) == 64) {
-                    return true
-                }
-            } else if (addr is Inet6Address) {
-                val b = addr.address
-                if (b.size == 16 &&
-                    (b[0].toInt() and 0xFF) == 0xFD &&
-                    (b[1].toInt() and 0xFF) == 0x7A &&
-                    (b[2].toInt() and 0xFF) == 0x11 &&
-                    (b[3].toInt() and 0xFF) == 0x5C &&
-                    (b[4].toInt() and 0xFF) == 0xA1 &&
-                    (b[5].toInt() and 0xFF) == 0xE0
-                ) {
-                    return true
-                }
-            }
-        }
-        return false
-    }
-
-    private fun unregisterPhysicalWifiTracker() {
-        val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
-        wifiCallback?.let { cb ->
-            wifiCallback = null
-            try {
-                cm.unregisterNetworkCallback(cb)
-            } catch (_: Throwable) {
-            }
-        }
-        vpnCallback?.let { cb ->
-            vpnCallback = null
-            try {
-                cm.unregisterNetworkCallback(cb)
-            } catch (_: Throwable) {
-            }
-        }
     }
 
     private fun installInsetsListener() {

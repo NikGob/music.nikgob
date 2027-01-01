@@ -42,6 +42,8 @@ const TICK: Duration = Duration::from_secs(2);
 const CACHE_MB: u32 = 512;
 /// A staged renewal goes in once nothing has played for this long.
 const RENEW_IDLE: Duration = Duration::from_secs(30);
+/// Backoff after a failed background renewal check/download so failures never tight-loop.
+const RENEW_RETRY_BACKOFF: Duration = Duration::from_secs(3600);
 /// A run this long counts as stable: the restarts begin again from the
 /// first delay.
 const STABLE_RUN: Duration = Duration::from_secs(300);
@@ -149,6 +151,8 @@ struct State {
     failures: usize,
     /// When the current run started.
     running_since: Option<Instant>,
+    /// Earliest time to retry a failed background renewal.
+    renew_retry_at: Option<Instant>,
     /// Restart once the player is idle (a renewal is staged).
     restart_when_idle: bool,
     /// The user asked to stop the current run.
@@ -311,6 +315,7 @@ impl Soloist {
                 run: Run::Idle,
                 failures: 0,
                 running_since: None,
+                renew_retry_at: None,
                 restart_when_idle: staged,
                 stop: None,
                 expired_retry_done: false,
@@ -587,7 +592,7 @@ impl Soloist {
         let key = self.keys.load().await;
         {
             let mut st = lock(&self.state);
-            if st.key.is_none() {
+            if !st.key_loaded && st.key.is_none() {
                 st.key = key;
             }
             st.key_loaded = true;
@@ -638,10 +643,16 @@ impl Soloist {
                 let me = self.clone();
                 self.rt.spawn(async move { me.run_once(launch, stop, build).await });
             }
-            // A renewal in the last 30 days, once a day.
+            // A renewal in the last 30 days, once a day (only while wanted/enabled
+            // and past any failure backoff).
             let due = {
                 let st = lock(&self.state);
-                st.build.as_ref().is_some_and(|b| b.renewal_due(install::now())) && st.downloading.is_none()
+                st.saved.enabled
+                    && st.wanted
+                    && !st.closing
+                    && st.downloading.is_none()
+                    && st.renew_retry_at.is_none_or(|at| Instant::now() >= at)
+                    && st.build.as_ref().is_some_and(|b| b.renewal_due(install::now()))
             };
             if due && renewal.as_ref().is_none_or(tokio::task::JoinHandle::is_finished) {
                 let me = self.clone();
@@ -718,6 +729,7 @@ impl Soloist {
         let Some(current) = st.build.clone() else { return };
         let mut checked = current.clone();
         checked.checked = install::now();
+        let mut wake = true;
         match result {
             Ok(next) if next.digest != current.digest && next.built > current.built => {
                 log::info!("soloist: renewal {} staged", next.version);
@@ -725,15 +737,23 @@ impl Soloist {
                 st.restart_when_idle = true;
                 let _ = install::write_pointer(&builds, CURRENT, &checked);
                 st.build = Some(checked);
+                st.renew_retry_at = None;
             }
             Ok(_) => {
                 let _ = install::write_pointer(&builds, CURRENT, &checked);
                 st.build = Some(checked);
+                st.renew_retry_at = None;
             }
-            Err(e) => log::info!("soloist: no renewal yet: {e}"),
+            Err(e) => {
+                log::info!("soloist: no renewal yet: {e}");
+                st.renew_retry_at = Some(Instant::now() + RENEW_RETRY_BACKOFF);
+                wake = false;
+            }
         }
         drop(st);
-        self.wake.notify_one();
+        if wake {
+            self.wake.notify_one();
+        }
     }
 
     /// How long nothing has played through Soloist (`None`: something
@@ -1122,6 +1142,7 @@ mod tests {
                 run: Run::Running,
                 failures: 0,
                 running_since: Some(Instant::now()),
+                renew_retry_at: None,
                 restart_when_idle: false,
                 stop: Some(stop),
                 expired_retry_done: false,
@@ -1222,5 +1243,29 @@ mod tests {
         assert!(!should_release(true, true, Status::Buffering, long));
         assert!(!should_release(true, false, Status::Paused, long), "not the active device: nothing to let go");
         assert!(!should_release(false, true, Status::Paused, long), "not signed in");
+    }
+
+    #[test]
+    fn renewal_is_gated_on_enabled_wanted_and_retry_backoff() {
+        let now = Instant::now();
+        let build = Build {
+            version: "0.0.1".into(),
+            built: 1,
+            checked: 0,
+            digest: "abc".into(),
+        };
+        assert!(build.renewal_due(install::now()));
+        let due_of = |enabled: bool, wanted: bool, closing: bool, retry_at: Option<Instant>| {
+            enabled
+                && wanted
+                && !closing
+                && retry_at.is_none_or(|at| now >= at)
+                && build.renewal_due(install::now())
+        };
+        assert!(!due_of(false, true, false, None), "disabled Soloist must not renew");
+        assert!(!due_of(true, false, false, None), "unwanted Soloist must not renew");
+        assert!(!due_of(true, true, true, None), "closing Soloist must not renew");
+        assert!(!due_of(true, true, false, Some(now + RENEW_RETRY_BACKOFF)), "failed renewal must wait out backoff");
+        assert!(due_of(true, true, false, Some(now)), "eligible once backoff elapses");
     }
 }

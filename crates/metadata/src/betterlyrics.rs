@@ -53,7 +53,7 @@ impl BetterLyrics {
             Ok(payload) if payload.ttml.trim().is_empty() => Ok(None),
             Ok(payload) => Ok(Some(parse_ttml(&payload.ttml)?.lines).filter(|l| !l.is_empty())),
             Err(MetadataError::NotFound) => Ok(None),
-            Err(e) => Err(e),
+            Err(e) => Err(sanitize_error(e)),
         }
     }
 
@@ -83,10 +83,78 @@ impl BetterLyrics {
                     status: 401 | 403, ..
                 },
             ) => {
-                log::info!("betterlyrics: «{artist} — {title}»: {e}; asking the mirror");
+                log::debug!("betterlyrics: «{artist} — {title}»: {e}; asking the mirror");
                 self.get(&self.mirror, artist, title).await
             }
             result => result,
         }
+    }
+}
+
+fn sanitize_error(err: MetadataError) -> MetadataError {
+    match err {
+        MetadataError::Status { status, body } => MetadataError::Status {
+            status,
+            body: crate::lyricsplus::summarize_error_body(&body, 120),
+        },
+        other => other,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+    use wiremock::matchers::path;
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    fn test_http() -> Http {
+        Http::new(&crate::MetadataConfig::new("tests@example.invalid"))
+            .unwrap()
+            .with_rate_limits(crate::RateLimits::unlimited())
+            .with_retry_policy(crate::RetryPolicy {
+                max_attempts: 1,
+                base_delay: Duration::from_millis(1),
+                max_delay: Duration::from_millis(1),
+            })
+    }
+
+    #[tokio::test]
+    async fn sanitizes_multiline_401_and_html_error_bodies() {
+        let primary = MockServer::start().await;
+        let mirror = MockServer::start().await;
+        Mock::given(path("/getLyrics"))
+            .respond_with(
+                ResponseTemplate::new(401)
+                    .set_body_string("{\"error\":\"API key required\"}\n   \n"),
+            )
+            .mount(&primary)
+            .await;
+        Mock::given(path("/getLyrics"))
+            .respond_with(
+                ResponseTemplate::new(401)
+                    .set_body_string("{\"error\":\"API key required\",\n  \"hint\":\"configure\"}\n"),
+            )
+            .mount(&mirror)
+            .await;
+        let client = BetterLyrics::with_base_urls(test_http(), &primary.uri(), &mirror.uri()).unwrap();
+        let err = client.find("Artist", "Song").await.unwrap_err();
+        match err {
+            MetadataError::Status { status, body } => {
+                assert_eq!(status, 401);
+                assert!(!body.contains('\n') && !body.contains('\r'), "body had newline: {body:?}");
+                assert_eq!(body, "{\"error\":\"API key required\", \"hint\":\"configure\"}");
+            }
+            other => panic!("expected 401 status error, got {other:?}"),
+        }
+
+        let html_err = sanitize_error(MetadataError::Status {
+            status: 502,
+            body: "<!doctype html>\n<html><title>502 Bad Gateway</title></html>".into(),
+        });
+        assert!(matches!(
+            html_err,
+            MetadataError::Status { status: 502, ref body } if body == "502 Bad Gateway"
+        ));
     }
 }

@@ -281,7 +281,7 @@ impl RadioState {
             if cands.is_empty() {
                 break;
             }
-            let mut w = weights.next;
+            let mut w = weights.next.clamped();
             if !continuing {
                 w.w[F_NEXT_ALBUM] = 0.0;
             }

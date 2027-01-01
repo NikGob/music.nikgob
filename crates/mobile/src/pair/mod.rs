@@ -19,8 +19,8 @@ use nikgob_md3e::screens::tv_pair_dialog::{
 };
 use nikgob_md3e::{Icon, Theme, TypeRole};
 use nikgob_view::{
-    Command, MeshNearbyView, MeshPairing, MeshScope, MeshServiceError, MeshView, TvPairStatus,
-    ViewState,
+    ApiAccess, ApiView, Command, MeshNearbyView, MeshPairing, MeshScope, MeshServiceError,
+    MeshView, TvPairStatus, ViewState,
 };
 
 use crate::{parts, text};
@@ -37,6 +37,49 @@ const JOIN_STARTUP_TIMEOUT_S: f64 = 30.0;
 
 fn wall_ms() -> i64 {
     jiff::Timestamp::now().as_millisecond()
+}
+
+/// True when the local HTTP API is enabled and configured to listen on a
+/// non-loopback interface (matching `nikgob-runtime`'s `api_exposes_lan`).
+pub(crate) fn lan_api_exposed(api: &ApiView) -> bool {
+    if !api.enabled {
+        return false;
+    }
+    let addr = api.address.trim();
+    if addr.is_empty() {
+        api.access == ApiAccess::Network
+    } else {
+        !addr.eq_ignore_ascii_case("localhost")
+            && addr != "127.0.0.1"
+            && addr != "::1"
+            && addr
+                .trim_start_matches('[')
+                .trim_end_matches(']')
+                .parse::<std::net::IpAddr>()
+                .ok()
+                .is_none_or(|ip| !ip.to_canonical().is_loopback())
+    }
+}
+
+/// Returns `true` when `version` (optionally prefixed with `v` and suffixed
+/// with `-prerelease` / `+build`) is older than `min` or unparseable.
+pub(super) fn peer_version_older_than(version: &str, min: (u32, u32, u32)) -> bool {
+    let raw = version.trim().trim_start_matches('v');
+    let core = raw.split(['-', '+']).next().unwrap_or("");
+    let mut parts = core.split('.');
+    let parsed = (|| -> Option<(u32, u32, u32)> {
+        let major = parts.next()?.parse::<u32>().ok()?;
+        let minor = parts.next()?.parse::<u32>().ok()?;
+        let patch = parts.next()?.parse::<u32>().ok()?;
+        if parts.next().is_some() {
+            return None;
+        }
+        Some((major, minor, patch))
+    })();
+    match parsed {
+        Some(v) => v < min,
+        None => true,
+    }
 }
 
 pub(crate) fn request_open_nearby(ctx: &Context, nearby_id: &str) {
@@ -2039,5 +2082,140 @@ mod tests {
         p.settle();
         assert!(!p.has(retry));
         assert!(p.has(m.qr_scan_hint) && p.has(m.qr_join_copy_link));
+    }
+
+    #[test]
+    fn tv_pair_fresh_install_offers_lan_api_opt_in_and_emits_enable_commands() {
+        let mut p = Phone::new();
+        let m = mesh_in(Locale::En);
+        // Fresh mobile install: API configurable, disabled, loopback-only.
+        p.state.api = ApiView {
+            enabled: false,
+            access: ApiAccess::Local,
+            configurable: true,
+            ..Default::default()
+        };
+        assert!(!lan_api_exposed(&p.state.api));
+        p.open();
+        p.tap(m.tv_connect_by_code);
+        p.expect(&[Command::ClearTvPair]);
+        assert_eq!(p.sheet.view, SheetView::Tv);
+        p.step(vec![Event::Paste("482-917".into())]);
+        assert_eq!(p.sheet.code, "482 917");
+
+        // Submitting before LAN API opt-in is blocked; opt-in CTA is shown.
+        assert!(p.has("Enable Local API on Wi‑Fi"));
+        p.tap(m.connect_tv);
+        p.expect(&[]);
+
+        // Tapping the explicit opt-in enables Network access and turns API on.
+        p.tap("Enable Local API on Wi‑Fi");
+        p.expect(&[
+            Command::SetApiAccess(ApiAccess::Network),
+            Command::SetApiEnabled(true),
+        ]);
+
+        // Once runtime applies LAN API settings, opt-in banner clears and approval works.
+        p.state.api.access = ApiAccess::Network;
+        p.state.api.enabled = true;
+        assert!(lan_api_exposed(&p.state.api));
+        p.settle();
+        assert!(!p.has("Enable Local API on Wi‑Fi"));
+        p.tap(m.connect_tv);
+        p.expect(&[Command::ApproveTvPair {
+            code: "482917".into(),
+            remote: false,
+            target_host: None,
+        }]);
+    }
+
+    #[test]
+    fn incoming_qr_merge_shows_spinner_hides_buttons_and_surfaces_errors() {
+        let m = mesh_in(Locale::En);
+        let c = common_in(Locale::En);
+        let mut p = Phone::new();
+        p.state.mesh.paired = true;
+        p.state.mesh.ring_holder = true;
+        p.state.mesh.solo_empty = false;
+        p.state.mesh.nodes.push(MeshNodeView::default());
+        p.pending(1);
+        assert!(p.has(m.merge_networks) && p.has(m.switch_device_only));
+
+        p.tap(m.merge_networks);
+        p.expect(&[Command::MeshMergeInto {
+            ticket: invite_ticket(),
+        }]);
+        p.state.mesh.pairing = MeshPairing::Working;
+        p.settle();
+        // Working merge hides action buttons (leaving only Close) so it cannot double-submit.
+        assert!(!p.has(m.merge_networks) && !p.has(m.switch_device_only) && p.has(c.close));
+
+        // Failure surfaces the error banner and restores actions for retry.
+        p.state.mesh.pairing = MeshPairing::Failed(MeshPairingError::DifferentNetwork);
+        p.settle();
+        assert!(p.has(m.different_network) && p.has(m.merge_networks) && p.has(m.switch_device_only));
+
+        // Startup timeout while Mesh is off shows the timeout error instead of stalling.
+        p.state.mesh.pairing = MeshPairing::Idle;
+        p.state.mesh.enabled = false;
+        p.state.mesh.running = false;
+        p.pending(2);
+        p.tap(m.merge_networks);
+        p.expect(&[Command::MeshSetEnabled(true)]);
+        assert!(!p.has(m.merge_networks) && !p.has(m.switch_device_only));
+        p.time += JOIN_STARTUP_TIMEOUT_S;
+        p.settle();
+        assert!(p.has(m.mesh_no_answer) && p.has(m.merge_networks));
+    }
+
+    #[test]
+    fn add_device_merge_sets_switching_network_and_suppresses_invite_renewal() {
+        let m = mesh_in(Locale::En);
+        let mut p = Phone::new();
+        p.state.mesh.paired = true;
+        p.state.mesh.ring_holder = true;
+        p.state.mesh.solo_empty = false;
+        p.state.mesh.nodes.push(MeshNodeView {
+            version: Some("0.2.9-rc.1".into()),
+            ..Default::default()
+        });
+        p.open();
+        p.expect(&[Command::MeshCreateInvite {
+            scope: MeshScope::Owner,
+        }]);
+        p.invite(MeshScope::Owner);
+        p.settle();
+        p.tap(m.connect_by_code_or_link);
+        p.settle();
+        p.sheet.ticket = invite_ticket();
+        p.settle();
+        assert!(p.has(m.merge_networks) && !p.has(m.merge_old_version_warning));
+
+        p.tap(m.merge_networks);
+        p.expect(&[
+            Command::MeshCancelInvite,
+            Command::MeshMergeInto {
+                ticket: invite_ticket(),
+            },
+        ]);
+        assert!(p.sheet.switching_network);
+
+        // Renewal must stay suppressed while switching/merging networks.
+        p.state.mesh.invite = None;
+        p.time += RENEW_EVERY_S + 1.0;
+        p.step(vec![]);
+        p.expect(&[]);
+    }
+
+    #[test]
+    fn peer_version_older_than_handles_prerelease_and_build_tags() {
+        let min = (0, 2, 6);
+        assert!(!peer_version_older_than("0.2.9-rc.1", min));
+        assert!(!peer_version_older_than("0.2.6+git", min));
+        assert!(!peer_version_older_than("v0.2.6+abc123", min));
+        assert!(peer_version_older_than("0.2.5", min));
+        assert!(peer_version_older_than("0.2.5-beta.1", min));
+        assert!(!peer_version_older_than("1.0.0-alpha.1", min));
+        assert!(peer_version_older_than("invalid", min));
     }
 }

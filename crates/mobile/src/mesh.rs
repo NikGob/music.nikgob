@@ -85,6 +85,7 @@ fn profile_selector(
     node: &MeshNodeView,
     loc: Locale,
     phone: bool,
+    enabled: bool,
 ) -> Option<MeshProfile> {
     let [library, favorites, audio] = phone_profiles(node.profile);
     let all = [MeshProfile::Full, library, favorites, audio];
@@ -111,13 +112,22 @@ fn profile_selector(
             .position(|&p| p == node.profile)
             .unwrap_or(chunk.len());
         let rect = slot(ui, 48.0);
+        let mut child = ui.new_child(
+            UiBuilder::new()
+                .max_rect(rect)
+                .id_salt(("mesh-profile-wrap", node.id.as_str(), row)),
+        );
+        if !enabled {
+            child.disable();
+        }
         if let Some(i) = settings::segmented_bar(
-            ui,
+            &mut child,
             ("mesh-profile", node.id.as_str(), row),
             rect,
             &labels[start..start + chunk.len()],
             selected,
-        ) {
+        ) && enabled
+        {
             picked = Some(chunk[i]);
         }
     }
@@ -568,16 +578,23 @@ fn add_device(ui: &mut Ui, loc: Locale) -> Response {
     response
 }
 
-fn guest_tv(ui: &mut Ui, loc: Locale, tv: &ApiTokenView, out: &mut Vec<Command>) -> Response {
+fn guest_tv(
+    ui: &mut Ui,
+    loc: Locale,
+    tv: &ApiTokenView,
+    can_manage: bool,
+    out: &mut Vec<Command>,
+) -> Response {
     let sub = mesh_in(loc).guest_access;
     let row = DeviceRow::new(&tv.id, &tv.name, sub, MeshKind::Tv).show(ui, loc, 40.0, 52.0);
     let disconnect = IconButton::new(Icon::Close)
         .size(Size::S)
         .style(Style::Standard)
+        .enabled(can_manage)
         .tooltip(mesh_in(loc).disconnect_tv)
         .id_salt(("mesh-tv-revoke", tv.id.as_str()));
     let response = parts::put(ui, square(row), disconnect);
-    if response.clicked() {
+    if response.clicked() && can_manage {
         out.push(Command::ApiRevokeToken(tv.id.clone()));
     }
     response
@@ -585,10 +602,11 @@ fn guest_tv(ui: &mut Ui, loc: Locale, tv: &ApiTokenView, out: &mut Vec<Command>)
 
 fn pins(ui: &mut Ui, loc: Locale, state: &ViewState, out: &mut Vec<Command>) {
     let node = &state.mesh.this;
+    let can_manage = !state.mesh.is_guest();
     let title = mesh_in(loc).favorites_on_device;
     settings::group(ui, title, |group| {
         let mut toggle = |id, name: &str, on| {
-            if group.switch(("mesh-pin", id), name, "", on, true).is_some() {
+            if group.switch(("mesh-pin", id), name, "", on, can_manage).is_some() {
                 out.push(Command::MeshSetPins {
                     node_id: node.id.clone(),
                     pins: detail::toggle_pin(&node.pins, id),
@@ -659,6 +677,7 @@ impl MeshPage {
         crate::scroll(&child, "phone-mesh-scroll", frame.reset).show(&mut child, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
             if !mesh.enabled {
+                let can_manage = !mesh.is_guest();
                 ui.add_space(12.0);
                 card(ui, s.surface_container, 0, 1, |ui| {
                     label(
@@ -674,9 +693,11 @@ impl MeshPage {
                                 .style(Style::Filled)
                                 .size(Size::M)
                                 .min_width(ui.available_width())
+                                .enabled(can_manage)
                                 .id_salt("mesh-enable"),
                         )
                         .clicked()
+                        && can_manage
                     {
                         out.push(Command::MeshSetEnabled(true));
                     }
@@ -785,10 +806,11 @@ impl MeshPage {
             // TV access belongs to the API and can still be revoked with Mesh off.
             let count = guest_tvs(state).count();
             if count > 0 {
+                let can_manage = !mesh.is_guest();
                 section(ui, m.guest_tvs);
                 for (i, tv) in guest_tvs(state).enumerate() {
                     card(ui, s.surface_container, i, count, |ui| {
-                        guest_tv(ui, loc, tv, out);
+                        guest_tv(ui, loc, tv, can_manage, out);
                     });
                 }
             }
@@ -809,6 +831,7 @@ impl MeshPage {
         let mesh = &state.mesh;
         let node = &mesh.this;
         let m = mesh_in(loc);
+        let can_manage = !mesh.is_guest();
         let subtitle = this_mesh_subtitle(mesh, loc);
         let mut device = DeviceRow::new("mesh-this", local_name(mesh, loc), &subtitle, node.kind);
         device.playing = state.target.is_none() && state.player.status == Status::Playing;
@@ -827,15 +850,16 @@ impl MeshPage {
             };
             let toggle = IconButton::new(icon)
                 .size(Size::S)
+                .enabled(can_manage)
                 .id_salt("mesh-pause-transfer");
-            if parts::put(ui, square(row), toggle).clicked() {
+            if parts::put(ui, square(row), toggle).clicked() && can_manage {
                 out.push(Command::MeshPauseTransfer {
                     node_id: node.id.clone(),
                     paused: !transfer.paused,
                 });
             }
         }
-        if let Some(cmd) = back_here(state) {
+        if can_manage && let Some(cmd) = back_here(state) {
             ui.add_space(12.0);
             if ui
                 .add(
@@ -862,7 +886,7 @@ impl MeshPage {
         }
         if mesh.paired && !node.id.is_empty() {
             ui.add_space(12.0);
-            if let Some(profile) = profile_selector(ui, node, loc, true) {
+            if let Some(profile) = profile_selector(ui, node, loc, true, can_manage) {
                 self.change_profile(state, profile, out);
             }
         }
@@ -883,6 +907,9 @@ impl MeshPage {
     }
 
     fn change_profile(&mut self, state: &ViewState, profile: MeshProfile, out: &mut Vec<Command>) {
+        if state.mesh.is_guest() {
+            return;
+        }
         let node = &state.mesh.this;
         if node.id.is_empty()
             || profile == node.profile
@@ -981,6 +1008,7 @@ fn name_editor(
     name: &mut String,
     current: &str,
     peer: Option<&str>,
+    enabled: bool,
     out: &mut Vec<Command>,
 ) -> bool {
     let m = mesh_in(loc);
@@ -991,12 +1019,13 @@ fn name_editor(
     };
     let edit = TextField::new(name, field)
         .filled()
+        .enabled(enabled)
         .width(ui.available_width())
         .id_salt(("mesh-rename", peer))
         .show(ui);
     ui.add_space(12.0);
     let trimmed = name.trim();
-    let changed = !trimmed.is_empty() && trimmed != current.trim();
+    let changed = enabled && !trimmed.is_empty() && trimmed != current.trim();
     let save = Button::new(common_in(loc).save)
         .style(Style::Tonal)
         .enabled(changed)
@@ -1028,6 +1057,7 @@ fn listen(
     state: &ViewState,
     node: &MeshNodeView,
     loc: Locale,
+    can_manage: bool,
     out: &mut Vec<Command>,
 ) {
     let m = mesh_in(loc);
@@ -1042,6 +1072,9 @@ fn listen(
                 s.on_surface,
             );
         });
+    }
+    if !can_manage {
+        return;
     }
     let target = state.target.as_ref().filter(|t| t.node_id == node.id);
     let session = node.online && node.playing.is_some();
@@ -1101,7 +1134,9 @@ fn storage(ui: &mut Ui, node: &MeshNodeView, loc: Locale, can_manage: bool, out:
     let m = mesh_in(loc);
     heading(ui, m.stores);
     ui.add_space(8.0);
-    if let Some(profile) = profile_selector(ui, node, loc, node.kind == MeshKind::Phone) {
+    if let Some(profile) = profile_selector(ui, node, loc, node.kind == MeshKind::Phone, can_manage)
+        && can_manage
+    {
         out.push(Command::MeshSetProfile {
             node_id: node.id.clone(),
             profile,
@@ -1451,14 +1486,19 @@ impl MeshPage {
     ) {
         let loc = state.prefs.resolved_locale();
         let m = mesh_in(loc);
-        let holder = state.mesh.ring_holder;
+        let can_manage = !state.mesh.is_guest();
+        let holder = state.mesh.ring_holder && can_manage;
+        if !can_manage {
+            self.rename = None;
+        }
         let mut peer = DeviceRow::peer(node, kind(node.kind, loc));
         peer.guest = false;
         let row = peer.show(ui, loc, 48.0, 100.0);
         let edit = IconButton::new(Icon::Edit)
             .size(Size::S)
+            .enabled(can_manage)
             .id_salt("mesh-peer-edit");
-        if parts::put(ui, square(row).translate(vec2(-48.0, 0.0)), edit).clicked() {
+        if parts::put(ui, square(row).translate(vec2(-48.0, 0.0)), edit).clicked() && can_manage {
             self.rename = self.rename.is_none().then(|| node.name.clone());
         }
         let close = IconButton::new(Icon::Close)
@@ -1469,13 +1509,12 @@ impl MeshPage {
         }
         if let Some(name) = &mut self.rename {
             ui.add_space(12.0);
-            if name_editor(ui, loc, name, &node.name, Some(&node.id), out) {
+            if name_editor(ui, loc, name, &node.name, Some(&node.id), can_manage, out) {
                 self.rename = None;
             }
         }
-        listen(ui, state, node, loc, out);
+        listen(ui, state, node, loc, can_manage, out);
         ui.add(Divider::new().margin(16.0));
-        let can_manage = !state.mesh.is_guest();
         storage(ui, node, loc, can_manage, out);
         if can_manage {
             self.peer_update(ui, loc, node, out);
@@ -1502,7 +1541,7 @@ impl MeshPage {
             "mesh-sync",
             i18n::activity_in(loc).sync_label,
             !node.sync.off,
-            true,
+            can_manage,
         ) {
             out.push(Command::MeshSetSync {
                 node_id: node.id.clone(),
@@ -1537,6 +1576,7 @@ impl MeshPage {
         let loc = state.prefs.resolved_locale();
         let m = mesh_in(loc);
         let mesh = &state.mesh;
+        let can_manage = !mesh.is_guest();
         let title = settings_text(
             ui,
             m.mesh_settings_title,
@@ -1557,11 +1597,11 @@ impl MeshPage {
             self.settings_open = false;
         }
         ui.add_space(8.0);
-        if let Some(on) = toggle_row(ui, "mesh-enabled", m.mesh_network, mesh.enabled, true) {
+        if let Some(on) = toggle_row(ui, "mesh-enabled", m.mesh_network, mesh.enabled, can_manage) {
             out.push(Command::MeshSetEnabled(on));
         }
         ui.add_space(12.0);
-        name_editor(ui, loc, &mut self.name, local_name(mesh, loc), None, out);
+        name_editor(ui, loc, &mut self.name, local_name(mesh, loc), None, can_manage, out);
         if mesh.paired {
             ui.add_space(8.0);
             ui.add(Divider::new());
@@ -1577,7 +1617,7 @@ impl MeshPage {
             ) {
                 self.leave_confirm = true;
             }
-            if mesh.ring_holder {
+            if mesh.ring_holder && can_manage {
                 ui.add_space(12.0);
                 let rotate = Button::new(m.rotate_key)
                     .icon(Icon::Refresh)
@@ -2426,7 +2466,7 @@ mod tests {
         let mut frame = phone.ctx.run_ui(egui::RawInput::default(), |root| {
             egui::CentralPanel::default().show(root, |ui| {
                 ui.set_width(304.0);
-                disconnect = guest_tv(ui, loc, &tv(), &mut vec![]).rect;
+                disconnect = guest_tv(ui, loc, &tv(), true, &mut vec![]).rect;
                 add = add_device(ui, loc).rect;
             });
         });
@@ -2811,5 +2851,63 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn guest_device_disables_mutating_controls_while_allowing_leave_and_ring_key_sync() {
+        let mut phone = Phone::new();
+        let m = mesh_in(Locale::En);
+        phone.state.mesh.my_scope = MeshScope::Guest;
+        phone.state.mesh.ring_holder = false;
+        phone.state.mesh.awaiting_ring_key = true;
+        phone.state.mesh.online_holders = vec!["Studio PC".into()];
+        phone.state.mesh.this.profile = MeshProfile::Favorites {
+            cap_bytes: FAVORITES_CAP_DEFAULT,
+        };
+        phone.state.mesh.this.transfer = Some(MeshTransfer {
+            done: 1 << 20,
+            total: 4 << 20,
+            paused: false,
+            speed: 0,
+        });
+        phone.state.mesh.nodes.push(peer());
+        phone.state.api.tokens.push(tv());
+        phone.settle();
+
+        // Sync ring key stays allowed for Guest.
+        phone.tap(m.sync_ring_key_btn);
+        assert_eq!(phone.commands, [Command::MeshSyncRingKey]);
+
+        // Mutating controls on the main page are disabled.
+        phone.tap(m.liked);
+        assert!(phone.commands.is_empty());
+        phone.tap(m.profile_library);
+        assert!(phone.commands.is_empty());
+        let at = phone.text("My phone").unwrap();
+        phone.tap_at(pos2(308.0, at.y + 11.0));
+        assert!(phone.commands.is_empty());
+        let tv_at = phone.text("LG OLED C3").unwrap();
+        phone.tap_at(pos2(360.0 - 16.0 - 12.0 - 24.0, tv_at.y + 11.0));
+        assert!(phone.commands.is_empty());
+
+        // Peer passport hides remote output transfer and disables sync/rename/profile.
+        phone.tap("Living room");
+        assert!(phone.page.passport_open);
+        assert!(phone.text(m.remote).is_none());
+        assert!(phone.text(m.play_there).is_none());
+        phone.tap("Sync");
+        assert!(phone.commands.is_empty());
+        assert!(phone.page.close_overlay(&phone.state, &mut phone.commands));
+
+        // Mesh settings disables enable/rename, while Leave network remains enabled.
+        phone.settings();
+        phone.tap(m.mesh_network);
+        assert!(phone.commands.is_empty());
+        phone.page.name = "Guest renamed".into();
+        phone.tap(common_in(Locale::En).save);
+        assert!(phone.commands.is_empty());
+        phone.tap(m.leave_network);
+        phone.tap(m.leave_network_confirm);
+        assert_eq!(phone.commands, [Command::MeshLeave]);
     }
 }

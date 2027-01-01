@@ -676,7 +676,10 @@ pub(crate) fn merge_track_in(tx: &Connection, from: TrackId, into: TrackId, devi
             params![f, now.max(from_at), device],
         )?;
     }
-    tx.execute("UPDATE event SET track_id = ?2 WHERE track_id = ?1", params![f, t])?;
+    let moved_events = tx.execute("UPDATE event SET track_id = ?2 WHERE track_id = ?1", params![f, t])?;
+    if moved_events > 0 {
+        crate::userdata::bump_events_edited(tx)?;
+    }
     crate::events::edited();
     tx.execute(
         "INSERT OR IGNORE INTO track_alias(track_id, title, key, source)

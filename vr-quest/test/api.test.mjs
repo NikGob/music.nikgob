@@ -124,7 +124,38 @@ test('guest-only tokens are enforced and cover fetch uses a header',async()=>{
   assert.equal(request.url,'http://10.0.0.1:47210/v1/media/albums/ab-1/cover')
   assert.equal(request.options.headers.Authorization,'Bearer a+b/?')
   assert.equal(request.options.credentials,'omit')
+  assert.equal(request.options.redirect,'follow')
   assert.equal(request.url.includes('?token='),false)
+  api.request = async () => new Response('<svg/>', {headers:{'Content-Type':'image/svg+xml'}})
+  assert.equal(await api.fetchCover({cover:'/v1/media/albums/ab-1/cover'}), null)
+})
+test('SSE heartbeat watchdog aborts stalled streams and reconnects', async () => {
+  let opens = 0, offlines = 0
+  const api = new Api('10.0.0.1', 'secret', async (_url, options) => {
+    opens++
+    const stream = new ReadableStream({
+      start(controller) {
+        options.signal.addEventListener('abort', () => {
+          try { controller.error(new DOMException('Aborted', 'AbortError')) } catch {}
+        }, { once: true })
+      }
+    })
+    return new Response(stream, { headers: { 'Content-Type': 'text/event-stream' } })
+  })
+  const close = api.subscribe(() => {}, () => { offlines++ }, 35)
+  const deadline = Date.now() + 2000
+  while (offlines < 1 && Date.now() < deadline) await new Promise(r => setTimeout(r, 15))
+  close()
+  assert.ok(opens >= 1)
+  assert.ok(offlines >= 1)
+})
+test('tracks and albums endpoints support guest catalog fallback', async () => {
+  const album = { id: 'al1', title: 'Horizon', artists: ['Sun'] }
+  const { api, calls } = fixture({ tracks: [song] }, { albums: [album] })
+  assert.deepEqual(await api.tracks(0, 50, true), [song])
+  assert.deepEqual(await api.albums(0, 25, true), [album])
+  assert.ok(calls[0].url.endsWith('/v1/tracks?offset=0&limit=50&local_only=1&sort=added'))
+  assert.ok(calls[1].url.endsWith('/v1/albums?offset=0&limit=25&local_only=1&sort=added'))
 })
 test('offline host, auth rejection and invalid JSON are distinct',async()=>{
   for (const [request,code] of [[async()=>{throw Error()},'network'],

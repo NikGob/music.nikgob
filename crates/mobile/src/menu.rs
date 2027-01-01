@@ -5,13 +5,13 @@
 //! «В плейлист» turns the same sheet into the list of playlists, with a new
 //! one at its end.
 
-use egui::{Area, Context, Id, Order, Rect, Sense, Stroke, Ui, pos2, vec2};
+use egui::{Area, Context, Id, Order, Pos2, Rect, Sense, Stroke, Ui, pos2, vec2};
 use nikgob_md3e::components::paint::{self, Radii};
 use nikgob_md3e::components::{TextInputDialog, TextInputResult, anim};
 use nikgob_md3e::screens::phone::{self, PhonePages, TrackAct};
 use nikgob_md3e::tokens::Elevation;
 use nikgob_md3e::{Icon, Theme, TypeRole, lerp_color};
-use nikgob_core::i18n::{common, karaoke_in, mobile, nav};
+use nikgob_core::i18n::{Locale, common_in, downloads_in, karaoke_in, mobile_in, nav_in};
 use nikgob_view::{Command, LIKED_PLAYLIST, LikeTarget, Route, ShareTarget, TrackRow, ViewState};
 
 use crate::gesture::Sprung;
@@ -171,10 +171,11 @@ impl TrackMenu {
     /// Draws the sheet and reports navigation or a karaoke request.
     pub fn show(&mut self, ctx: &Context, shell: &mut PhonePages, state: &ViewState, min_top: f32, out: &mut Vec<Command>) -> TrackMenuOut {
         let mut nav = TrackMenuOut::None;
+        let loc = state.prefs.resolved_locale();
         if let Some(track_id) = self.naming {
             let mut open = true;
-            let m = mobile();
-            let c = common();
+            let m = mobile_in(loc);
+            let c = common_in(loc);
             let r = TextInputDialog::new("phone-new-playlist", m.new_playlist, m.name_placeholder)
                 .icon(Icon::PlaylistAdd)
                 .buttons(m.create, c.cancel)
@@ -296,17 +297,44 @@ impl TrackMenu {
         let mut act: Option<Act> = None;
         let scrim_id = Id::new("phone-track-menu-scrim");
         let sheet_id = Id::new("phone-track-menu");
-        if self.naming.is_none() {
-            ctx.move_to_top(egui::LayerId::new(Order::Foreground, scrim_id));
-            ctx.move_to_top(egui::LayerId::new(Order::Foreground, sheet_id));
+        let scrim_layer = egui::LayerId::new(Order::Foreground, scrim_id);
+        let sheet_layer = egui::LayerId::new(Order::Foreground, sheet_id);
+        let interactive = self.open && self.naming.is_none();
+        let covered_by_other = |p: Pos2| {
+            ctx.layer_id_at(p)
+                .is_some_and(|top| top != sheet_layer && top != scrim_layer && top.order >= Order::Foreground)
+        };
+        let press_covered = ctx
+            .input(|i| i.pointer.press_origin())
+            .is_some_and(covered_by_other);
+        let drag_covered = self.drag.is_some_and(|d| covered_by_other(d.origin));
+        if interactive {
+            ctx.move_to_top(scrim_layer);
+            ctx.move_to_top(sheet_layer);
         }
-        Area::new(scrim_id).order(Order::Foreground).fixed_pos(screen.min).fade_in(false).show(ctx, |ui| {
-            ui.painter().rect_filled(screen, 0.0, egui::Color32::from_black_alpha((0.36 * 255.0 * shown) as u8));
-            if ui.interact(screen, Id::new("phone-track-menu-scrim-tap"), Sense::click_and_drag()).clicked() {
-                close = true;
-            }
-        });
-        Area::new(sheet_id).order(Order::Foreground).fixed_pos(rect.min).fade_in(false).constrain(false).show(ctx, |ui| {
+        Area::new(scrim_id)
+            .order(Order::Foreground)
+            .fixed_pos(screen.min)
+            .constrain(false)
+            .fade_in(false)
+            .interactable(interactive)
+            .show(ctx, |ui| {
+                ui.allocate_exact_size(screen.size(), Sense::hover());
+                ui.painter().rect_filled(screen, 0.0, egui::Color32::from_black_alpha((0.36 * 255.0 * shown) as u8));
+                if interactive
+                    && ui.interact(screen, Id::new("phone-track-menu-scrim-tap"), Sense::click_and_drag()).clicked()
+                {
+                    close = true;
+                }
+            });
+        Area::new(sheet_id)
+            .order(Order::Foreground)
+            .fixed_pos(rect.min)
+            .fade_in(false)
+            .constrain(false)
+            .interactable(interactive)
+            .show(ctx, |ui| {
+            ui.allocate_exact_size(rect.size(), Sense::hover());
             let radii = Radii::top(28.0);
             paint::shadow(ui.painter(), rect, radii, Elevation::Level1);
             paint::container(ui.painter(), rect, radii, s.surface_container_low, Stroke::NONE);
@@ -328,9 +356,15 @@ impl TrackMenu {
                     i.pointer.velocity().y,
                 )
             });
-            if pressed
+            if !interactive || drag_covered {
+                if self.drag.take().is_some_and(|d| d.active) {
+                    let dst = if self.open { LOW.min(max_k) } else { 0.0 };
+                    self.height.go(dst, spring, now);
+                }
+            } else if pressed
                 && let Some(origin) = press_origin
                 && rect.contains(origin)
+                && !press_covered
             {
                 let in_header = origin.y < strip.bottom() + HEADER_H;
                 if in_header || can_expand || self.scroll_y <= 1.0 {
@@ -419,6 +453,7 @@ impl TrackMenu {
                 from_player,
                 allow_list_drag,
                 state.karaoke.active,
+                loc,
             );
             // While a press on the body waits for the axis it commits to,
             // the list is pinned where it was pressed: a few undecided
@@ -526,7 +561,7 @@ fn inject_youtube_save(groups: &mut Vec<Vec<MenuEntry>>, track: &TrackRow, state
         return;
     }
     let yt = MenuEntry {
-        label: nikgob_core::i18n::downloads().save_from_youtube.to_owned(),
+        label: downloads_in(state.prefs.resolved_locale()).save_from_youtube.to_owned(),
         icon: Some(Icon::Download),
         act: MenuItemAct::SaveYoutube,
     };
@@ -564,6 +599,7 @@ enum Act {
     Karaoke,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn body(
     ui: &mut Ui,
     track: &TrackRow,
@@ -573,6 +609,7 @@ fn body(
     from_player: bool,
     scroll_drag: bool,
     karaoke_active: bool,
+    loc: Locale,
 ) -> (Option<Act>, f32) {
     let theme = Theme::get(ui.ctx());
     let s = theme.scheme;
@@ -605,9 +642,9 @@ fn body(
     text::paint_line(ui, pos2(tx, ty), track.title.clone(), title, s.on_surface, tw);
     text::paint_line(ui, pos2(tx, ty + title.line_height), track.artist.clone(), sub, s.on_surface_variant, tw);
     let mut y = head.bottom();
+    let m = mobile_in(loc);
     if picker {
-        let m = mobile();
-        let items = std::iter::once((Icon::Favorite, nav().liked, Act::Into(LIKED_PLAYLIST)))
+        let items = std::iter::once((Icon::Favorite, nav_in(loc).liked, Act::Into(LIKED_PLAYLIST)))
             .chain(playlists.iter().map(|&(id, name)| (Icon::QueueMusic, name, Act::Into(id))))
             .chain(std::iter::once((Icon::Add, m.new_playlist, Act::NewPlaylist)));
         let list = Rect::from_min_max(pos2(full.left(), y), full.max);
@@ -627,7 +664,6 @@ fn body(
         return (act, so.state.offset.y);
     }
     // The three connected tiles.
-    let m = mobile();
     let tiles = [(m.tile_play_next, Icon::QueueMusic, Act::Next), (m.tile_to_queue, Icon::Add, Act::Queue), (m.tile_to_playlist, Icon::PlaylistAdd, Act::Picker)];
     let tw = (full.width() - JOIN * 2.0) / 3.0;
     for (i, (label, icon, a)) in tiles.into_iter().enumerate() {
@@ -1054,5 +1090,75 @@ mod tests {
         let mut g = base();
         inject_youtube_save(&mut g, &track, &state);
         assert!(!g.iter().flatten().any(|e| e.act == MenuItemAct::SaveYoutube));
+    }
+
+    #[test]
+    fn closing_track_menu_is_not_interactable_and_ignores_drags() {
+        let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        nikgob_md3e::typography::install_fonts(&mut fonts);
+        ctx.set_fonts(fonts);
+        nikgob_md3e::icons::install(&ctx);
+        Theme::default().install(&ctx);
+
+        let track = TrackRow {
+            id: nikgob_view::TrackId::new(),
+            title: "Song".into(),
+            artist: "Artist".into(),
+            album: None,
+            release_id: None,
+            artists: Default::default(),
+            disc_no: 1,
+            track_no: 1,
+            duration: None,
+            quality: None,
+            source: None,
+            has_local: true,
+            recording_local: false,
+            liked: false,
+            cover: None,
+            clip: false,
+            in_library: true,
+            temporary: false,
+        };
+        let state = ViewState::default();
+        let mut shell = PhonePages::new();
+        let mut menu = TrackMenu::default();
+        menu.open(track, Route::Home);
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(392.0, 852.0));
+        let mut t = 0.0;
+        let mut step = |menu: &mut TrackMenu, t: &mut f64, events: Vec<egui::Event>| {
+            *t += 0.016;
+            let mut out = Vec::new();
+            let mut done = ctx.run_ui(
+                egui::RawInput { screen_rect: Some(screen), time: Some(*t), events, ..Default::default() },
+                |ui| {
+                    let _ = menu.show(ui.ctx(), &mut shell, &state, 0.0, &mut out);
+                },
+            );
+            done.textures_delta.clear();
+        };
+
+        step(&mut menu, &mut t, Vec::new());
+        menu.height.hold(LOW, t);
+        step(&mut menu, &mut t, Vec::new());
+        // Close while still mid-screen: must stop intercepting taps and drags immediately.
+        menu.close();
+        step(&mut menu, &mut t, Vec::new());
+        let scrim_layer = egui::LayerId::new(Order::Foreground, Id::new("phone-track-menu-scrim"));
+        let sheet_layer = egui::LayerId::new(Order::Foreground, Id::new("phone-track-menu"));
+        assert_ne!(ctx.layer_id_at(pos2(196.0, 200.0)), Some(scrim_layer));
+        assert_ne!(ctx.layer_id_at(pos2(196.0, 740.0)), Some(sheet_layer));
+
+        let start = pos2(196.0, 740.0);
+        step(
+            &mut menu,
+            &mut t,
+            vec![
+                egui::Event::PointerMoved(start),
+                egui::Event::PointerButton { pos: start, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE },
+            ],
+        );
+        assert!(menu.drag.is_none(), "closing track menu must not capture raw drags");
     }
 }

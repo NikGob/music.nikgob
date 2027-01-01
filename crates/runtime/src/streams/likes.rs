@@ -43,14 +43,53 @@ use nikgob_core::i18n::{activity_in, common_in};
 use nikgob_core::model::{TrackId, WishlistOrigin};
 use nikgob_core::streaming::{LikedHead, RemoteId, Service, StreamError, StreamTrack};
 use nikgob_library::{RemoteLike, RemoteLikeItem};
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::Msg;
 use crate::Worker;
 
-/// Library meta key: when the whole liked list of a service was last read.
+/// Library meta key: when the whole liked list of a service was last read
+/// (plus cached remote header metadata for `judge_head_with`).
 fn full_key(service: Service) -> String {
     format!("likes_full.{service}")
+}
+
+/// Number of newest remote track IDs kept in `FullHeadMeta` so services that
+/// omit `head.total` can still detect page-1 changes without full pagination.
+const HEAD_PREFIX_MAX: usize = 100;
+
+/// Cached summary of the last reconciled full liked-list pull, persisted as
+/// the value of `likes_full.<service>`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct FullHeadMeta {
+    /// Observed `head.total` reported right before the reconciled full pull
+    /// (`Some` when >= `known_len`, capturing unavailable/ghost playlist items).
+    #[serde(default)]
+    pub(crate) header_total: Option<u32>,
+    /// Number of unique playable remote track IDs returned by that full pull.
+    #[serde(default)]
+    pub(crate) known_len: usize,
+    /// Leading newest-first remote IDs from that pull (used when a service
+    /// returns `head.total == None`).
+    #[serde(default)]
+    pub(crate) top_prefix: Vec<String>,
+}
+
+impl FullHeadMeta {
+    fn parse(raw: &str) -> Option<Self> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        serde_json::from_str(trimmed).ok()
+    }
+
+    fn ghost_offset(&self) -> usize {
+        self.header_total
+            .and_then(|h| (h as usize).checked_sub(self.known_len))
+            .unwrap_or(0)
+    }
 }
 
 /// Library cache key: signature of a suspicious mass drop waiting for a second
@@ -98,9 +137,23 @@ pub(crate) struct LikeQueue {
     pending: HashMap<Service, Vec<(RemoteId, bool)>>,
     /// A flush is on its way.
     armed: HashSet<Service>,
+    /// `head.total` observed on the `liked_head` response that triggered an
+    /// in-flight full `liked()` pull, saved once that pull reconciles cleanly.
+    pending_head_total: HashMap<Service, Option<u32>>,
 }
 
 impl LikeQueue {
+    fn set_pending_head_total(&mut self, service: Service, total: Option<u32>) {
+        self.pending_head_total.insert(service, total);
+    }
+
+    fn take_pending_head_total(&mut self, service: Service) -> Option<u32> {
+        self.pending_head_total.remove(&service).flatten()
+    }
+
+    fn clear_pending_head_total(&mut self, service: Service) {
+        self.pending_head_total.remove(&service);
+    }
     fn push_entry(&mut self, remote: RemoteId, on: bool) -> bool {
         let q = self.pending.entry(remote.service).or_default();
         if let Some(i) = q.iter().position(|(r, _)| *r == remote) {
@@ -190,16 +243,24 @@ pub(crate) enum HeadVerdict {
 }
 
 /// Compares the head of a liked list with what the last pull saw.
+#[cfg(test)]
 pub(crate) fn judge_head(head: &LikedHead, known: &HashSet<String>) -> HeadVerdict {
+    judge_head_with(head, known, None)
+}
+
+/// Compares the head of a liked list with `known`, accounting for any
+/// unavailable/ghost playlist items cached from the last full pull in `cached`.
+pub(crate) fn judge_head_with(
+    head: &LikedHead,
+    known: &HashSet<String>,
+    cached: Option<&FullHeadMeta>,
+) -> HeadVerdict {
     let new: Vec<StreamTrack> = head
         .tracks
         .iter()
         .filter(|t| !known.contains(&t.id.id))
         .cloned()
         .collect();
-    let Some(total) = head.total else {
-        return HeadVerdict::Full;
-    };
     // The newest likes are on top: news below a known track, or a last
     // track that is news too (more news on the next page), is not a clean
     // addition.
@@ -208,8 +269,35 @@ pub(crate) fn judge_head(head: &LikedHead, known: &HashSet<String>) -> HeadVerdi
         Some(i) => head.tracks[i..].iter().all(|t| known.contains(&t.id.id)),
         None => head.complete,
     };
-    if total as usize != known.len() + new.len() || !clean_top {
+    if !clean_top {
         return HeadVerdict::Full;
+    }
+    match head.total {
+        Some(total) => {
+            let ghost_offset = cached.map_or(0, FullHeadMeta::ghost_offset);
+            let expected = known.len().saturating_add(new.len()).saturating_add(ghost_offset);
+            if total as usize != expected {
+                return HeadVerdict::Full;
+            }
+        }
+        None => {
+            let Some(meta) = cached.filter(|m| m.header_total.is_none() && !m.top_prefix.is_empty()) else {
+                return HeadVerdict::Full;
+            };
+            let Some(start) = first_known else {
+                return HeadVerdict::Full;
+            };
+            let known_tail = &head.tracks[start..];
+            let check_len = known_tail.len().min(meta.top_prefix.len());
+            if check_len == 0
+                || !known_tail[..check_len]
+                    .iter()
+                    .zip(&meta.top_prefix[..check_len])
+                    .all(|(t, id)| t.id.id == *id)
+            {
+                return HeadVerdict::Full;
+            }
+        }
     }
     if new.is_empty() {
         HeadVerdict::Same
@@ -375,7 +463,9 @@ impl Worker {
             .map(|k| k.remote.id)
             .chain(self.lib.remote_unlikes(service).unwrap_or_default().into_keys())
             .collect();
-        match judge_head(&head, &known) {
+        let cached_full = self.lib.cache_get(&full_key(service)).ok().flatten();
+        let cached_meta = cached_full.as_ref().and_then(|(_, raw)| FullHeadMeta::parse(raw));
+        match judge_head_with(&head, &known, cached_meta.as_ref()) {
             HeadVerdict::Same => {
                 log::debug!("{service}: likes unchanged ({} known)", known.len());
                 self.streaming.likes.entry(service).or_default().pulling = false;
@@ -383,6 +473,30 @@ impl Worker {
             HeadVerdict::New(new) => {
                 log::debug!("{service}: {} new likes at top of head", new.len());
                 self.streaming.likes.entry(service).or_default().pulling = false;
+                if let (Some((at, _)), Some(mut meta)) = (cached_full, cached_meta)
+                    && head.total.is_none()
+                {
+                    let mut seen = HashSet::with_capacity(head.tracks.len());
+                    let mut prefix = Vec::with_capacity(HEAD_PREFIX_MAX);
+                    for id in head
+                        .tracks
+                        .iter()
+                        .map(|t| t.id.id.as_str())
+                        .chain(meta.top_prefix.iter().map(String::as_str))
+                    {
+                        if seen.insert(id) {
+                            prefix.push(id.to_owned());
+                            if prefix.len() >= HEAD_PREFIX_MAX {
+                                break;
+                            }
+                        }
+                    }
+                    meta.top_prefix = prefix;
+                    meta.known_len = meta.known_len.saturating_add(new.len());
+                    if let Ok(payload) = serde_json::to_string(&meta) {
+                        let _ = self.lib.cache_put(&full_key(service), at, &payload);
+                    }
+                }
                 // Pass the full head page (including known tracks below the new
                 // ones) so `apply_remote_likes_with` retains full positional
                 // anchors while treating the pull as partial.
@@ -400,6 +514,7 @@ impl Worker {
                     self.streaming.likes.entry(service).or_default().pulling = false;
                     return;
                 };
+                self.streaming.like_queue.set_pending_head_total(service, head.total);
                 self.streaming
                     .spawn(async move { Msg::LikesPulled(service, svc.liked().await) });
             }
@@ -410,6 +525,7 @@ impl Worker {
         let liked = match r {
             Ok(l) => l,
             Err(e) => {
+                self.streaming.like_queue.clear_pending_head_total(service);
                 log::warn!("{service}: pulling likes: {e}");
                 self.likes_failed(service, &e);
                 return;
@@ -419,10 +535,51 @@ impl Worker {
         l.pulling = false;
         l.limited = 0;
         let now = nikgob_library::now_ms();
-        let _ = self.lib.cache_put(&full_key(service), now, "");
         // A list cut at the service's cap says nothing about what is gone.
         let capped = self.service(service).is_some_and(|s| s.liked_partial());
+        let pending_total = self.streaming.like_queue.take_pending_head_total(service);
+        let payload = self.build_full_head_payload(service, &liked, capped, pending_total);
+        let _ = self.lib.cache_put(&full_key(service), now, &payload);
         self.take_likes(service, liked, capped);
+    }
+
+    /// Builds the serialized [`FullHeadMeta`] payload for `likes_full.<service>`
+    /// when a full pull is complete and trustworthy (neither capped nor a
+    /// suspicious mass drop).
+    fn build_full_head_payload(
+        &self,
+        service: Service,
+        liked: &[StreamTrack],
+        capped: bool,
+        pending_total: Option<u32>,
+    ) -> String {
+        if capped {
+            return String::new();
+        }
+        let mut seen = HashSet::with_capacity(liked.len());
+        let mut unique_ids = Vec::with_capacity(liked.len());
+        for t in liked {
+            if seen.insert(t.id.id.as_str()) {
+                unique_ids.push(t.id.id.clone());
+            }
+        }
+        let known_before = self.lib.remote_likes(service).unwrap_or_default();
+        let gone_len = known_before
+            .iter()
+            .filter(|k| !seen.contains(k.remote.id.as_str()))
+            .count();
+        if is_suspicious_mass_drop(known_before.len(), unique_ids.len(), gone_len) {
+            return String::new();
+        }
+        let known_len = unique_ids.len();
+        let header_total = pending_total.filter(|&total| (total as usize) >= known_len);
+        let top_prefix = unique_ids.into_iter().take(HEAD_PREFIX_MAX).collect();
+        let meta = FullHeadMeta {
+            header_total,
+            known_len,
+            top_prefix,
+        };
+        serde_json::to_string(&meta).unwrap_or_default()
     }
 
     /// Stores a pull's likes; a few new YouTube clips first ask for their
@@ -912,6 +1069,96 @@ mod tests {
         assert_eq!(judge_head(&head(&["a", "x", "b"], 5), &k), HeadVerdict::Full);
         // A whole page of news: more may follow.
         assert_eq!(judge_head(&head(&["x", "y"], 6), &k), HeadVerdict::Full);
+    }
+
+    #[test]
+    fn judge_head_with_accounts_for_ghost_items_and_missing_totals() {
+        let k = known(&["a", "b", "c", "d"]);
+        // 2 unavailable/ghost items in YouTube LM header (header reports 6 for 4 playable).
+        let ghost_meta = FullHeadMeta {
+            header_total: Some(6),
+            known_len: 4,
+            top_prefix: vec!["a".into(), "b".into(), "c".into(), "d".into()],
+        };
+        assert_eq!(judge_head_with(&head(&["a", "b"], 6), &k, Some(&ghost_meta)), HeadVerdict::Same);
+        let HeadVerdict::New(n) = judge_head_with(&head(&["x", "a", "b"], 7), &k, Some(&ghost_meta)) else {
+            panic!("expected New with ghost offset");
+        };
+        assert_eq!(n.len(), 1);
+        // Real unlike on page 2 drops total from 6 -> 5 (or 6 -> 4): must still trigger Full.
+        assert_eq!(judge_head_with(&head(&["a", "b"], 5), &k, Some(&ghost_meta)), HeadVerdict::Full);
+        assert_eq!(judge_head_with(&head(&["a", "b"], 4), &k, Some(&ghost_meta)), HeadVerdict::Full);
+        // One like + one unlike keeps total at 6 with 1 new track: must trigger Full.
+        assert_eq!(judge_head_with(&head(&["x", "a"], 6), &k, Some(&ghost_meta)), HeadVerdict::Full);
+
+        // Service omitting `head.total`: matches cached top prefix without full pagination,
+        // and still catches page-1 unlikes.
+        let no_total_meta = FullHeadMeta {
+            header_total: None,
+            known_len: 4,
+            top_prefix: vec!["a".into(), "b".into(), "c".into(), "d".into()],
+        };
+        let head_no_total = |ids: &[&str]| LikedHead {
+            tracks: ids.iter().map(|i| t(i)).collect(),
+            total: None,
+            complete: false,
+        };
+        assert_eq!(judge_head_with(&head_no_total(&["a", "b"]), &k, None), HeadVerdict::Full);
+        assert_eq!(
+            judge_head_with(&head_no_total(&["a", "b"]), &k, Some(&no_total_meta)),
+            HeadVerdict::Same
+        );
+        let HeadVerdict::New(n) = judge_head_with(&head_no_total(&["x", "a", "b"]), &k, Some(&no_total_meta)) else {
+            panic!("expected New when total is None and prefix matches");
+        };
+        assert_eq!(n.len(), 1);
+        assert_eq!(
+            judge_head_with(&head_no_total(&["a", "c"]), &k, Some(&no_total_meta)),
+            HeadVerdict::Full,
+            "missing item on page 1 must trigger Full"
+        );
+    }
+
+    #[test]
+    fn youtube_ghost_header_total_stops_repeated_full_pagination() {
+        let (mut worker, _dir) = yt_worker();
+        let list: Vec<StreamTrack> = (0..10)
+            .map(|i| yt_track(&format!("yt-g-{i:02}"), &format!("Song {i:02}")))
+            .collect();
+        // Initial pull brings 10 playable tracks.
+        worker.likes_pulled(Service::Youtube, Ok(list.clone()));
+        assert_eq!(worker.lib.remote_likes(Service::Youtube).unwrap().len(), 10);
+
+        // First head check reports 13 total (3 ghost/unavailable items) -> calibrates once via Full.
+        worker.streaming.likes.entry(Service::Youtube).or_default().pulling = true;
+        worker.likes_head(
+            Service::Youtube,
+            Ok(LikedHead {
+                tracks: list[..4].to_vec(),
+                total: Some(13),
+                complete: false,
+            }),
+        );
+        assert!(worker.streaming.likes[&Service::Youtube].pulling, "first mismatch triggers full pull");
+
+        // Full pull returns the same 10 playable tracks and caches `header_total = 13`.
+        worker.likes_pulled(Service::Youtube, Ok(list.clone()));
+        assert!(!worker.streaming.likes[&Service::Youtube].pulling);
+
+        // Next head check with the same ghost total (13) resolves as Same without triggering Full!
+        worker.streaming.likes.entry(Service::Youtube).or_default().pulling = true;
+        worker.likes_head(
+            Service::Youtube,
+            Ok(LikedHead {
+                tracks: list[..4].to_vec(),
+                total: Some(13),
+                complete: false,
+            }),
+        );
+        assert!(
+            !worker.streaming.likes[&Service::Youtube].pulling,
+            "cached ghost header_total must satisfy judge_head without full pagination"
+        );
     }
 
     #[test]

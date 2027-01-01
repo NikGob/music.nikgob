@@ -93,6 +93,9 @@ impl Arcod {
                 }
             })
             .await?;
+        let bases = self.instances.urls();
+        let allowed: Vec<&str> = bases.iter().map(String::as_str).collect();
+        crate::http::check_remote_url(&stream.url, &allowed)?;
         let saved = download(&self.http, &stream.url, dest, &progress).await?;
         sniff::named_by_bytes(&saved).await
     }
@@ -324,7 +327,7 @@ fn track_offer(t: &Track) -> Option<Offer> {
         artist,
         track_title: Some(title),
         album,
-        duration_ms: t.duration.map(|d| d * 1000),
+        duration_ms: t.duration.and_then(|d| d.checked_mul(1000)),
         isrc: t.isrc.clone(),
         scope: OfferScope::Track,
         format: Some(flac_format(t.maximum_bit_depth, t.maximum_sampling_rate)),
@@ -347,7 +350,7 @@ fn album_offer(a: &Album) -> Option<Offer> {
         artist,
         track_title: None,
         album: Some(title),
-        duration_ms: a.duration.map(|d| d * 1000),
+        duration_ms: a.duration.and_then(|d| d.checked_mul(1000)),
         isrc: None,
         scope: OfferScope::Album,
         format: Some(flac_format(a.maximum_bit_depth, a.maximum_sampling_rate)),

@@ -1334,15 +1334,9 @@ fn join_dialog(ctx: &egui::Context, state: &ViewState, mem: &mut MeshUi, out: &m
                 let mut switch_only = false;
                 let count = state.mesh.nodes.len();
                 let old_peer = state.mesh.nodes.iter().any(|n| {
-                    n.version.as_deref().is_some_and(|v| {
-                        let raw = v.trim().trim_start_matches('v');
-                        let mut it = raw.split('.').filter_map(|x| x.parse::<u32>().ok());
-                        match (it.next(), it.next(), it.next()) {
-                            (Some(0), Some(major), Some(patch)) => (major, patch) < (2, 6),
-                            (Some(major), ..) => major < 1,
-                            _ => true,
-                        }
-                    })
+                    n.version
+                        .as_deref()
+                        .is_some_and(|v| parse_semver(v).is_none_or(|ver| ver < ((0, 2, 6), true)))
                 });
                 let response = Dialog::new(("mesh-qr-merge-dialog", pending.seq), t.qr_already_paired_title)
                     .max_width(440.0)

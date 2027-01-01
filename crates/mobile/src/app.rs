@@ -56,6 +56,9 @@ pub struct MobileApp<H: PlatformHooks = NoopHooks> {
     last_can_back: Option<bool>,
     was_foreground: bool,
     clear_hover_next: bool,
+    cjk_track: Option<nikgob_view::TrackId>,
+    cjk_lyrics: (Option<nikgob_view::TrackId>, usize),
+    cjk_home_checked: bool,
     clear: [f32; 4],
 }
 
@@ -74,6 +77,9 @@ impl<H: PlatformHooks> MobileApp<H> {
             last_can_back: None,
             was_foreground: true,
             clear_hover_next: false,
+            cjk_track: None,
+            cjk_lyrics: (None, 0),
+            cjk_home_checked: false,
             clear: nikgob_md3e::ColorScheme::baseline(true)
                 .surface
                 .to_normalized_gamma_f32(),
@@ -173,6 +179,41 @@ impl<H: PlatformHooks> eframe::App for MobileApp<H> {
 
         let (frame_out, clip_text, install_req) = {
             let state = self.host.runtime.state();
+            if !crate::fonts::cjk_requested() {
+                let cur_id = state.player.current.as_ref().map(|t| t.id);
+                if cur_id != self.cjk_track {
+                    self.cjk_track = cur_id;
+                    if let Some(t) = &state.player.current {
+                        crate::fonts::ensure_cjk_for_text(&ctx, &t.title);
+                        crate::fonts::ensure_cjk_for_text(&ctx, &t.artist);
+                        if let Some(album) = &t.album {
+                            crate::fonts::ensure_cjk_for_text(&ctx, album);
+                        }
+                    }
+                }
+                let lyr_key = (state.lyrics.track, state.lyrics.lines.len());
+                if lyr_key != self.cjk_lyrics {
+                    self.cjk_lyrics = lyr_key;
+                    if let Some(plain) = &state.lyrics.plain {
+                        crate::fonts::ensure_cjk_for_text(&ctx, plain);
+                    }
+                    for line in &state.lyrics.lines {
+                        if crate::fonts::cjk_requested() {
+                            break;
+                        }
+                        crate::fonts::ensure_cjk_for_text(&ctx, &line.text);
+                    }
+                }
+                if !self.cjk_home_checked && !state.home.lanes.is_empty() {
+                    self.cjk_home_checked = true;
+                    for lane in &state.home.lanes {
+                        if crate::fonts::cjk_requested() {
+                            break;
+                        }
+                        crate::fonts::ensure_cjk_for_text(&ctx, &lane.title);
+                    }
+                }
+            }
             if !ev.foreground {
                 self.ui.cancel_gestures(&ctx, &state);
             }

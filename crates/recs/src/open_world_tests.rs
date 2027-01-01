@@ -1053,3 +1053,59 @@ fn pull_path_separates_consecutive_tracks_from_same_ost_release() {
     let narrow = next_ranked(&ctx, &[], &familiar, &Session::default(), 4, &HashSet::new(), false, WaveTurn::default());
     assert_eq!(narrow.picks.len(), 4, "single-album pool must fall back cleanly without dropping picks");
 }
+
+#[test]
+fn open_world_anchor_is_not_double_embedded() {
+    use crate::analysis::DIM;
+    use crate::index::VectorIndex;
+    use crate::model::ModelInput;
+    use crate::session::{Ended, Session};
+    use crate::taste::{Catalog, DAY_MS, HOUR_MS, Play, TasteInput};
+    use crate::test_util::{info, tid};
+    use nikgob_core::model::{EventContext, EventOrigin, EventType};
+
+    // Non-zero raw feature mean (100.0) and small std-dev so double-embedding
+    // pushes the anchor to ~(-200, ...) while single-embedded points sit near 0.
+    let mut infos = Vec::new();
+    let mut idx = VectorIndex::with_weights([1.0; DIM]);
+    let vec_at = |x: f32| {
+        let mut v = [100.0f32; DIM];
+        v[0] = 100.0 + x;
+        v[1] = 100.0 + x * 0.5;
+        v
+    };
+    for i in 0..8u128 {
+        infos.push(info(i, &[i as u32], Some(i)).with_duration(Some(200_000)));
+        idx.insert(tid(i), vec_at(if i < 4 { 0.0 } else { 10.0 }));
+    }
+    let cat = Catalog::new(infos);
+    let now = 20_000 * DAY_MS;
+    let mut events = Vec::new();
+    for i in 0..8u128 {
+        let ts = now - 5 * DAY_MS + (i as i64) * HOUR_MS;
+        events.push(Play::new(tid(i), ts, EventType::Start, Some(0)));
+        events.push(Play::new(tid(i), ts + 200_000, EventType::Complete, Some(200_000)));
+    }
+    let model = UserModel::build(
+        &cat,
+        &TasteInput { events, ..TasteInput::default() },
+        ModelInput { index: &idx, types: None, weights: None, graph: None },
+        now,
+    );
+    // Session approved track 0 at x = 0.0 (embedded near -1, not -200).
+    let mut session = Session::default();
+    session.start(tid(0), now - 200_000, EventContext::Radio, Some(EventOrigin::Manual));
+    session.end_at(tid(0), Ended::Complete, 200_000, Some(200_000), None);
+    let anchor = session.anchor(&model).unwrap();
+    let close_emb = model.embed(&vec_at(0.0));
+    let far_emb = model.embed(&vec_at(10.0));
+    // Anchor must match track 0's embedded vector directly (distance ~0).
+    let d_close: f32 = close_emb.iter().zip(&anchor).map(|(a, b)| (a - b) * (a - b)).sum::<f32>().sqrt();
+    let d_far: f32 = far_emb.iter().zip(&anchor).map(|(a, b)| (a - b) * (a - b)).sum::<f32>().sqrt();
+    assert!(d_close < 1e-4 && d_far > 0.5, "anchor must live in embedded space: d_close={d_close} d_far={d_far}");
+
+    // In open-world ranking, tracks near x = 0.0 (1..4) must outrank distant x = 10.0 (4..8).
+    let picks = by_pull(&model, &session, 3, WaveTurn::default());
+    assert_eq!(picks.len(), 3);
+    assert!(picks.iter().all(|&i| (1..4).contains(&i)), "acoustic continuity should pick nearby tracks first: {picks:?}");
+}

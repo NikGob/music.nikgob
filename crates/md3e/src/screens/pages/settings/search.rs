@@ -128,7 +128,8 @@ fn is_visible(id: SettingId, own_build: bool, state: Option<&ViewState>) -> bool
             (p.scrobble_lastfm || p.lastfm_auth_pending) && !p.lastfm_session_configured
         }
         SettingId::ListenbrainzToken => p.scrobble_listenbrainz,
-        SettingId::MeshNearby => !st.mesh.nearby.is_empty(),
+        // Nearby devices moved to `Route::Devices`; no longer rendered in Settings.
+        SettingId::MeshNearby => false,
         SettingId::ShapeRange => p.cover_shape == CoverShape::Random,
         SettingId::ShapePick => !matches!(p.cover_shape, CoverShape::Original | CoverShape::Random),
         SettingId::HiddenMixes => !p.home_hidden_mixes.is_empty(),
@@ -794,7 +795,8 @@ mod tests {
         assert!(on.iter().any(|h| h.id == SettingId::LastfmKey));
         assert!(on.iter().any(|h| h.id == SettingId::LastfmSecret));
         assert!(is_visible(SettingId::ListenbrainzToken, false, Some(&st)));
-        assert!(is_visible(SettingId::MeshNearby, false, Some(&st)));
+        // Nearby devices moved to `Route::Devices`, so `MeshNearby` is never a Settings search hit.
+        assert!(!is_visible(SettingId::MeshNearby, false, Some(&st)));
         assert!(is_visible(SettingId::ShapeRange, false, Some(&st)));
         assert!(!is_visible(SettingId::ShapePick, false, Some(&st)));
 

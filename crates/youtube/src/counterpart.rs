@@ -107,11 +107,16 @@ fn text_of(v: Option<&Value>) -> Option<String> {
 
 /// "3:27", "1:02:03" → ms.
 fn duration_ms(s: &str) -> Option<u64> {
-    let mut secs = 0u64;
-    for part in s.trim().split(':') {
-        secs = secs * 60 + part.trim().parse::<u64>().ok()?;
+    let parts: Vec<&str> = s.trim().split(':').collect();
+    if !(2..=3).contains(&parts.len()) {
+        return None;
     }
-    Some(secs * 1000)
+    let mut secs = 0u64;
+    for part in parts {
+        let v = part.trim().parse::<u64>().ok()?;
+        secs = secs.checked_mul(60)?.checked_add(v)?;
+    }
+    secs.checked_mul(1000)
 }
 
 fn browse(run: &Value) -> Option<(&str, &str)> {

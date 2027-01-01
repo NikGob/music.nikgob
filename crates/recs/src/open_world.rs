@@ -976,7 +976,7 @@ pub(crate) fn next_with(
 
     let rest_at = |i: usize| if part_on(Part::Rest) { rest_of(m, i, rest) } else { 3 * HOUR_MS };
     let free = |i: usize| fitting_set.contains(&i) && !served.contains(&m.id(i).to_string()) && m.taste.last_played_at(i).is_none_or(|t| now - t >= rest_at(i));
-    let anchor = session.anchor(m).map(|a| m.embed(&a));
+    let anchor = session.anchor(m);
     let scale = m.scale().max(1e-6);
     // The artists kept out of the next pick: the last one, or the last two
     // for a user who seldom plays an artist twice running — the session's

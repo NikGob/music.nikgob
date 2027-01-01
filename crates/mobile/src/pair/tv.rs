@@ -1,15 +1,15 @@
 //! TV code entry and approval.
 
 use egui::Ui;
-use nikgob_core::i18n::{common_in, mesh_in, mobile_in};
+use nikgob_core::i18n::{Locale, common_in, mesh_in, mobile_in};
 use nikgob_md3e::Icon;
-use nikgob_md3e::components::Style;
+use nikgob_md3e::components::{Button, Size, Style};
 use nikgob_md3e::screens::tv_pair_dialog::{
     format_six_digits, pair_entry, pair_feedback, pair_header,
 };
-use nikgob_view::{Command, TvPairStatus, ViewState};
+use nikgob_view::{ApiAccess, Command, TvPairStatus, ViewState};
 
-use super::{SheetView, TvPairSheet, action, back_row, pill, primary, scan};
+use super::{SheetView, TvPairSheet, action, back_row, banner, lan_api_exposed, pill, primary, scan};
 
 impl TvPairSheet {
     pub(super) fn open_tv(&mut self, pending: Option<&str>, out: &mut Vec<Command>) {
@@ -33,6 +33,8 @@ impl TvPairSheet {
         let status = &state.tv_pair.status;
         let working = matches!(status, TvPairStatus::Working);
         let done = matches!(status, TvPairStatus::Done { .. });
+        let needs_lan_api =
+            state.api.configurable && !state.mesh.is_guest() && !lan_api_exposed(&state.api);
         if back_row(ui, loc, "", !working) {
             self.view = SheetView::Main;
             out.push(Command::ClearTvPair);
@@ -56,18 +58,62 @@ impl TvPairSheet {
         }
         pair_feedback(ui, m, status);
         if !working {
+            if !done && needs_lan_api {
+                ui.add_space(12.0);
+                let note = match loc {
+                    Locale::Ru => {
+                        "Для подключения ТВ нужно открыть локальный API для устройств в вашей Wi‑Fi сети."
+                    }
+                    Locale::En => {
+                        "To connect a TV, enable the Local API for devices on your home Wi‑Fi network."
+                    }
+                };
+                banner(ui, Icon::Info, note);
+                let can_enable =
+                    state.api.address.trim().is_empty() || !state.api.enabled;
+                if can_enable {
+                    ui.add_space(12.0);
+                    let enable_label = match loc {
+                        Locale::Ru => "Включить API в домашней сети",
+                        Locale::En => "Enable Local API on Wi‑Fi",
+                    };
+                    if ui
+                        .add(
+                            primary(ui, enable_label)
+                                .id_salt("phone-tv-enable-lan-api"),
+                        )
+                        .clicked()
+                    {
+                        if state.api.access != ApiAccess::Network
+                            && state.api.address.trim().is_empty()
+                        {
+                            out.push(Command::SetApiAccess(ApiAccess::Network));
+                        }
+                        if !state.api.enabled {
+                            out.push(Command::SetApiEnabled(true));
+                        }
+                    }
+                }
+            }
             ui.add_space(16.0);
             let label = if done { m.tv_pair_done } else { m.connect_tv };
-            let clicked = ui
-                .add(
-                    primary(ui, label)
-                        .enabled(ready || done)
-                        .id_salt("phone-tv-submit"),
-                )
-                .clicked();
+            let can_submit = done || (ready && !needs_lan_api);
+            let submit_btn = if !done && needs_lan_api {
+                Button::new(label)
+                    .size(Size::M)
+                    .min_width(ui.available_width())
+                    .style(Style::Tonal)
+                    .enabled(false)
+                    .id_salt("phone-tv-submit")
+            } else {
+                primary(ui, label)
+                    .enabled(can_submit)
+                    .id_salt("phone-tv-submit")
+            };
+            let clicked = ui.add(submit_btn).clicked();
             if done && clicked {
                 self.close(out);
-            } else if ready && (submit || clicked) {
+            } else if ready && !needs_lan_api && (submit || clicked) {
                 let (code, _) = format_six_digits(&self.code);
                 out.push(Command::ApproveTvPair {
                     code,

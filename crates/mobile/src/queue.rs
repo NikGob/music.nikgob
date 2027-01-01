@@ -7,14 +7,14 @@
 use std::collections::HashMap;
 use std::time::Duration;
 
-use egui::{Area, Context, Id, Order, Rect, Sense, Stroke, pos2, vec2};
+use egui::{Area, Context, Id, Order, Pos2, Rect, Sense, Stroke, pos2, vec2};
 use nikgob_md3e::components::paint::{self, Radii};
 use nikgob_md3e::components::{IconButton, Style, TextInputDialog, TextInputResult, anim};
 use nikgob_md3e::tokens::Elevation;
 use nikgob_md3e::{Icon, Theme, TypeRole};
 use nikgob_view::{Command, Route, TrackRow, ViewState};
 
-use nikgob_core::i18n::{Locale, common, common_in, mobile};
+use nikgob_core::i18n::{Locale, common_in, mobile_in};
 
 use crate::gesture::{self, Sprung};
 use crate::rows::{self, Look, ROW_H};
@@ -211,13 +211,19 @@ impl QueueSheet {
     pub fn cancel_drag(&mut self, ctx: &Context) {
         let now = anim::now(ctx);
         let spring = Theme::get(ctx).motion.default_spatial;
-        let was_dragging = self.sheet_drag.take().is_some_and(|d| d.active)
-            || matches!(self.external_drag.take(), Some(ExternalDrag::Moving(_)));
+        let was_sheet = self.sheet_drag.take().is_some_and(|d| d.active);
+        let was_external = matches!(self.external_drag.take(), Some(ExternalDrag::Moving(_)));
         self.reorder = None;
         self.auto_scroll_target = None;
-        if was_dragging {
-            let dst = if self.open {
-                let at = self.height.value(now);
+        if was_sheet || was_external {
+            let at = self.height.value(now);
+            let dst = if was_external {
+                let target = stop_for(at, 0.0);
+                if target <= 0.001 {
+                    self.open = false;
+                }
+                target
+            } else if self.open {
                 if at > (LOW + HIGH) * 0.5 { HIGH } else { LOW }
             } else {
                 0.0
@@ -262,8 +268,9 @@ impl QueueSheet {
     pub fn show(&mut self, ctx: &Context, state: &ViewState, min_top: f32, out: &mut Vec<Command>) -> Option<(TrackRow, Route)> {
         if self.naming {
             let mut open = true;
-            let m = mobile();
-            let c = common();
+            let loc = state.prefs.resolved_locale();
+            let m = mobile_in(loc);
+            let c = common_in(loc);
             let r = TextInputDialog::new("phone-save-queue", m.save_queue_title, m.name_placeholder)
                 .icon(Icon::PlaylistAdd)
                 .buttons(c.save, c.cancel)
@@ -284,6 +291,11 @@ impl QueueSheet {
         self.last_now = now;
         self.last_screen_h = screen_h;
         self.last_spring = theme.motion.default_spatial;
+        if matches!(self.external_drag, Some(ExternalDrag::Moving(_)))
+            && !ctx.input(|i| i.pointer.any_down())
+        {
+            self.cancel_drag(ctx);
+        }
         let ext_moving = match self.external_drag {
             Some(ExternalDrag::Moving(dy)) => {
                 self.height.hold((-dy / screen_h).clamp(0.0, HIGH + 0.04), now);
@@ -330,17 +342,44 @@ impl QueueSheet {
         let shown = (k / LOW).clamp(0.0, 1.0);
         let scrim_id = Id::new("phone-queue-scrim");
         let sheet_id = Id::new("phone-queue");
-        if !self.naming {
-            ctx.move_to_top(egui::LayerId::new(Order::Foreground, scrim_id));
-            ctx.move_to_top(egui::LayerId::new(Order::Foreground, sheet_id));
+        let scrim_layer = egui::LayerId::new(Order::Foreground, scrim_id);
+        let sheet_layer = egui::LayerId::new(Order::Foreground, sheet_id);
+        let interactive = self.open && !self.naming;
+        let covered_by_other = |p: Pos2| {
+            ctx.layer_id_at(p)
+                .is_some_and(|top| top != sheet_layer && top != scrim_layer && top.order >= Order::Foreground)
+        };
+        let press_covered = ctx
+            .input(|i| i.pointer.press_origin())
+            .is_some_and(covered_by_other);
+        let drag_covered = self.sheet_drag.is_some_and(|d| covered_by_other(d.origin));
+        if interactive {
+            ctx.move_to_top(scrim_layer);
+            ctx.move_to_top(sheet_layer);
         }
-        Area::new(scrim_id).order(Order::Foreground).fixed_pos(screen.min).fade_in(false).show(ctx, |ui| {
-            ui.painter().rect_filled(screen, 0.0, egui::Color32::from_black_alpha((0.32 * 255.0 * shown) as u8));
-            if ui.interact(screen, Id::new("phone-queue-scrim-tap"), Sense::click_and_drag()).clicked() {
-                close = true;
-            }
-        });
-        Area::new(sheet_id).order(Order::Foreground).fixed_pos(rect.min).fade_in(false).constrain(false).show(ctx, |ui| {
+        Area::new(scrim_id)
+            .order(Order::Foreground)
+            .fixed_pos(screen.min)
+            .constrain(false)
+            .fade_in(false)
+            .interactable(interactive)
+            .show(ctx, |ui| {
+                ui.allocate_exact_size(screen.size(), Sense::hover());
+                ui.painter().rect_filled(screen, 0.0, egui::Color32::from_black_alpha((0.32 * 255.0 * shown) as u8));
+                if interactive
+                    && ui.interact(screen, Id::new("phone-queue-scrim-tap"), Sense::click_and_drag()).clicked()
+                {
+                    close = true;
+                }
+            });
+        Area::new(sheet_id)
+            .order(Order::Foreground)
+            .fixed_pos(rect.min)
+            .fade_in(false)
+            .constrain(false)
+            .interactable(interactive)
+            .show(ctx, |ui| {
+            ui.allocate_exact_size(rect.size(), Sense::hover());
             let radii = Radii::top(28.0);
             paint::shadow(ui.painter(), rect, radii, Elevation::Level1);
             paint::container(ui.painter(), rect, radii, s.surface_container_low, Stroke::NONE);
@@ -371,9 +410,22 @@ impl QueueSheet {
             if let Some(until) = self.clear_confirm_until {
                 ctx.request_repaint_after(Duration::from_secs_f64((until - now).clamp(0.05, 0.25)));
             }
-            if !ext_moving && pressed && self.reorder.is_none()
+            if !interactive || drag_covered {
+                if self.sheet_drag.take().is_some_and(|d| d.active) {
+                    let at = self.height.value(now);
+                    let dst = if self.open {
+                        if at > (LOW + HIGH) * 0.5 { HIGH } else { LOW }
+                    } else {
+                        0.0
+                    };
+                    self.height.go(dst, theme.motion.default_spatial, now);
+                }
+            } else if !ext_moving
+                && pressed
+                && self.reorder.is_none()
                 && let Some(origin) = press_origin
                 && rect.contains(origin)
+                && !press_covered
             {
                 let in_header = origin.y < head.bottom();
                 let on_head_buttons = in_header
@@ -435,7 +487,11 @@ impl QueueSheet {
                             let vy = if now - d.last_at <= 0.12 && d.vel_y.abs() > pvy.abs() { d.vel_y } else { pvy };
                             let v = -vy / screen.height().max(1.0);
                             let at = self.height.value(now);
-                            self.height.release(at, v, stop_for(at, v), theme.motion.default_spatial, now);
+                            let dst = stop_for(at, v);
+                            self.height.release(at, v, dst, theme.motion.default_spatial, now);
+                            if dst <= 0.001 {
+                                self.open = false;
+                            }
                         }
                     }
                 }
@@ -615,6 +671,9 @@ impl QueueSheet {
             }
             let mut lui = ui.new_child(egui::UiBuilder::new().max_rect(list));
             lui.set_clip_rect(list);
+            if self.reorder.is_some() {
+                nikgob_md3e::set_control_drag(ctx);
+            }
             let lock_list_for_expand = can_expand && self.sheet_drag.is_some();
             let on_handle_col = (pressed || down)
                 && press_origin.is_some_and(|p| p.y >= head.bottom() && p.x >= rect.right() - 56.0);
@@ -939,6 +998,7 @@ impl QueueSheet {
             self.clear_confirm_until = None;
             self.pending_drop = None;
             self.reorder = Some(r);
+            nikgob_md3e::set_control_drag(&ctx);
             // The lift fade springs up from zero on each pick, not from
             // whatever the last drag of this row left behind.
             ctx.data_mut(|d| {
@@ -1546,7 +1606,10 @@ mod tests {
                     // so moving rows never compare against the previous pass's rect.
                     for entry in [10_u64, 20, 30] {
                         if let Some(resp) = ui.ctx().read_response(Id::new(("phone-queue-row", entry))) {
-                            rects.insert(entry, resp.rect);
+                            rects.insert(
+                                entry,
+                                Rect::from_min_max(pos2(SCREEN.left(), resp.rect.top()), pos2(SCREEN.right(), resp.rect.bottom())),
+                            );
                         }
                     }
                 },
@@ -1657,6 +1720,96 @@ mod tests {
         let _ = run_frame(&mut sheet, &state_at_2, &mut t, 0.016, press(tap_10));
         let (_, tap_back_out, _) = run_frame(&mut sheet, &state_at_2, &mut t, 0.016, release(tap_10));
         assert_eq!(tap_back_out, vec![Command::PlayQueueEntry(10)]);
+    }
+
+    #[test]
+    fn swipe_down_dismiss_clears_open_and_stops_swallowing_taps_while_closing() {
+        let ctx = test_ctx();
+        let mut state = ViewState::default();
+        state.queue.current = Some(track_row(0));
+        state.queue.current_entry = Some(10);
+        let mut sheet = QueueSheet::default();
+        sheet.open = true;
+        sheet.height.hold(LOW, 0.0);
+        let mut t = 0.0;
+
+        step(&ctx, &mut sheet, &state, &mut t, Vec::new());
+        step(&ctx, &mut sheet, &state, &mut t, Vec::new());
+        let handle = pos2(196.0, SCREEN.bottom() - SCREEN.height() * LOW + 14.0);
+        step(&ctx, &mut sheet, &state, &mut t, press(handle));
+        step(&ctx, &mut sheet, &state, &mut t, move_to(pos2(196.0, handle.y + 80.0)));
+        step(&ctx, &mut sheet, &state, &mut t, move_to(pos2(196.0, handle.y + 280.0)));
+        step(&ctx, &mut sheet, &state, &mut t, release(pos2(196.0, handle.y + 280.0)));
+        assert!(!sheet.is_open(), "swipe-down dismiss must clear open immediately");
+
+        // While animating out, scrim and sheet areas must be non-interactable.
+        step(&ctx, &mut sheet, &state, &mut t, Vec::new());
+        let scrim_layer = egui::LayerId::new(Order::Foreground, Id::new("phone-queue-scrim"));
+        let sheet_layer = egui::LayerId::new(Order::Foreground, Id::new("phone-queue"));
+        assert_ne!(ctx.layer_id_at(pos2(196.0, 200.0)), Some(scrim_layer));
+        assert_ne!(ctx.layer_id_at(pos2(196.0, 780.0)), Some(sheet_layer));
+    }
+
+    #[test]
+    fn abandoned_external_drag_without_pointer_down_cancels_and_settles() {
+        let ctx = test_ctx();
+        let state = ViewState::default();
+        let mut sheet = QueueSheet::default();
+        let mut t = 0.0;
+        sheet.external_drag_move(-40.0);
+        assert!(sheet.is_open());
+
+        // No pointer down: abandoned external drag cancels and settles closed.
+        step(&ctx, &mut sheet, &state, &mut t, Vec::new());
+        assert!(!sheet.is_open());
+        assert_eq!(sheet.height.target(), 0.0);
+    }
+
+    #[test]
+    fn reorder_handle_hold_and_swipe_never_triggers_row_menu_or_remove() {
+        let ctx = test_ctx();
+        let mut state = ViewState::default();
+        state.queue.current = Some(track_row(0));
+        state.queue.current_entry = Some(100);
+        state.queue.next.push(queue_entry(101, 1));
+        state.queue.next.push(queue_entry(102, 2));
+
+        let mut sheet = QueueSheet::default();
+        sheet.open = true;
+        sheet.height.hold(HIGH, 0.0);
+        let mut t = 0.0;
+        let run = |sheet: &mut QueueSheet, t: &mut f64, events: Vec<egui::Event>| {
+            *t += 0.02;
+            let mut out = Vec::new();
+            let mut opened_menu = None;
+            let mut done = ctx.run_ui(
+                egui::RawInput { screen_rect: Some(SCREEN), time: Some(*t), events, ..Default::default() },
+                |ui| {
+                    nikgob_md3e::update_drag_axis(ui.ctx(), 6.0);
+                    opened_menu = sheet.show(ui.ctx(), &state, 0.0, &mut out);
+                },
+            );
+            done.textures_delta.clear();
+            (opened_menu, out)
+        };
+
+        run(&mut sheet, &mut t, Vec::new());
+        run(&mut sheet, &mut t, Vec::new());
+        let list_top = SCREEN.bottom() - SCREEN.height() * HIGH + HANDLE_H + HEAD_H;
+        let handle = pos2(SCREEN.right() - 28.0, list_top + ROW_H * 1.5);
+        run(&mut sheet, &mut t, move_to(handle));
+        run(&mut sheet, &mut t, press(handle));
+        // Hold past LONG_PRESS on the handle, then swipe left.
+        for _ in 0..25 {
+            let (menu, out) = run(&mut sheet, &mut t, move_to(handle));
+            assert!(menu.is_none(), "holding reorder handle must not open row menu");
+            assert!(out.is_empty());
+        }
+        let swiped = pos2(handle.x - 90.0, handle.y);
+        run(&mut sheet, &mut t, move_to(swiped));
+        let (menu, out) = run(&mut sheet, &mut t, release(swiped));
+        assert!(menu.is_none());
+        assert!(!out.iter().any(|c| matches!(c, Command::RemoveFromQueue(_))), "handle swipe must not remove row: {out:?}");
     }
 }
 

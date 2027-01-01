@@ -479,64 +479,85 @@ impl Player {
         }
         let id = Id::new("phone-mini");
         let body = ui.interact(rect, id, Sense::click_and_drag());
+        let content = rect.shrink2(vec2(8.0, 8.0));
+        let [like, next] = mini_buttons(content);
         // The drag: up opens, sideways changes the song. Ignore touches that
         // began inside the OS bottom gesture bar so slow Home/Recents swipes
         // never partially yank the player sheet open.
         let mut side = None;
-        let mini_owns_drag = self.drag.is_some_and(|d| d.from <= 0.5);
-        if body.drag_started() && self.drag.is_none() && k < 0.5 {
-            let origin = ctx.input(|i| i.pointer.press_origin()).unwrap_or(rect.center());
-            if origin.y < gesture_floor {
-                self.drag = Some(Drag::start(k, origin, false, now));
-            }
-        }
-        if let Some(mut d) = self.drag.filter(|d| d.from <= 0.5 && body.dragged())
-            && let Some(delta) = body.total_drag_delta()
+        let (pressed, down, press_origin, pos, latest, ptr_vel) = ctx.input(|i| {
+            (
+                i.pointer.primary_pressed(),
+                i.pointer.primary_down(),
+                i.pointer.press_origin(),
+                i.pointer.interact_pos(),
+                i.pointer.latest_pos(),
+                i.pointer.velocity(),
+            )
+        });
+        let covered_by_other = |p: Pos2| {
+            ctx.layer_id_at(p)
+                .is_some_and(|top| top != ui.layer_id() && top.order >= ui.layer_id().order)
+        };
+        if pressed
+            && self.drag.is_none()
+            && k < 0.5
+            && let Some(origin) = press_origin
+            && rect.contains(origin)
+            && origin.y < gesture_floor
+            && !like.contains(origin)
+            && !next.contains(origin)
+            && !covered_by_other(origin)
         {
+            self.drag = Some(Drag::start(k, origin, false, now));
+        }
+        let mut mini_drag_ended = false;
+        if let Some(mut d) = self.drag.filter(|d| d.from <= 0.5) {
+            let delta = pos.or(latest).map_or(d.last_delta, |p| p - d.origin);
             d.track(delta, now);
             if d.axis.is_none() && delta.length() > 7.0 {
                 d.axis = Some(if delta.y.abs() > delta.x.abs() { Axis::Up } else { Axis::Side });
             }
             match d.axis {
-                Some(Axis::Up) => self.expand.hold((d.from - delta.y / span.max(1.0)).clamp(0.0, 1.0), now),
+                Some(Axis::Up) => {
+                    nikgob_md3e::set_drag_axis(&ctx, nikgob_md3e::DragAxis::Vertical);
+                    self.expand.hold((d.from - delta.y / span.max(1.0)).clamp(0.0, 1.0), now);
+                    ctx.request_repaint();
+                }
                 Some(Axis::Side) => {
                     nikgob_md3e::set_drag_axis(&ctx, nikgob_md3e::DragAxis::Horizontal);
                     side = Some(delta.x);
+                    ctx.request_repaint();
                 }
                 Some(Axis::Queue) | None => {}
             }
-            self.drag = Some(d);
+            if down {
+                self.drag = Some(d);
+            } else {
+                self.drag = None;
+                mini_drag_ended = d.axis.is_some();
+                let vel = d.release_vel(ptr_vel, now);
+                match d.axis {
+                    Some(Axis::Up) => {
+                        let frac = (d.from - delta.y / span.max(1.0)).clamp(0.0, 1.0);
+                        self.let_go(d.from, frac, -vel.y, span, now, state);
+                    }
+                    Some(Axis::Side) => {
+                        let dx = delta.x;
+                        if dx < -SKIP || vel.x < -gesture::FLING {
+                            self.clear_pending_play();
+                            out.push(Command::Next);
+                        } else if dx > SKIP || vel.x > gesture::FLING {
+                            self.clear_pending_play();
+                            out.push(Command::Previous);
+                        }
+                    }
+                    Some(Axis::Queue) | None => {}
+                }
+            }
         }
         if self.drag.is_some_and(|d| d.from <= 0.5) || body.is_pointer_button_down_on() {
             nikgob_md3e::set_control_drag(&ctx);
-        }
-        let mut mini_drag_ended = false;
-        if body.drag_stopped()
-            && mini_owns_drag
-            && let Some(d) = self.drag.take()
-        {
-            mini_drag_ended = d.axis.is_some();
-            let vel = d.release_vel(ctx.input(|i| i.pointer.velocity()), now);
-            match d.axis {
-                Some(Axis::Up) => self.let_go(d.from, self.expand.value(now), -vel.y, span, now, state),
-                Some(Axis::Side) => {
-                    let dx = ctx.input(|i| i.pointer.total_drag_delta()).map_or(d.last_delta.x, |p| p.x);
-                    if dx < -SKIP || vel.x < -gesture::FLING {
-                        self.clear_pending_play();
-                        out.push(Command::Next);
-                    } else if dx > SKIP || vel.x > gesture::FLING {
-                        self.clear_pending_play();
-                        out.push(Command::Previous);
-                    }
-                }
-                Some(Axis::Queue) | None => {}
-            }
-        } else if mini_owns_drag && !body.dragged() && !ctx.input(|i| i.pointer.any_down()) {
-            // Touch was cancelled by the OS (e.g. Android intercepted a slow
-            // swipe-up into Recents): settle back smoothly instead of freezing.
-            // Never cancel drags that started from the full-screen player (`d.from > 0.5`),
-            // because `mini()` runs before `full()` on the release frame.
-            self.cancel_drag(now, state);
         }
         let tapped = body.clicked() && !mini_drag_ended && self.drag.is_none();
         if fade <= 0.01 {
@@ -552,8 +573,6 @@ impl Player {
         let points = paint::rounded_rect_points(rect, radii);
         ui.painter().add(egui::Shape::mesh(gradient(&points, rect, mini_fill(&s))));
         paint::container(ui.painter(), rect, radii, egui::Color32::TRANSPARENT, Stroke::new(1.0, s.outline.gamma_multiply(0.32)));
-        let content = rect.shrink2(vec2(8.0, 8.0));
-        let [like, next] = mini_buttons(content);
         let p = &state.player;
         let status = self.shown_status(now, state);
         let show_spinner = self.buffering_spinner(&ctx, now, status);
@@ -2555,6 +2574,82 @@ mod tests {
 
         assert!(out.contains(&Command::Previous), "swipe right still emits Previous: {out:?}");
         assert_eq!(player.swiped, 0.0, "extrapolated position > 3s restarts track instead of sliding cover out");
+    }
+
+    #[test]
+    fn fast_single_frame_mini_flicks_open_player_and_skip_track() {
+        let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        nikgob_md3e::typography::install_fonts(&mut fonts);
+        ctx.set_fonts(fonts);
+        nikgob_md3e::icons::install(&ctx);
+        Theme::default().install(&ctx);
+
+        let mut state = ViewState::default();
+        state.player.current = Some(sample_track("Track"));
+        state.player.status = Status::Paused;
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(392.0, 852.0));
+        let mini_rect = Rect::from_min_size(pos2(12.0, 700.0), vec2(368.0, MINI_H));
+        let mut player = Player::default();
+        let mut t = 0.0;
+        let mut out = Vec::new();
+        let mut step = |player: &mut Player, out: &mut Vec<Command>, events: Vec<egui::Event>| {
+            t += 0.016;
+            let mut done = ctx.run_ui(
+                egui::RawInput { screen_rect: Some(screen), time: Some(t), events, ..Default::default() },
+                |ui| {
+                    player.mini(ui, mini_rect, mini_rect.top(), screen.bottom() - 16.0, &state, out);
+                },
+            );
+            done.textures_delta.clear();
+        };
+
+        step(&mut player, &mut out, Vec::new());
+
+        // Fast horizontal flick left without any intermediate dragged frame -> emits Command::Next.
+        let start = pos2(200.0, 732.0);
+        let left = pos2(120.0, 732.0);
+        step(
+            &mut player,
+            &mut out,
+            vec![
+                egui::Event::PointerMoved(start),
+                egui::Event::PointerButton { pos: start, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE },
+            ],
+        );
+        step(
+            &mut player,
+            &mut out,
+            vec![
+                egui::Event::PointerMoved(left),
+                egui::Event::PointerButton { pos: left, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE },
+                egui::Event::PointerGone,
+            ],
+        );
+        assert!(out.contains(&Command::Next), "fast mini flick left must emit Next: {out:?}");
+        assert!(!player.is_open(), "sideways flick must not open full player");
+
+        // Fast vertical flick up without intermediate dragged frame -> opens full player.
+        out.clear();
+        let up = pos2(200.0, 620.0);
+        step(
+            &mut player,
+            &mut out,
+            vec![
+                egui::Event::PointerMoved(start),
+                egui::Event::PointerButton { pos: start, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE },
+            ],
+        );
+        step(
+            &mut player,
+            &mut out,
+            vec![
+                egui::Event::PointerMoved(up),
+                egui::Event::PointerButton { pos: up, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE },
+                egui::Event::PointerGone,
+            ],
+        );
+        assert!(player.is_open(), "fast mini flick up must open full player");
     }
 }
 

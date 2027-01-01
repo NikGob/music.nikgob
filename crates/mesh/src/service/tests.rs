@@ -420,7 +420,7 @@ async fn control_client(
     let conn = dialed.unwrap();
     assert_eq!(connected_remote_addr(&conn), addrs.first().copied());
     let permit = Arc::new(Semaphore::new(1)).acquire_owned().await.unwrap();
-    let worker = tokio::spawn(server.clone().accept_link(node.clone(), incoming, client.key.public(), permit, None));
+    let worker = tokio::spawn(server.clone().accept_link(node.clone(), incoming, client.key.public(), permit, None, None));
     let (mut send, mut recv) = conn.open_bi().await.unwrap();
     write_frame(&mut send, &client.hello(&peer).unwrap()).await.unwrap();
     let reply: Ctl = read_frame(&mut recv).await.unwrap();

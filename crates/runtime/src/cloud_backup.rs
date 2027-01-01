@@ -768,6 +768,10 @@ impl Worker {
         if self.effective_offline() || !self.cloud.is_provider_configured() {
             return;
         }
+        if let Err(e) = nikgob_cloud_backup::validate_hash(&hash) {
+            self.toast_err(format_cloud_error(&e), None);
+            return;
+        }
         let target = match LiveTarget::from_settings(&self.cloud.settings) {
             Ok(t) => t,
             Err(e) => {
@@ -784,12 +788,23 @@ impl Worker {
                 let dest = match t.metadata(&hash, &cancel).await {
                     Ok(meta) => {
                         let rel: PathBuf = meta.rel_path.split('/').collect();
+                        if rel.components().any(|c| {
+                            !matches!(c, std::path::Component::Normal(name)
+                                if !name.is_empty() && !nikgob_import::sanitize::is_reserved_name(&name.to_string_lossy()))
+                        }) {
+                            return Err(CloudError::Invalid("unsafe restore relative path"));
+                        }
                         masters_dir.join(rel)
                     }
-                    Err(_) => masters_dir.join(format!("{hash}.flac")),
+                    Err(CloudError::Missing) => masters_dir.join(format!("{hash}.flac")),
+                    Err(e) => return Err(e),
                 };
                 if let Some(parent) = dest.parent() {
-                    tokio::fs::create_dir_all(parent).await?;
+                    let parent = parent.to_path_buf();
+                    let root = masters_dir.clone();
+                    tokio::task::spawn_blocking(move || nikgob_import::fsutil::create_dir_inside(&parent, &root))
+                        .await
+                        .map_err(|_| CloudError::Protocol("restore directory task cancelled"))??;
                 }
                 t.download(&hash, &dest, &cancel).await?;
                 Ok::<_, CloudError>(dest)
@@ -1538,6 +1553,59 @@ mod tests {
         let saved = Settings::load(&settings_path).unwrap();
         assert!(saved.cloud.enabled);
         assert_eq!(saved.cloud.rclone_remote, "remoteB:masters");
+        rt.shutdown();
+    }
+
+    #[test]
+    fn cloud_backup_restore_rejects_traversal_hash_before_touching_filesystem() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings_path = dir.path().join("settings.toml");
+        let mut settings = Settings::default();
+        settings.cloud.enabled = true;
+        settings.cloud.provider = CloudProvider::Rclone;
+        settings.cloud.rclone_remote = "remoteA:masters".into();
+        settings.save(&settings_path).unwrap();
+
+        let evil_dir = dir.path().join("evil-outside");
+        assert!(!evil_dir.exists());
+
+        let lib = Library::open_in_memory().unwrap();
+        let rt = crate::Runtime::start(
+            crate::RuntimeConfig {
+                library: lib,
+                streams: Vec::new(),
+                library_dir: dir.path().join("Music"),
+                prefs: nikgob_view::Prefs::default(),
+                prefs_path: None,
+                settings_path: Some(settings_path),
+                import: None,
+            },
+            Box::new(crate::NullPlayback),
+            Arc::new(|| {}),
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if rt.state().cloud_backup.enabled {
+                break;
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for cloud config");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        rt.send(nikgob_view::Command::CloudBackupRestore {
+            hash: "../../evil-outside/nested/x".into(),
+        });
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let has_toast = !rt.state().toasts.is_empty();
+            if has_toast {
+                break;
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for error toast");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!evil_dir.exists(), "traversal hash must not create any directory");
         rt.shutdown();
     }
 

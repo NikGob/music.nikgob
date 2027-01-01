@@ -423,15 +423,30 @@ impl PhoneHost {
         );
         nikgob_md3e::Theme::new(nikgob_md3e::ColorScheme::baseline(true), true).install(ctx);
         *self.window.lock().unwrap_or_else(PoisonError::into_inner) = Some(ctx.clone());
+        self.set_backgrounded(false);
+    }
+
+    /// Tells the Mesh service whether the app UI is backgrounded so LAN
+    /// discovery and polling throttle while minimized, not only on detach.
+    pub fn set_backgrounded(&self, backgrounded: bool) {
         if let Some(m) = self.mesh.lock().unwrap_or_else(PoisonError::into_inner).as_ref() {
-            m.set_backgrounded(false);
+            m.set_backgrounded(backgrounded);
         }
     }
 
     /// Releases transient UI, library and thread-local allocations after an
     /// Android memory trim notification.
+    ///
+    /// When `ctx` is `None` (e.g. an OS trim callback while backgrounded and
+    /// `eframe` is not rendering frames), falls back to the stored UI context
+    /// so cover textures and `WebImages` bytes are released immediately.
     pub fn trim_memory(&self, ctx: Option<&egui::Context>) {
-        if let Some(ctx) = ctx {
+        let stored = if ctx.is_none() {
+            self.window.lock().unwrap_or_else(PoisonError::into_inner).clone()
+        } else {
+            None
+        };
+        if let Some(ctx) = ctx.or(stored.as_ref()) {
             nikgob_md3e::covers::trim_to_current(ctx);
             for loader in ctx.loaders().bytes.lock().iter() {
                 loader.forget_all();
@@ -445,10 +460,9 @@ impl PhoneHost {
     /// playback stays alive.
     pub fn detach_ui(&self) {
         let prev_ctx = self.window.lock().unwrap_or_else(PoisonError::into_inner).take();
+        crate::fonts::detach();
         self.trim_memory(prev_ctx.as_ref());
-        if let Some(m) = self.mesh.lock().unwrap_or_else(PoisonError::into_inner).as_ref() {
-            m.set_backgrounded(true);
-        }
+        self.set_backgrounded(true);
     }
 
     /// Updates platform internet connectivity state: stops web-cover HTTP
@@ -615,13 +629,13 @@ fn cover_texture_budget() -> usize {
 fn cover_texture_budget_for_ram(ram_bytes: u64) -> usize {
     const GIB: u64 = 1u64 << 30;
     if ram_bytes >= 7 * GIB {
-        96 << 20
-    } else if ram_bytes >= 5 * GIB {
-        80 << 20
-    } else if ram_bytes >= 3 * GIB {
-        64 << 20
-    } else {
         48 << 20
+    } else if ram_bytes >= 5 * GIB {
+        40 << 20
+    } else if ram_bytes >= 3 * GIB {
+        32 << 20
+    } else {
+        24 << 20
     }
 }
 
@@ -984,10 +998,10 @@ mod tests {
     #[test]
     fn cover_texture_budget_scales_with_device_ram() {
         const GIB: u64 = 1u64 << 30;
-        assert_eq!(cover_texture_budget_for_ram(3 * GIB - 1), 48 << 20);
-        assert_eq!(cover_texture_budget_for_ram(3 * GIB), 64 << 20);
-        assert_eq!(cover_texture_budget_for_ram(5 * GIB), 80 << 20);
-        assert_eq!(cover_texture_budget_for_ram(7 * GIB), 96 << 20);
+        assert_eq!(cover_texture_budget_for_ram(3 * GIB - 1), 24 << 20);
+        assert_eq!(cover_texture_budget_for_ram(3 * GIB), 32 << 20);
+        assert_eq!(cover_texture_budget_for_ram(5 * GIB), 40 << 20);
+        assert_eq!(cover_texture_budget_for_ram(7 * GIB), 48 << 20);
     }
 
     #[test]

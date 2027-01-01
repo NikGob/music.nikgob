@@ -242,7 +242,7 @@ impl Subsonic {
             artist,
             track_title: Some(s.title.clone()),
             album: s.album.clone().or_else(|| album.map(str::to_owned)),
-            duration_ms: s.duration.map(|d| d * 1000),
+            duration_ms: s.duration.and_then(|d| d.checked_mul(1000)),
             isrc: isrc_of(&s.isrc),
             scope: OfferScope::Track,
             format: Some(format_of(s)),
@@ -624,7 +624,11 @@ impl Source for Subsonic {
             let h: Handle = serde_json::from_str(&offer.handle).map_err(|e| SourceError::Parse(e.to_string()))?;
             let files: Vec<(String, String)> = match (h.song, h.album) {
                 (Some(id), _) => {
-                    let name = h.file.unwrap_or_else(|| format!("{}.flac", safe_name(offer.track_title.as_deref().unwrap_or(&offer.title))));
+                    let name = h
+                        .file
+                        .as_deref()
+                        .map(|f| crate::http::safe_handle_file(f, "flac"))
+                        .unwrap_or_else(|| format!("{}.flac", safe_name(offer.track_title.as_deref().unwrap_or(&offer.title))));
                     vec![(id, name)]
                 }
                 (None, Some(id)) => {
@@ -648,7 +652,8 @@ impl Source for Subsonic {
                 async move {
                     let base = before.load(Ordering::Relaxed);
                     let step: Progress = Arc::new(move |done, _| progress(base + done, None));
-                    let path = self.file(&id, &dest.join(&name), &step).await?;
+                    let target = crate::http::safe_child_path(dest, &name)?;
+                    let path = self.file(&id, &target, &step).await?;
                     before.fetch_add(std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0), Ordering::Relaxed);
                     Ok(path)
                 }

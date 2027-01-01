@@ -235,12 +235,12 @@ impl Scene {
     pub const ALL: [Self; 4] = [Self::Track, Self::Lyrics, Self::Home, Self::Album];
 
     /// Its name on the group of buttons under the stage.
-    pub fn label(self) -> &'static str {
+    pub fn label_in(self, loc: i18n::Locale) -> &'static str {
         match self {
-            Self::Track => i18n::pages().scene_track,
-            Self::Lyrics => i18n::pages().scene_lyrics,
-            Self::Home => i18n::nav().home,
-            Self::Album => i18n::pages().scene_album,
+            Self::Track => i18n::pages_in(loc).scene_track,
+            Self::Lyrics => i18n::pages_in(loc).scene_lyrics,
+            Self::Home => i18n::nav_in(loc).home,
+            Self::Album => i18n::pages_in(loc).scene_album,
         }
     }
 }
@@ -565,8 +565,8 @@ pub enum SampleLang {
 
 impl SampleLang {
     /// Russian for a song titled (or sung by someone named) in Cyrillic,
-    /// English for any other script.
-    pub fn of(t: &TrackRow) -> Self {
+    /// English for any other script. Use the interface language without letters.
+    pub fn of(t: &TrackRow, fallback: Self) -> Self {
         let (mut cyr, mut other) = (0usize, 0usize);
         for c in t.title.chars().chain(t.artist.chars()).filter(|c| c.is_alphabetic()) {
             if ('\u{0400}'..='\u{04FF}').contains(&c) {
@@ -575,7 +575,7 @@ impl SampleLang {
                 other += 1;
             }
         }
-        if cyr > 0 && cyr >= other { Self::Ru } else if other > 0 { Self::En } else { Self::Ru }
+        if cyr > 0 && cyr >= other { Self::Ru } else if other > 0 { Self::En } else { fallback }
     }
 
     fn texts(self) -> &'static [&'static str; 8] {
@@ -768,6 +768,12 @@ pub(crate) fn light_state(state: &ViewState, prefs: &Prefs, scene: Scene, script
         Scene::Track | Scene::Lyrics => {}
     }
     let playing = v.player.current.as_ref().map(|t| t.id);
+    // Choose the sample before inserting the placeholder track.
+    let fallback = match v.prefs.resolved_locale() {
+        i18n::Locale::Ru => SampleLang::Ru,
+        i18n::Locale::En => SampleLang::En,
+    };
+    let lang = v.player.current.as_ref().map_or(fallback, |t| SampleLang::of(t, fallback));
     if v.player.current.is_none() {
         v.player.current = Some(placeholder(track));
         v.player.duration = Some(Duration::from_secs(195));
@@ -777,7 +783,6 @@ pub(crate) fn light_state(state: &ViewState, prefs: &Prefs, scene: Scene, script
     }
     // The text is the playing song's (not one left from the song before).
     let own_song = playing.is_some() && v.lyrics.track.is_none_or(|t| Some(t) == playing);
-    let lang = v.player.current.as_ref().map_or_else(SampleLang::default, SampleLang::of);
     let words = script != Script::LineTimes;
     let needs_break = matches!(script, Script::Interlude | Script::Countdown);
     let timed = (own_song && !v.lyrics.lines.is_empty()).then(|| break_in(&v.lyrics.lines));
@@ -1753,6 +1758,23 @@ mod tests {
         assert_eq!(sample_lyrics(SampleLang::Ru, true)[0].text, "Где-то рядом");
     }
 
+    #[test]
+    fn sample_uses_the_settings_language_without_a_track_or_letters() {
+        let track = TrackId::new();
+        let mut song = placeholder(TrackId::new());
+        song.title = "123".into();
+        song.artist = "…".into();
+        for (language, lang) in [(i18n::LangPref::En, SampleLang::En), (i18n::LangPref::Ru, SampleLang::Ru)] {
+            let mut state = ViewState::default();
+            let prefs = Prefs { language, ..Prefs::default() };
+            for current in [None, Some(song.clone())] {
+                state.player.current = current;
+                let s = light_state(&state, &prefs, Scene::Lyrics, Script::None, track);
+                assert_eq!(s.state.lyrics.lines[0].text, sample_lyrics(lang, true)[0].text);
+            }
+        }
+    }
+
     /// The stage sings the song's own text when it has one, a plain text on
     /// made-up times, and only otherwise the built-in one in the song's
     /// script.
@@ -1770,7 +1792,7 @@ mod tests {
         assert_eq!(s.state.lyrics.lines[0].text, "Somewhere close to me");
         assert_eq!(s.own, Some(SAMPLE_LOOP));
         song.title = "Где-то".into();
-        assert_eq!(SampleLang::of(&song), SampleLang::Ru);
+        assert_eq!(SampleLang::of(&song, SampleLang::En), SampleLang::Ru);
         // A plain text: its lines on the built-in times.
         state.lyrics.track = state.player.current.as_ref().map(|t| t.id);
         state.lyrics.plain = Some("[Verse]\nFirst line here\n\nSecond one".into());

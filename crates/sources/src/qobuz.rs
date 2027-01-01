@@ -227,7 +227,7 @@ fn track_offer(t: &Track) -> Offer {
         artist,
         track_title: Some(title),
         album: t.album.as_ref().map(|a| a.title.clone()),
-        duration_ms: t.duration.map(|d| d * 1000),
+        duration_ms: t.duration.and_then(|d| d.checked_mul(1000)),
         isrc: t.isrc.clone(),
         scope: OfferScope::Track,
         format: Some(format(t.maximum_bit_depth, t.maximum_sampling_rate)),
@@ -420,6 +420,9 @@ impl Source for Qobuz {
                 let (before, progress) = (before.clone(), progress.clone());
                 async move {
                     let url = self.link(&id).await?;
+                    let bases = self.instances.urls();
+                    let allowed: Vec<&str> = bases.iter().map(String::as_str).collect();
+                    crate::http::check_remote_url(&url, &allowed)?;
                     let base = before.load(Ordering::Relaxed);
                     let step: Progress = Arc::new(move |done, _| progress(base + done, None));
                     let path = download(&self.http, &url, &dest.join(format!("{name}.flac")), &step).await?;

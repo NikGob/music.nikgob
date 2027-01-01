@@ -8,7 +8,7 @@
 //! long list loaded as it scrolls.
 
 use egui::{Context, Id, Rect, Sense, Stroke, Ui, UiBuilder, pos2, vec2};
-use nikgob_core::i18n::{Locale, common, locale, mobile, mobile_in};
+use nikgob_core::i18n::{Locale, common_in, mobile_in, nav_in};
 use nikgob_md3e::components::paint::{self, Radii};
 use nikgob_md3e::components::{BottomSheet, Button, ConnectedGroup, FilterChip, IconButton, Size, Style, TextInputDialog, TextInputResult, anim};
 use nikgob_md3e::{Icon, Theme, TypeRole};
@@ -133,6 +133,12 @@ impl Library {
         false
     }
 
+    /// Closes every open library overlay (used when navigating away from Library).
+    pub fn close_all_overlays(&mut self) {
+        self.naming = false;
+        self.sorting = false;
+    }
+
     #[cfg(test)]
     pub(crate) fn open_sort(&mut self) {
         self.sorting = true;
@@ -152,9 +158,10 @@ impl Library {
         let rect = frame.rect;
         // Title header when search is in the bottom bar; otherwise the search
         // bar stands cleanly at the top above the filter chips.
+        let loc = state.prefs.resolved_locale();
         let chips_top = if !state.prefs.mobile_search_in_bar {
             let bar = parts::search_rect(rect, frame.top);
-            if parts::search_bar(ui, bar, Id::new("phone-lib-search")) {
+            if parts::search_bar(ui, bar, Id::new("phone-lib-search"), loc) {
                 page.search = true;
             }
             if let Some(r) = parts::header_shortcuts(ui, rect.right() - 16.0, bar.center().y, "phone-lib-top") {
@@ -165,7 +172,7 @@ impl Library {
             let head = Rect::from_min_size(pos2(rect.left(), rect.top() + frame.top), vec2(rect.width(), 52.0));
             let style = TypeRole::TitleLarge.emphasized();
             let max_w = (head.width() - 32.0 - parts::HEADER_SHORTCUTS_W - 8.0).max(48.0);
-            text::paint_line(ui, pos2(head.left() + 16.0, head.center().y - style.line_height * 0.5), nikgob_core::i18n::nav().library, style, s.on_surface, max_w);
+            text::paint_line(ui, pos2(head.left() + 16.0, head.center().y - style.line_height * 0.5), nav_in(loc).library, style, s.on_surface, max_w);
             if let Some(r) = parts::header_shortcuts(ui, head.right() - 16.0, head.center().y, "phone-lib-top") {
                 page.nav = Some(r);
             }
@@ -195,10 +202,10 @@ impl Library {
             match self.chip {
                 None => self.overview(ui, state, &mut page),
                 Some(LibraryTab::Playlists) => self.playlists(ui, state, &mut page),
-                Some(LibraryTab::Albums) => self.albums(ui, &lib.releases, allow_web_prefetch(state), &mut page),
+                Some(LibraryTab::Albums) => self.albums(ui, &lib.releases, allow_web_prefetch(state), loc, &mut page),
                 Some(LibraryTab::Artists) => self.artists(ui, state, &mut page),
                 Some(LibraryTab::Tracks) => self.tracks(ui, state, &here, out, &mut page),
-                Some(_) => parts::nothing(ui),
+                Some(_) => parts::nothing(ui, loc),
             }
             ui.add_space(24.0 + frame.bottom_pad);
         });
@@ -209,20 +216,22 @@ impl Library {
     /// The sort or a new playlist on the left, grid or list on the right.
     fn tools(&mut self, ui: &mut Ui, row: Rect, state: &ViewState) {
         let lib = &state.library;
+        let loc = state.prefs.resolved_locale();
+        let m = mobile_in(loc);
         let mut left = ui.new_child(UiBuilder::new().max_rect(row).layout(egui::Layout::left_to_right(egui::Align::Center)).id_salt("lib-tools"));
         match self.chip {
             Some(LibraryTab::Albums) => {
-                if left.add(Button::new(release_sort_label_in(locale(), lib.release_sort)).icon(Icon::Sort).style(Style::Tonal).size(Size::S).id_salt("lib-sort")).clicked() {
+                if left.add(Button::new(release_sort_label_in(loc, lib.release_sort)).icon(Icon::Sort).style(Style::Tonal).size(Size::S).id_salt("lib-sort")).clicked() {
                     self.sorting = true;
                 }
             }
             Some(LibraryTab::Tracks) => {
-                if left.add(Button::new(track_sort_label_in(locale(), lib.track_sort)).icon(Icon::Sort).style(Style::Tonal).size(Size::S).id_salt("lib-sort")).clicked() {
+                if left.add(Button::new(track_sort_label_in(loc, lib.track_sort)).icon(Icon::Sort).style(Style::Tonal).size(Size::S).id_salt("lib-sort")).clicked() {
                     self.sorting = true;
                 }
             }
             Some(LibraryTab::Playlists) => {
-                if left.add(Button::new(mobile().new_playlist).icon(Icon::Add).style(Style::Tonal).size(Size::S).id_salt("lib-new-playlist")).clicked() {
+                if left.add(Button::new(m.new_playlist).icon(Icon::Add).style(Style::Tonal).size(Size::S).id_salt("lib-new-playlist")).clicked() {
                     self.name.clear();
                     self.naming = true;
                 }
@@ -234,7 +243,6 @@ impl Library {
             let w = 2.0 * 40.0 + 2.0 + 8.0;
             let r = Rect::from_min_max(pos2(row.right() - w, row.top()), row.max);
             let mut rui = ui.new_child(UiBuilder::new().max_rect(r).layout(egui::Layout::right_to_left(egui::Align::Center)).id_salt("lib-layouts"));
-            let m = mobile();
             let picked = ConnectedGroup::new("lib-layout", &[m.layout_grid, m.layout_list]).icons(&[Icon::GridView, Icon::ViewList]).size(Size::S).show(&mut rui, usize::from(self.list));
             if let Some(i) = picked {
                 self.list = i == 1;
@@ -243,6 +251,7 @@ impl Library {
     }
 
     fn chips(&mut self, ui: &mut Ui, rect: Rect, state: &ViewState, out: &mut Vec<Command>) {
+        let loc = state.prefs.resolved_locale();
         let mut cui = ui.new_child(egui::UiBuilder::new().max_rect(rect).id_salt("lib-chips"));
         cui.set_clip_rect(rect.intersect(ui.clip_rect()));
         nikgob_md3e::horizontal_scroll(&cui, "lib-chips-scroll")
@@ -254,7 +263,7 @@ impl Library {
                         self.chip = None;
                     }
                     for tab in CHIP_TABS {
-                        let label = chip_label_in(locale(), tab);
+                        let label = chip_label_in(loc, tab);
                         let on = self.chip == Some(tab);
                         if ui.add(FilterChip::new(label, on).id_salt(("lib-chip", tab as u8))).clicked() {
                             self.chip = if on { None } else { Some(tab) };
@@ -267,7 +276,7 @@ impl Library {
                     let dl_only = state.prefs.library_only_downloaded;
                     if ui
                         .add(
-                            FilterChip::new(mobile().downloaded_only_chip, dl_only)
+                            FilterChip::new(mobile_in(loc).downloaded_only_chip, dl_only)
                                 .icon(Icon::DownloadDone)
                                 .id_salt("lib-chip-downloaded"),
                         )
@@ -282,10 +291,12 @@ impl Library {
     }
 
     fn overview(&mut self, ui: &mut Ui, state: &ViewState, page: &mut PageOut) {
+        let loc = state.prefs.resolved_locale();
+        let m = mobile_in(loc);
         let allow_web = allow_web_prefetch(state);
         let pls = visible_playlists(state);
         if !pls.is_empty() {
-            parts::section_head(ui, mobile().chip_playlists);
+            parts::section_head(ui, m.chip_playlists);
             parts::grid2_prefetch(
                 ui,
                 "lib-ov-pl",
@@ -293,7 +304,7 @@ impl Library {
                 |ctx, i, sz| prefetch_playlist_thumb(ctx, pls[i], sz, allow_web),
                 |ui, i, r| {
                     let p = pls[i];
-                    if parts::playlist_grid_card(ui, r, Id::new(("lib-ov-pl-card", p.id)), p, &text::tracks(u64::from(p.track_count))).clicked() {
+                    if parts::playlist_grid_card(ui, r, Id::new(("lib-ov-pl-card", p.id)), p, &text::tracks_in(loc, u64::from(p.track_count))).clicked() {
                         page.nav = Some(Route::Playlist(p.id));
                     }
                 },
@@ -301,17 +312,17 @@ impl Library {
         }
         let albums = if state.library.releases.is_empty() { &state.library.recently_added } else { &state.library.releases };
         if !albums.is_empty() {
-            parts::section_head(ui, mobile().chip_albums);
+            parts::section_head(ui, m.chip_albums);
             self.album_cards(ui, albums, allow_web, page, false);
         } else if pls.is_empty() {
-            parts::nothing(ui);
+            parts::nothing(ui, loc);
         }
     }
 
-    fn playlist_items(ui: &mut Ui, pls: &[&PlaylistCard], allow_web: bool, page: &mut PageOut) {
+    fn playlist_items(ui: &mut Ui, pls: &[&PlaylistCard], allow_web: bool, loc: Locale, page: &mut PageOut) {
         let area = rows::list(ui, "lib-pl-list", pls.len(), rows::ROW_H, |ui, i, _r| {
             let p = pls[i];
-            if parts::playlist_media_row(ui, Id::new(("lib-pl", p.id)), p, &text::tracks(u64::from(p.track_count))).clicked() {
+            if parts::playlist_media_row(ui, Id::new(("lib-pl", p.id)), p, &text::tracks_in(loc, u64::from(p.track_count))).clicked() {
                 page.nav = Some(Route::Playlist(p.id));
             }
         });
@@ -330,14 +341,15 @@ impl Library {
     }
 
     fn playlists(&mut self, ui: &mut Ui, state: &ViewState, page: &mut PageOut) {
+        let loc = state.prefs.resolved_locale();
         let allow_web = allow_web_prefetch(state);
         let pls = visible_playlists(state);
         if pls.is_empty() {
-            parts::nothing(ui);
+            parts::nothing(ui, loc);
             return;
         }
         if self.list {
-            Self::playlist_items(ui, &pls, allow_web, page);
+            Self::playlist_items(ui, &pls, allow_web, loc, page);
             return;
         }
         parts::grid2_prefetch(
@@ -347,16 +359,16 @@ impl Library {
             |ctx, i, sz| prefetch_playlist_thumb(ctx, pls[i], sz, allow_web),
             |ui, i, r| {
                 let p = pls[i];
-                if parts::playlist_grid_card(ui, r, Id::new(("lib-pl-card", p.id)), p, &text::tracks(u64::from(p.track_count))).clicked() {
+                if parts::playlist_grid_card(ui, r, Id::new(("lib-pl-card", p.id)), p, &text::tracks_in(loc, u64::from(p.track_count))).clicked() {
                     page.nav = Some(Route::Playlist(p.id));
                 }
             },
         );
     }
 
-    fn albums(&mut self, ui: &mut Ui, releases: &[nikgob_view::ReleaseCard], allow_web: bool, page: &mut PageOut) {
+    fn albums(&mut self, ui: &mut Ui, releases: &[nikgob_view::ReleaseCard], allow_web: bool, loc: Locale, page: &mut PageOut) {
         if releases.is_empty() {
-            parts::nothing(ui);
+            parts::nothing(ui, loc);
         } else {
             self.album_cards(ui, releases, allow_web, page, self.list);
         }
@@ -404,13 +416,14 @@ impl Library {
     }
 
     fn artists(&mut self, ui: &mut Ui, state: &ViewState, page: &mut PageOut) {
+        let loc = state.prefs.resolved_locale();
         let allow_web = allow_web_prefetch(state);
         let artists = &state.library.artists;
         if artists.is_empty() {
-            parts::nothing(ui);
+            parts::nothing(ui, loc);
             return;
         }
-        let sub = |a: &nikgob_view::ArtistCard| if a.track_count > 0 { text::tracks(u64::from(a.track_count)) } else { String::new() };
+        let sub = |a: &nikgob_view::ArtistCard| if a.track_count > 0 { text::tracks_in(loc, u64::from(a.track_count)) } else { String::new() };
         if self.list {
             let area = rows::list(ui, "lib-ar-list", artists.len(), rows::ROW_H, |ui, i, _r| {
                 let a = &artists[i];
@@ -452,7 +465,7 @@ impl Library {
         let lib = &state.library;
         let n = lib.track_count;
         if n == 0 {
-            parts::nothing(ui);
+            parts::nothing(ui, state.prefs.resolved_locale());
             return;
         }
         let top = ui.cursor().top();
@@ -507,10 +520,11 @@ impl Library {
 
     /// The sort sheet and the new playlist's name.
     fn sheets(&mut self, ctx: &Context, state: &ViewState, out: &mut Vec<Command>) {
+        let loc = state.prefs.resolved_locale();
         if self.naming {
             let mut open = true;
-            let m = mobile();
-            let c = common();
+            let m = mobile_in(loc);
+            let c = common_in(loc);
             let r = TextInputDialog::new("lib-new-playlist", m.new_playlist, m.name_placeholder)
                 .icon(Icon::PlaylistAdd)
                 .buttons(m.create, c.cancel)
@@ -524,7 +538,6 @@ impl Library {
             }
         }
         let tracks = self.chip == Some(LibraryTab::Tracks);
-        let loc = locale();
         let options: Vec<(&str, bool, Command)> = if tracks {
             TRACK_SORTS
                 .into_iter()

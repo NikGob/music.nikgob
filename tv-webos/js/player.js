@@ -265,7 +265,8 @@
       this.webos = isWebOS() && makeAudio === defaultMakeAudio;
       this.allowPreload = !this.webos;
       this.triedWebAudio = false;
-      this.triedFailover = false;
+      this.failedHosts = new Set();
+      this.selectGen = 0;
       this.status = 'stopped';
       this.order = this.tracks = [];
       this.index = -1;
@@ -412,22 +413,23 @@
       if (!next || this.spare || !this.allowPreload) return;
       const audio = this.makeAudio();
       audio.preload = 'auto';
+      this.spareBase = this.api.base;
       audio.src = this.api.audio(next.id);
       this.spare = audio;
     }
 
-    select(index, useWebAudio = false) {
+    select(index, useWebAudio = false, failedHosts = new Set()) {
       if (!this.tracks[index] || this.closed) return;
-      if (!useWebAudio) {
-        this.triedWebAudio = false;
-        this.triedFailover = false;
-      }
+      ++this.selectGen;
+      this.failedHosts = failedHosts;
+      this.triedWebAudio = useWebAudio;
       const reuse = !useWebAudio && this.spare && index === this.index + 1 && !this.spare.error;
       const audio = useWebAudio ? new WebAudioElement() : (reuse ? this.spare : this.makeAudio());
       if (this.audio) release(this.audio);
       if (this.spare && !reuse) release(this.spare);
       this.spare = null;
       this.audio = audio;
+      this.audioBase = reuse ? this.spareBase : this.api.base;
       this.applyVolume();
       this.index = index;
       const update = status => {
@@ -446,32 +448,28 @@
       this.play();
     }
 
-    failed(audio) {
-      if (audio !== this.audio || this.status === 'error') return;
-      // 1. Try automatic decentralized failover to another live host in the Mesh ring (e.g. Phone -> Pi/PC).
-      if (this.onFailover && !this.triedFailover && !this.closed) {
-        this.triedFailover = true;
-        const idx = this.index;
+    async failed(audio) {
+      if (this.closed || audio !== this.audio || this.status === 'error') return;
+      if (this.onFailover && !this.triedWebAudio) {
+        // A media error and a rejected play() can report the same failure.
+        const failedHosts = this.failedHosts;
+        if (failedHosts.has(this.audioBase)) return;
+        failedHosts.add(this.audioBase);
         const gen = this.generation;
-        Promise.resolve(this.onFailover()).then(switched => {
-          if (this.closed || gen !== this.generation) return;
-          if (switched) {
-            this.select(idx);
-          } else if (this.webos && !this.triedWebAudio && getAudioContext()) {
-            this.triedWebAudio = true;
-            this.select(idx, true);
-          } else {
-            this.status = 'error';
-            this.error({ code: 'streamError' });
-            this.change();
-          }
-        });
-        return;
+        const sel = this.selectGen;
+        const current = () => !this.closed && gen === this.generation && sel === this.selectGen &&
+          audio === this.audio && failedHosts === this.failedHosts;
+        let switched = false;
+        try { switched = await this.onFailover(failedHosts, current); } catch (_) {}
+        if (!current()) return;
+        if (switched && !failedHosts.has(this.api.base)) {
+          this.select(this.index, false, failedHosts);
+          return;
+        }
       }
-      // 2. Fallback to WebAudio if talking to an older host without ?compat=wav.
-      if (this.webos && !this.triedWebAudio && getAudioContext()) {
-        this.triedWebAudio = true;
-        this.select(this.index, true);
+      // Try WebAudio once for an older host without ?compat=wav.
+      if (this.webos && !(audio instanceof WebAudioElement) && getAudioContext()) {
+        this.select(this.index, true, this.failedHosts);
         return;
       }
       this.status = 'error';
@@ -544,6 +542,8 @@
 
     drop() {
       ++this.generation;
+      ++this.selectGen;
+      this.failedHosts.clear();
       if (this.audio) release(this.audio);
       if (this.spare) release(this.spare);
       this.audio = this.spare = this.more = this.loading = this.restart = null;

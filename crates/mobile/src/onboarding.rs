@@ -72,6 +72,9 @@ pub struct Onboarding {
     spotify_expanded: bool,
     /// Timestamp (seconds) when Redirect URI / pairing code was copied, for inline feedback.
     copied_at: Option<(CopyKind, f64)>,
+    /// Tracks whether the user applied `StartPath::Local` during this wizard session
+    /// so backing out to `Step::Choose` and tapping Skip restores streaming defaults.
+    applied_local: bool,
     /// Screenshot override: forces onboarding visible even when `state.prefs.first_run` is false.
     shot_forced: bool,
 }
@@ -90,8 +93,7 @@ impl Onboarding {
             return true;
         }
         if !state.prefs.first_run {
-            self.closing = false;
-            self.started = false;
+            *self = Self::default();
             return false;
         }
         !self.closing
@@ -107,13 +109,17 @@ impl Onboarding {
         match self.step {
             Step::Choose => false,
             Step::Setup => {
+                self.path = None;
                 self.go(Step::Choose, -1.0, now);
                 true
             }
             Step::Finish => {
                 let prev = match self.path {
                     Some(StartPath::Stream | StartPath::Mesh) => Step::Setup,
-                    Some(StartPath::Local) | None => Step::Choose,
+                    Some(StartPath::Local) | None => {
+                        self.path = None;
+                        Step::Choose
+                    }
                 };
                 self.go(prev, -1.0, now);
                 true
@@ -182,8 +188,31 @@ impl Onboarding {
             }
         } else {
             out.push(Command::SetPref(PrefPatch::NamePrompt(false)));
-            if self.path.is_none() && state.prefs.library_only_downloaded {
-                out.push(Command::SetPref(PrefPatch::LibraryOnlyDownloaded(false)));
+            if self.path.is_none() {
+                if self.applied_local {
+                    // Build the diff against the Local-applied fields so streaming
+                    // is restored even if the Local edit is still in flight.
+                    let mut before = state.prefs.clone();
+                    before.spotify_enabled = false;
+                    before.youtube_enabled = false;
+                    before.deezer_enabled = false;
+                    before.soundcloud_enabled = false;
+                    before.library_only_downloaded = true;
+                    before.mixes_downloaded_only = true;
+                    let mut after = before.clone();
+                    after.spotify_enabled = true;
+                    after.youtube_enabled = true;
+                    after.deezer_enabled = true;
+                    after.soundcloud_enabled = true;
+                    after.library_only_downloaded = false;
+                    after.mixes_downloaded_only = false;
+                    out.push(Command::SetPref(PrefPatch::Edit {
+                        before: Box::new(before),
+                        after: Box::new(after),
+                    }));
+                } else if state.prefs.library_only_downloaded {
+                    out.push(Command::SetPref(PrefPatch::LibraryOnlyDownloaded(false)));
+                }
             }
         }
         out.push(Command::MeshClearPairing);
@@ -192,7 +221,8 @@ impl Onboarding {
         self.shot_forced = false;
     }
 
-    fn apply_path(&self, path: StartPath, prefs: &Prefs, out: &mut Vec<Command>) {
+    fn apply_path(&mut self, path: StartPath, prefs: &Prefs, out: &mut Vec<Command>) {
+        self.applied_local = path == StartPath::Local;
         match path {
             StartPath::Stream => {
                 push_prefs(prefs, out, |n| {
@@ -691,15 +721,30 @@ impl Onboarding {
                         Locale::En => "2. Add this Redirect URI in your app settings:",
                     };
                     ui.label(TypeRole::BodySmall.style().rich_para(step2, s.on_surface_variant));
+                    ui.add(
+                        egui::Label::new(
+                            TypeRole::BodyMedium
+                                .emphasized()
+                                .rich_para(SPOTIFY_REDIRECT_URI, s.on_surface),
+                        )
+                        .wrap(),
+                    );
                     let copied = pair::recent_copy(ui.ctx(), self.copied_at) == Some(CopyKind::RedirectUri);
                     let copy_lbl = match (loc, copied) {
-                        (Locale::Ru, true) => "Скопировано: 127.0.0.1:8989/login",
-                        (Locale::Ru, false) => "Копировать http://127.0.0.1:8989/login",
-                        (Locale::En, true) => "Copied: 127.0.0.1:8989/login",
-                        (Locale::En, false) => "Copy http://127.0.0.1:8989/login",
+                        (Locale::Ru, true) => "Redirect URI скопирован",
+                        (Locale::Ru, false) => "Скопировать Redirect URI",
+                        (Locale::En, true) => "Redirect URI copied",
+                        (Locale::En, false) => "Copy Redirect URI",
                     };
+                    let copy_icon = if copied { Icon::Check } else { Icon::ContentCopy };
                     if ui
-                        .add(Button::new(copy_lbl).icon(Icon::ContentCopy).style(Style::Outlined).size(Size::S).id_salt("onb-sp-copy-uri"))
+                        .add(
+                            Button::new(copy_lbl)
+                                .icon(copy_icon)
+                                .style(Style::Outlined)
+                                .size(Size::S)
+                                .id_salt("onb-sp-copy-uri"),
+                        )
                         .clicked()
                     {
                         page.copy_text = Some(SPOTIFY_REDIRECT_URI.to_owned());
@@ -1025,8 +1070,24 @@ fn quick_service_card(ui: &mut Ui, state: &ViewState, service: Service, out: &mu
 
     let right_x = card.right() - 16.0;
     let action_w = if busy {
-        parts::put(ui, Rect::from_center_size(pos2(right_x - 16.0, card.center().y), vec2(28.0, 28.0)), LoadingIndicator::new().size(28.0));
-        44.0
+        let cancel_btn = Button::new(common_in(loc).cancel)
+            .style(Style::Text)
+            .size(Size::S)
+            .id_salt(("onb-svc-cancel", key));
+        let btn_w = cancel_btn.natural_width(ui).ceil().min(120.0);
+        let btn_rect = Rect::from_center_size(
+            pos2(right_x - btn_w * 0.5, card.center().y),
+            vec2(btn_w, Size::S.height()),
+        );
+        if parts::put(ui, btn_rect, cancel_btn).clicked() {
+            out.push(Command::StreamLogout(service));
+        }
+        parts::put(
+            ui,
+            Rect::from_center_size(pos2(btn_rect.left() - 14.0, card.center().y), vec2(20.0, 20.0)),
+            LoadingIndicator::new().size(20.0),
+        );
+        btn_w + 32.0
     } else if let Account::LoggedIn { name, .. } = &acc.account {
         let g = text::line(ui, format!("✓ {name}"), TypeRole::LabelLarge.emphasized(), s.primary, 130.0);
         let w = g.size().x;
@@ -1149,7 +1210,7 @@ mod tests {
 
     #[test]
     fn streaming_path_enables_streams_and_clears_downloaded_only_filters() {
-        let onb = Onboarding::default();
+        let mut onb = Onboarding::default();
         let start = Prefs::first_start();
         assert!(start.library_only_downloaded, "first_start starts downloaded-only before onboarding chooses");
         let mut out = Vec::new();
@@ -1332,5 +1393,172 @@ mod tests {
         let mut out = Vec::new();
         onb.finish(true, &state, &mut out);
         assert!(out.contains(&Command::MeshClearPairing));
+    }
+
+    #[test]
+    fn run_setup_again_resets_onboarding_back_to_choose_step() {
+        let mut onb = Onboarding::default();
+        let mut state = ViewState::default();
+        state.prefs = Prefs::first_start();
+        onb.path = Some(StartPath::Stream);
+        onb.go(Step::Finish, 1.0, 0.5);
+        let mut out = Vec::new();
+        onb.finish(true, &state, &mut out);
+        assert!(!onb.is_active(&state));
+
+        // Runtime applies FirstRun(false); is_active must clear stale wizard state.
+        state.prefs.first_run = false;
+        assert!(!onb.is_active(&state));
+        assert_eq!(onb.step, Step::Choose);
+        assert_eq!(onb.path, None);
+        assert!(!onb.applied_local);
+
+        // User taps "Run setup again" (FirstRun(true)); wizard opens cleanly at Step::Choose.
+        state.prefs.first_run = true;
+        assert!(onb.is_active(&state));
+        assert_eq!(onb.step, Step::Choose);
+        assert_eq!(onb.path, None);
+    }
+
+    #[test]
+    fn back_from_local_and_skip_restores_streaming_flags() {
+        let mut onb = Onboarding::default();
+        let mut state = ViewState::default();
+        state.prefs = Prefs::first_start();
+        let mut out = Vec::new();
+
+        onb.path = Some(StartPath::Local);
+        onb.apply_path(StartPath::Local, &state.prefs, &mut out);
+        for cmd in out.drain(..) {
+            if let Command::SetPref(patch) = cmd {
+                patch.apply(&mut state.prefs);
+            }
+        }
+        onb.go(Step::Finish, 1.0, 1.0);
+        assert!(!state.prefs.spotify_enabled && !state.prefs.youtube_enabled);
+        assert!(state.prefs.library_only_downloaded && state.prefs.mixes_downloaded_only);
+
+        // Going back to Choose clears path while remembering Local had been applied.
+        assert!(onb.handle_back(2.0));
+        assert_eq!(onb.step, Step::Choose);
+        assert_eq!(onb.path, None);
+        assert!(onb.applied_local);
+
+        // Skipping from Choose restores streaming flags and clears downloaded-only filters.
+        onb.finish(false, &state, &mut out);
+        for cmd in &out {
+            if let Command::SetPref(patch) = cmd {
+                patch.apply(&mut state.prefs);
+            }
+        }
+        assert!(
+            state.prefs.spotify_enabled
+                && state.prefs.youtube_enabled
+                && state.prefs.deezer_enabled
+                && state.prefs.soundcloud_enabled,
+            "Skip after backing out of Local must restore streaming services"
+        );
+        assert!(!state.prefs.library_only_downloaded);
+        assert!(!state.prefs.mixes_downloaded_only);
+    }
+
+    #[test]
+    fn busy_quick_service_cards_offer_cancel_for_youtube_and_soundcloud() {
+        use nikgob_view::AccountView;
+
+        let ctx = test_ctx();
+        let mut onb = Onboarding::default();
+        let mut state = ViewState::default();
+        state.prefs = Prefs::first_start();
+        state.prefs.language = LangPref::En;
+        state.accounts = [Service::Spotify, Service::Youtube, Service::Soundcloud]
+            .into_iter()
+            .map(|service| AccountView {
+                service,
+                registered: true,
+                enabled: true,
+                account: if service == Service::Spotify {
+                    Account::LoggedOut
+                } else {
+                    Account::LoggingIn(None)
+                },
+                usable: false,
+                busy: service != Service::Spotify,
+                error: None,
+                audio: false,
+                audio_refused_until_hm: None,
+                paused_until: None,
+                paused_until_hm: None,
+                suggestions: None,
+                suggestions_note: None,
+                soloist: None,
+            })
+            .collect();
+        onb.shot_jump("stream", 0.0);
+
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(360.0, 1200.0));
+        let mut t = 1.0;
+        let mut run = |events: Vec<egui::Event>| {
+            t += 0.05;
+            let mut out = Vec::new();
+            let mut done = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(t),
+                    events,
+                    ..Default::default()
+                },
+                |root| {
+                    egui::CentralPanel::default().frame(egui::Frame::NONE).show(root, |ui| {
+                        onb.show(ui, screen, SafeInsets::default(), &state, &mut out);
+                    });
+                },
+            );
+            done.textures_delta.clear();
+            (out, done.shapes)
+        };
+
+        let (_, shapes) = run(Vec::new());
+        // Verify Spotify Redirect URI renders cleanly without overflowing 360 dp.
+        assert!(shapes.iter().any(|s| match &s.shape {
+            egui::Shape::Text(txt) => txt.galley.text() == SPOTIFY_REDIRECT_URI,
+            _ => false,
+        }));
+        for shape in &shapes {
+            if let egui::Shape::Text(txt) = &shape.shape {
+                let right = txt.pos.x + txt.galley.rect.right();
+                assert!(right <= 360.5, "overflow at 360dp: {:?}", txt.galley.text());
+            }
+        }
+
+        for service in [Service::Youtube, Service::Soundcloud] {
+            let (_, shapes) = run(Vec::new());
+            let card_rect = ctx
+                .read_response(Id::new(("onb-svc", service.as_str())))
+                .unwrap_or_else(|| panic!("missing service card for {service:?}"))
+                .rect;
+            let cancel_label = common_in(Locale::En).cancel;
+            let pos = shapes
+                .iter()
+                .rev()
+                .find_map(|s| match &s.shape {
+                    egui::Shape::Text(txt) if txt.galley.text() == cancel_label => {
+                        let r = txt.galley.rect.translate(txt.pos.to_vec2());
+                        card_rect.contains(r.center()).then_some(r.center())
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("missing cancel button for {service:?}"));
+            let click = |pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            run(vec![egui::Event::PointerMoved(pos)]);
+            run(vec![click(true)]);
+            let (cmds, _) = run(vec![click(false)]);
+            assert_eq!(cmds, vec![Command::StreamLogout(service)]);
+        }
     }
 }

@@ -14,7 +14,9 @@ use nikgob_md3e::screens::{HandoffPeer, handoff_dismiss, phone};
 use nikgob_md3e::{Elevation, Icon, Theme, TypeRole};
 use nikgob_view::{Command, MeshKind, RemoteHow, Status, ViewState};
 
-use nikgob_core::i18n::{Locale, locale, mobile, mobile_in, screens};
+#[cfg(test)]
+use nikgob_core::i18n::locale;
+use nikgob_core::i18n::{Locale, mobile_in, screens};
 
 use crate::text;
 
@@ -143,7 +145,8 @@ impl OutputSheet {
 
     /// Draws the sheet; «Карта сети» asked: true.
     pub fn show(&mut self, ctx: &Context, state: &ViewState, out: &mut Vec<Command>) -> bool {
-        let places = places_in(state, locale());
+        let loc = state.prefs.resolved_locale();
+        let places = places_in(state, loc);
         let screen = ctx.content_rect();
         let extra = if state.mesh.nodes.is_empty() { 16.0 } else { 64.0 };
         let h = (36.0 + places.len() as f32 * ROW_H + extra + 16.0).min(screen.height() * 0.8);
@@ -169,7 +172,7 @@ impl OutputSheet {
                     ui.add_space(8.0);
                     if ui
                         .add(
-                            nikgob_md3e::components::Button::new(mobile().network_map)
+                            nikgob_md3e::components::Button::new(mobile_in(loc).network_map)
                                 .icon(Icon::SpeakerGroup)
                                 .style(nikgob_md3e::components::Style::Text)
                                 .id_salt("phone-output-map"),

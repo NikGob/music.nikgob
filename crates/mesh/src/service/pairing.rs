@@ -503,18 +503,13 @@ pub(super) fn hand_over(paths: &MeshPaths, text: &str, wait: Duration) -> Result
 
 /// `nikgobd pair [--replace] <ticket>` with the instance running.
 pub(crate) fn hand_over_replacing(paths: &MeshPaths, text: &str, replace: bool, wait: Duration) -> Result<String, String> {
-    ticket_of(text).map_err(|e| e.text_in(locale()))?;
-    let payload = if replace {
-        format!("pair-replace\n{}\n", text.trim())
-    } else {
-        text.trim().to_owned()
-    };
+    let payload = pair_request_payload(text, replace, false)?;
     hand_over_payload(paths, &payload, wait)
 }
 
 pub(crate) fn hand_over_merging(paths: &MeshPaths, text: &str, wait: Duration) -> Result<String, String> {
-    ticket_of(text).map_err(|e| e.text_in(locale()))?;
-    hand_over_payload(paths, &format!("pair-merge\n{}\n", text.trim()), wait)
+    let payload = pair_request_payload(text, false, true)?;
+    hand_over_payload(paths, &payload, wait)
 }
 
 /// `nikgobd leave` with the instance running.
@@ -524,9 +519,24 @@ pub(crate) fn hand_over_leave(paths: &MeshPaths, wait: Duration) -> Result<Strin
 
 /// `nikgobd admit <nkj1> [owner|guest]` with the instance running.
 pub(crate) fn hand_over_admit(paths: &MeshPaths, text: &str, scope: MeshScope, wait: Duration) -> Result<String, String> {
-    join_ticket_of(text).map_err(|e| e.text_in(locale()))?;
-    let payload = format!("admit\n{}\n{}\n", scope.key(), text.trim());
+    let payload = admit_request_payload(text, scope)?;
     hand_over_payload(paths, &payload, wait)
+}
+
+fn pair_request_payload(text: &str, replace: bool, merge: bool) -> Result<String, String> {
+    let ticket = ticket_of(text).map_err(|e| e.text_in(locale()))?.encode();
+    Ok(if merge {
+        format!("pair-merge\n{ticket}\n")
+    } else if replace {
+        format!("pair-replace\n{ticket}\n")
+    } else {
+        ticket
+    })
+}
+
+fn admit_request_payload(text: &str, scope: MeshScope) -> Result<String, String> {
+    let ticket = join_ticket_of(text).map_err(|e| e.text_in(locale()))?.encode();
+    Ok(format!("admit\n{}\n{ticket}\n", scope.key()))
 }
 
 impl Shared {
@@ -842,5 +852,63 @@ impl Shared {
         self.replica.poke.notify_one();
         self.notify();
         Ok((t.holder.to_string(), holder_name))
+    }
+}
+
+#[cfg(test)]
+mod payload_tests {
+    use super::*;
+
+    #[test]
+    fn multiline_tickets_canonicalize_to_single_line_daemon_requests() {
+        let holder = SecretKey::from_bytes(&[11; 32]).public();
+        let expires_ms = now_ms() + 600_000;
+        let addr: SocketAddr = "192.168.1.42:47220".parse().unwrap();
+
+        let t = Ticket {
+            holder,
+            invite: [1; 8],
+            secret: [2; 16],
+            expires_ms,
+            addrs: vec![addr],
+        };
+        let encoded = t.encode();
+        let multiline = format!("{}\n{}", &encoded[..24], &encoded[24..]);
+        let payload = pair_request_payload(&multiline, true, false).unwrap();
+        assert_eq!(
+            parse_daemon_request(&payload),
+            Some(DaemonRequest::Pair { ticket: encoded.clone(), replace: true, merge: false })
+        );
+        let merge_payload = pair_request_payload(&multiline, false, true).unwrap();
+        assert_eq!(
+            parse_daemon_request(&merge_payload),
+            Some(DaemonRequest::Pair { ticket: encoded.clone(), replace: false, merge: true })
+        );
+        let plain_payload = pair_request_payload(&multiline, false, false).unwrap();
+        assert_eq!(
+            parse_daemon_request(&plain_payload),
+            Some(DaemonRequest::Pair { ticket: encoded, replace: false, merge: false })
+        );
+
+        let jt = JoinTicket {
+            node_id: holder,
+            code: "123456".to_owned(),
+            expires_ms,
+            addrs: vec![addr],
+            name: Some("Pi".to_owned()),
+        };
+        let j_encoded = jt.encode();
+        let j_multiline = format!("{}\n{}", &j_encoded[..24], &j_encoded[24..]);
+        let admit_payload = admit_request_payload(&j_multiline, MeshScope::Guest).unwrap();
+        assert_eq!(
+            parse_daemon_request(&admit_payload),
+            Some(DaemonRequest::Admit { ticket: j_encoded.clone(), scope: MeshScope::Guest })
+        );
+        let j_url = format!("https://music.nikgob.com/pair#{j_encoded}");
+        let admit_url_payload = admit_request_payload(&j_url, MeshScope::Owner).unwrap();
+        assert_eq!(
+            parse_daemon_request(&admit_url_payload),
+            Some(DaemonRequest::Admit { ticket: j_encoded, scope: MeshScope::Owner })
+        );
     }
 }

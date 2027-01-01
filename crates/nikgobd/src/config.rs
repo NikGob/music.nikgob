@@ -86,6 +86,16 @@ impl Config {
         let mut prefix = Vec::new();
         if !self.log.contains("netwatch") {
             prefix.push("netwatch::netmon::windows=error");
+            prefix.push("netwatch::interfaces::windows=error");
+        }
+        if !self.log.contains("noq_proto") {
+            prefix.push("noq_proto::connection=error");
+        }
+        if !self.log.contains("symphonia_bundle_mp3") {
+            prefix.push("symphonia_bundle_mp3::layer3=error");
+        }
+        if !self.log.contains("symphonia_metadata") {
+            prefix.push("symphonia_metadata::id3v2=error");
         }
         if !self.log.contains("iroh::socket::transports") && !self.log.contains("iroh=") {
             prefix.push("iroh=warn");
@@ -376,14 +386,23 @@ mod tests {
     #[test]
     fn log_filters_silence_netwatch_windows_warnings_unless_overridden() {
         let cfg = Config::default();
-        assert_eq!(cfg.log_filters(), "netwatch::netmon::windows=error,iroh=warn,tracing::span=warn,info");
+        assert_eq!(
+            cfg.log_filters(),
+            "netwatch::netmon::windows=error,netwatch::interfaces::windows=error,noq_proto::connection=error,symphonia_bundle_mp3::layer3=error,symphonia_metadata::id3v2=error,iroh=warn,tracing::span=warn,info"
+        );
         let custom = Config { log: "debug,netwatch::netmon::windows=warn".into(), ..Config::default() };
-        assert_eq!(custom.log_filters(), "iroh=warn,tracing::span=warn,debug,netwatch::netmon::windows=warn");
+        assert_eq!(
+            custom.log_filters(),
+            "noq_proto::connection=error,symphonia_bundle_mp3::layer3=error,symphonia_metadata::id3v2=error,iroh=warn,tracing::span=warn,debug,netwatch::netmon::windows=warn"
+        );
         let all = Config {
-            log: "debug,netwatch::netmon::windows=warn,iroh=debug,tracing::span=debug".into(),
+            log: "debug,netwatch::netmon::windows=warn,noq_proto=warn,symphonia_bundle_mp3=warn,symphonia_metadata=warn,iroh=debug,tracing::span=debug".into(),
             ..Config::default()
         };
-        assert_eq!(all.log_filters(), "debug,netwatch::netmon::windows=warn,iroh=debug,tracing::span=debug");
+        assert_eq!(
+            all.log_filters(),
+            "debug,netwatch::netmon::windows=warn,noq_proto=warn,symphonia_bundle_mp3=warn,symphonia_metadata=warn,iroh=debug,tracing::span=debug"
+        );
     }
 
     #[test]

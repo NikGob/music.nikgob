@@ -150,13 +150,18 @@ pub use types::{
 pub struct PcmDecoder {
     inner: decode::SymphoniaSource,
     scratch: Vec<f32>,
+    downmix: Vec<f32>,
 }
 
 impl PcmDecoder {
     /// Opens an audio file (Opus, FLAC, MP3, AAC/M4A, Vorbis, WAV, AIFF, ...).
     pub fn open(path: &std::path::Path) -> Result<Self, DecodeError> {
         let inner = decode::open_file(path)?;
-        Ok(Self { inner, scratch: Vec::with_capacity(8192) })
+        Ok(Self {
+            inner,
+            scratch: Vec::with_capacity(8192),
+            downmix: Vec::new(),
+        })
     }
 
     pub fn sample_rate(&self) -> u32 {
@@ -181,7 +186,7 @@ impl PcmDecoder {
     }
 
     /// Reads the next chunk of decoded frames as interleaved 16-bit little-endian
-    /// PCM (mono or stereo, downmixing >2 channels to stereo), appending bytes to
+    /// PCM (mono or stereo, ITU-downmixing >2 channels to stereo), appending bytes to
     /// `out`. Returns `Ok(true)` if any bytes were produced, `Ok(false)` at EOF.
     pub fn read_i16_le(&mut self, out: &mut Vec<u8>) -> Result<bool, DecodeError> {
         let src_ch = self.source_channels().max(1);
@@ -190,24 +195,23 @@ impl PcmDecoder {
             self.scratch.clear();
             match decode::FrameSource::read(&mut self.inner, &mut self.scratch)? {
                 decode::ReadStatus::Data => {
-                    if self.scratch.is_empty() {
+                    let frames = self.scratch.len() / src_ch;
+                    if frames == 0 {
                         continue;
                     }
-                    let frames = self.scratch.len() / src_ch;
+                    let aligned = &self.scratch[..frames * src_ch];
                     out.reserve(frames * dst_ch * 2);
                     if src_ch == dst_ch {
-                        for &s in &self.scratch {
+                        for &s in aligned {
                             let v = (s.clamp(-1.0, 1.0) * 32767.0).round() as i16;
                             out.extend_from_slice(&v.to_le_bytes());
                         }
                     } else {
-                        for f in self.scratch.chunks_exact(src_ch) {
-                            let l = (f[0].clamp(-1.0, 1.0) * 32767.0).round() as i16;
-                            let r = (f.get(1).copied().unwrap_or(f[0]).clamp(-1.0, 1.0) * 32767.0).round() as i16;
-                            out.extend_from_slice(&l.to_le_bytes());
-                            if dst_ch == 2 {
-                                out.extend_from_slice(&r.to_le_bytes());
-                            }
+                        self.downmix.clear();
+                        channels::convert(aligned, src_ch, dst_ch, &mut self.downmix);
+                        for &s in &self.downmix {
+                            let v = (s.clamp(-1.0, 1.0) * 32767.0).round() as i16;
+                            out.extend_from_slice(&v.to_le_bytes());
                         }
                     }
                     return Ok(true);
@@ -216,5 +220,42 @@ impl PcmDecoder {
                 decode::ReadStatus::Eof => return Ok(false),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod pcm_decoder_tests {
+    use super::PcmDecoder;
+
+    #[test]
+    fn read_i16_le_downmixes_surround_center_channel_to_stereo() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("surround_5_1.wav");
+        let spec = hound::WavSpec {
+            channels: 6,
+            sample_rate: 48_000,
+            bits_per_sample: 32,
+            sample_format: hound::SampleFormat::Float,
+        };
+        let mut w = hound::WavWriter::create(&path, spec).unwrap();
+        for _ in 0..256 {
+            // L, R, C, LFE, Ls, Rs: signal strictly in Center channel.
+            for s in [0.0f32, 0.0, 0.8, 0.0, 0.0, 0.0] {
+                w.write_sample(s).unwrap();
+            }
+        }
+        w.finalize().unwrap();
+
+        let mut dec = PcmDecoder::open(&path).unwrap();
+        assert_eq!(dec.source_channels(), 6);
+        assert_eq!(dec.channels(), 2);
+        let mut pcm = Vec::new();
+        while dec.read_i16_le(&mut pcm).unwrap() {}
+        assert_eq!(pcm.len(), 256 * 2 * 2);
+
+        let first_l = i16::from_le_bytes([pcm[0], pcm[1]]);
+        let first_r = i16::from_le_bytes([pcm[2], pcm[3]]);
+        assert!(first_l > 5_000, "center channel dropped from L: {first_l}");
+        assert_eq!(first_l, first_r, "center downmix must be balanced L/R");
     }
 }

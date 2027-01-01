@@ -7,7 +7,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use axum::extract::{Request, State};
 use axum::http::{HeaderMap, Method, header};
@@ -214,11 +214,17 @@ pub const LOOKUPS_PER_S: f64 = 0.5;
 /// …and at once.
 pub const LOOKUP_BURST: f64 = 5.0;
 
+/// Idle entries older than this are pruned from rate-limit / usage maps.
+const MAP_IDLE_TTL: Duration = Duration::from_secs(300);
+/// Default upper bound on distinct keys tracked by a [`Limiter`].
+const LIMITER_MAX_ENTRIES: usize = 256;
+
 /// A token bucket per token.
 pub struct Limiter {
     buckets: Mutex<HashMap<String, (f64, Instant)>>,
     rate: f64,
     burst: f64,
+    max_entries: usize,
 }
 
 impl Default for Limiter {
@@ -230,13 +236,26 @@ impl Default for Limiter {
 impl Limiter {
     /// `rate` requests a second on average, `burst` at once.
     pub fn new(rate: f64, burst: f64) -> Self {
-        Self { buckets: Mutex::default(), rate, burst }
+        Self { buckets: Mutex::default(), rate, burst, max_entries: LIMITER_MAX_ENTRIES }
+    }
+
+    /// Drops buckets that have been idle longer than [`MAP_IDLE_TTL`].
+    pub fn prune_idle(&self, now: Instant) {
+        let mut b = self.buckets.lock();
+        b.retain(|_, (_, at)| now.saturating_duration_since(*at) < MAP_IDLE_TTL);
     }
 
     /// Whether the token `id` may make a request at `now`.
     pub fn allow(&self, id: &str, now: Instant) -> bool {
         let mut b = self.buckets.lock();
-        // Only kept tokens get here: the map stays as small as their list.
+        if !b.contains_key(id) && b.len() >= 64 {
+            b.retain(|_, (_, at)| now.saturating_duration_since(*at) < MAP_IDLE_TTL);
+            if b.len() >= self.max_entries
+                && let Some(oldest) = b.iter().min_by_key(|(_, (_, at))| *at).map(|(k, _)| k.clone())
+            {
+                b.remove(&oldest);
+            }
+        }
         let (level, at) = b.entry(id.to_owned()).or_insert((self.burst, now));
         let refill = now.saturating_duration_since(*at).as_secs_f64() * self.rate;
         *level = (*level + refill).min(self.burst);
@@ -257,10 +276,19 @@ pub struct Uses {
 }
 
 impl Uses {
+    /// Drops usage timestamps that have been idle longer than [`MAP_IDLE_TTL`].
+    pub fn prune_idle(&self, now: Instant) {
+        let mut m = self.last.lock();
+        m.retain(|_, at| now.saturating_duration_since(*at) < MAP_IDLE_TTL);
+    }
+
     /// Whether a use of `id` at `now` is to be reported (once a second at
     /// most).
     pub fn note(&self, id: &str, now: Instant) -> bool {
         let mut m = self.last.lock();
+        if !m.contains_key(id) && m.len() >= 64 {
+            m.retain(|_, at| now.saturating_duration_since(*at) < MAP_IDLE_TTL);
+        }
         match m.get(id) {
             Some(at) if now.saturating_duration_since(*at).as_millis() < 1000 => false,
             _ => {

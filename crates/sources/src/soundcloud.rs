@@ -258,7 +258,9 @@ impl Source for SoundcloudOriginals {
             let h: Handle = serde_json::from_str(&offer.handle).map_err(|e| SourceError::Parse(e.to_string()))?;
             // The link is short-lived: asked again right before.
             let link = self.sc.link(h.track).await.map_err(source_error)?;
-            let path = download(&self.http, &link, &dest.join(format!("{}.{}", h.stem, h.ext)), &progress).await?;
+            let name = format!("{}.{}", safe_name(&h.stem), crate::http::safe_ext(&h.ext, "flac"));
+            let target = crate::http::safe_child_path(dest, &name)?;
+            let path = download(&self.http, &link, &target, &progress).await?;
             Ok(Fetched::Files(vec![named_by_bytes(&path).await?]))
         })
     }

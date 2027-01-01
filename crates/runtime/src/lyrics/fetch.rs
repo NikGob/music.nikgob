@@ -287,7 +287,11 @@ fn keep_pause(
         }
         let _ = lib.cache_drop(&strike_key(source));
         if let Some(e) = error {
-            log::warn!("lyrics ({}): {e}; not asked for {} min", source.key(), pause.as_secs() / 60);
+            if verdict == nikgob_metadata::Verdict::NeedsKey {
+                log::info!("lyrics ({}): {e}; not asked for {} min", source.key(), pause.as_secs() / 60);
+            } else {
+                log::warn!("lyrics ({}): {e}; not asked for {} min", source.key(), pause.as_secs() / 60);
+            }
         }
     } else if pauses.paused_for(source.key(), std::time::Instant::now()).is_none() {
         let strikes = strike_key(source);
@@ -593,7 +597,7 @@ mod pause_tests {
                 keep_pause(&meta.lyrics_pauses, &lib, LyricsSource::LrcRed, Verdict::Refused, None);
             }
             keep_pause(&meta.lyrics_pauses, &lib, LyricsSource::Lrclib, Verdict::Refused, None);
-            meta.lyricsplus.hold_host("lyricsplus.atomix.one", Duration::from_secs(300));
+            meta.lyricsplus.hold_host("lyricsplus.prjktla.my.id", Duration::from_secs(300));
             keep_mirrors(&meta.lyricsplus, &lib);
             lib.cache_put(&pause_key(LyricsSource::Genius), 1, "2").unwrap();
         }

@@ -259,7 +259,8 @@ impl Tank {
         let mean_g2 = line_gain.iter().map(|g| g * g).sum::<f32>() / 8.0;
         let norm = 2.0 * (1.0 - mean_g2).sqrt();
 
-        let corner = (20_000.0 * (1.0 - damping) * (1.0 - damping)).clamp(500.0, fs * 0.45);
+        let hi = (fs * 0.45).max(1.0);
+        let corner = (20_000.0 * (1.0 - damping) * (1.0 - damping)).clamp(500.0_f32.min(hi), hi);
         let one_pole = |hz: f32| 1.0 - (-std::f32::consts::TAU * hz / fs).exp();
         Self {
             wet: p.wet.clamp(0.0, 2.0) * norm,

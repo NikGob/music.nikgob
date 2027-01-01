@@ -89,18 +89,59 @@ describe('isPrivateOrUnsafeIp', () => {
 	});
 
 	it('flags loopback, unique local and multicast ipv6 ranges', () => {
-		for (const ip of ['::', '::1', '0:0:0:0:0:0:0:1', 'fc00::1', 'fd12::1', 'fe80::1', 'ff02::1']) {
+		for (const ip of ['::', '::1', '0:0:0:0:0:0:0:0', '0:0:0:0:0:0:0:1', 'fc00::1', 'fd12::1', 'fe80::1', 'febf::1', 'fec0::1', 'feff::1', 'ff00::1', 'ff02::1']) {
+			assert.equal(isPrivateOrUnsafeIp(ip), true, ip);
+		}
+	});
+
+	it('flags ipv6 special-purpose, transition, and uncollapsed v4-mapped bypass vectors', () => {
+		for (const ip of [
+			// Uncollapsed & hex IPv4-mapped private addresses
+			'::ffff:7f00:1',
+			'::ffff:a9fe:a9fe',
+			'0:0:0:0:0:ffff:127.0.0.1',
+			'0:0:0:0:0:ffff:7f00:1',
+			'0:0:0:0:0:ffff:0a00:0001',
+			// IPv4-compatible (::/96)
+			'::7f00:1',
+			'::127.0.0.1',
+			'::8.8.8.8',
+			'0:0:0:0:0:0:7f00:1',
+			// IPv4-translated (::ffff:0:0:0/96)
+			'::ffff:0:127.0.0.1',
+			// Discard-Only (100::/64)
+			'100::1',
+			'0100:0:0:0:ffff::1',
+			// NAT64 (64:ff9b::/96 and 64:ff9b:1::/48)
+			'64:ff9b::127.0.0.1',
+			'64:ff9b::7f00:1',
+			'64:ff9b::8.8.8.8',
+			'64:ff9b:1::1',
+			// 6to4 (2002::/16)
+			'2002:7f00:0001::1',
+			'2002:c0a8:0101::1',
+			'2002:0808:0808::1',
+			// Teredo (2001:0::/32)
+			'2001:0000:4136:e378:8000:63bf:3fff:fdd2',
+			'2001::1',
+			// Zone identifiers
+			'fe80::1%eth0',
+			'2001:4860:4860::8888%eth0'
+		]) {
 			assert.equal(isPrivateOrUnsafeIp(ip), true, ip);
 		}
 	});
 
 	it('allows public ipv6 addresses', () => {
-		assert.equal(isPrivateOrUnsafeIp('2001:4860:4860::8888'), false);
+		for (const ip of ['2001:4860:4860::8888', '2606:4700:4700::1111', '100:1::1']) {
+			assert.equal(isPrivateOrUnsafeIp(ip), false, ip);
+		}
 	});
 
 	it('unwraps ipv4 mapped ipv6 addresses', () => {
 		assert.equal(isPrivateOrUnsafeIp('::ffff:127.0.0.1'), true);
 		assert.equal(isPrivateOrUnsafeIp('::ffff:8.8.8.8'), false);
+		assert.equal(isPrivateOrUnsafeIp('0:0:0:0:0:ffff:0808:0808'), false);
 		assert.equal(isPrivateOrUnsafeIp('::ffff:0a00:0001'), true);
 	});
 
@@ -111,8 +152,20 @@ describe('isPrivateOrUnsafeIp', () => {
 });
 
 describe('isPrivateOrUnsafeHost', () => {
-	it('flags local hostnames', () => {
-		for (const host of ['', 'localhost', 'foo.local', 'x.internal', 'a.localhost']) {
+	it('flags local hostnames including trailing-dot FQDNs', () => {
+		for (const host of [
+			'',
+			'localhost',
+			'localhost.',
+			'localhost..',
+			'foo.local',
+			'foo.local.',
+			'x.internal',
+			'metadata.google.internal.',
+			'a.localhost',
+			'a.localhost.',
+			'127.0.0.1.'
+		]) {
 			assert.equal(isPrivateOrUnsafeHost(host), true, host);
 		}
 	});

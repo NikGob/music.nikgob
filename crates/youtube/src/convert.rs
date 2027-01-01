@@ -21,14 +21,17 @@ pub(crate) fn rid(id: &str) -> RemoteId {
 /// The largest image; Google-hosted square covers (`…=w60-h60-l90-rj`) are
 /// asked at [`COVER_PX`] instead of the small listing size.
 pub(crate) fn best_image(thumbs: &[Thumbnail]) -> Option<String> {
-    let t = thumbs.iter().max_by_key(|t| t.width * t.height)?;
+    let t = thumbs.iter().max_by_key(|t| u64::from(t.width) * u64::from(t.height))?;
     Some(upscale(&t.url, t.width, t.height))
 }
 
 /// [`best_image`] of the square images only: an artist page's header is
 /// mostly a wide banner, which is no photo of the artist.
 fn square_image(thumbs: &[Thumbnail]) -> Option<String> {
-    let t = thumbs.iter().filter(|t| t.width > 0 && t.width == t.height).max_by_key(|t| t.width * t.height)?;
+    let t = thumbs
+        .iter()
+        .filter(|t| t.width > 0 && t.width == t.height)
+        .max_by_key(|t| u64::from(t.width) * u64::from(t.height))?;
     Some(upscale(&t.url, t.width, t.height))
 }
 

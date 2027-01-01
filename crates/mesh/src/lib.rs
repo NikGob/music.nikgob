@@ -172,6 +172,16 @@ pub struct MeshClient {
     rt: tokio::runtime::Handle,
 }
 
+struct AbortOnDrop<T>(Option<tokio::task::JoinHandle<T>>);
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.abort();
+        }
+    }
+}
+
 impl MeshClient {
     /// Sends `req` (its path is what counts: `/v1/state`) to the API of
     /// paired device `node_id` and gives its answer, the body streaming
@@ -179,7 +189,10 @@ impl MeshClient {
     pub async fn request(&self, node_id: &str, req: http::Request<Body>) -> Result<http::Response<Body>, MeshError> {
         let sh = self.sh.clone();
         let id = node_id.to_owned();
-        self.rt.spawn(async move { sh.request(&id, req).await }).await.map_err(|_| MeshError::Stopped)?
+        let mut guard = AbortOnDrop(Some(self.rt.spawn(async move { sh.request(&id, req).await })));
+        let res = guard.0.as_mut().expect("join handle present").await;
+        guard.0 = None;
+        res.map_err(|_| MeshError::Stopped)?
     }
 
     /// Whether `node_id` is connected now.
@@ -381,4 +394,41 @@ pub fn admit_through_running(
     wait: std::time::Duration,
 ) -> Result<String, String> {
     service::hand_over_admit(&MeshPaths::of(data_dir), ticket, scope, wait)
+}
+
+#[cfg(test)]
+mod abort_on_drop_tests {
+    use super::AbortOnDrop;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+
+    #[tokio::test]
+    async fn dropping_guarded_request_aborts_spawned_task() {
+        let dropped = Arc::new(AtomicBool::new(false));
+        struct Flag(Arc<AtomicBool>);
+        impl Drop for Flag {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let flag = Flag(dropped.clone());
+        let pending = async move {
+            let mut guard = AbortOnDrop(Some(tokio::spawn(async move {
+                let _flag = flag;
+                std::future::pending::<()>().await;
+            })));
+            let _ = guard.0.as_mut().expect("join handle present").await;
+            guard.0 = None;
+        };
+        let timed_out = tokio::time::timeout(Duration::from_millis(20), pending).await;
+        assert!(timed_out.is_err());
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !dropped.load(Ordering::SeqCst) && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(dropped.load(Ordering::SeqCst), "spawned task should abort when caller drops");
+    }
 }

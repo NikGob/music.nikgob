@@ -9,14 +9,15 @@ use nikgob_view::{Command, LYRICS_BY_LETTERS, Prefs, ViewState};
 use super::super::{PageState, settings_help::SettingId as Id};
 use super::preset;
 use super::rows::{self, Num, child, dimmed, group, menu, segments, sub, switch};
-use super::{out_push, size_label, take_pushed};
+use super::{out_push, take_pushed};
 use crate::{
     Icon, Theme, TypeRole,
     components::{Button, Dialog, IconButton, Size, Style},
 };
 
 pub(super) fn show(ui: &mut Ui, state: &ViewState, p: &mut Prefs, pages: &mut PageState, out: &mut Vec<Command>) {
-    let st = i18n::settings_tabs();
+    let loc = rows::current_locale(ui.ctx());
+    let st = i18n::settings_tabs_in(loc);
     look(ui, p);
 
     group(ui, st.g_lyrics_search);
@@ -136,7 +137,8 @@ fn karaoke_model_memory_row(
 /// its step and how it moves), the whole text (the size, the lines around,
 /// the edges), the pause in the song.
 fn look(ui: &mut Ui, p: &mut Prefs) {
-    let st = i18n::settings_tabs();
+    let loc = rows::current_locale(ui.ctx());
+    let st = i18n::settings_tabs_in(loc);
     group(ui, st.g_lyrics_look);
     // «Караоке · Спокойно · Прыжок · Чётко» (and «Свои»): live tiles; the
     // one under the pointer is shown in the rows and on the stage.
@@ -266,8 +268,8 @@ fn models(ui: &mut Ui, state: &ViewState, out: &mut Vec<Command>) {
     let open_id = egui::Id::new("lyrics-models-open");
     let ready = a.models.iter().filter(|m| m.state == nikgob_view::ModelState::Ready).count();
     let bytes: u64 = a.models.iter().map(|m| m.size).sum();
-    let summary =
-        i18n::settings_tabs::fmt_models_summary_in(loc, ready, a.models.len(), &size_label(bytes));
+    let size = i18n::settings_tabs::fmt_size_in(loc, bytes);
+    let summary = i18n::settings_tabs::fmt_models_summary_in(loc, ready, a.models.len(), &size);
     rows::titled(ui, Id::LyricsModels, |ui| {
         ui.allocate_ui_with_layout(
             egui::vec2(ui.available_width(), Size::S.height()),
@@ -314,7 +316,7 @@ fn models(ui: &mut Ui, state: &ViewState, out: &mut Vec<Command>) {
                         let key = m.key.clone();
                         let model_state = m.state;
                         let item = crate::components::ListItem::new(m.label.clone())
-                            .supporting(size_label(m.size))
+                            .supporting(i18n::settings_tabs::fmt_size_in(loc, m.size))
                             .id_salt(("align-model", m.key.as_str()));
                         item.trailing(move |ui: &mut Ui| match model_state {
                             nikgob_view::ModelState::Ready => {

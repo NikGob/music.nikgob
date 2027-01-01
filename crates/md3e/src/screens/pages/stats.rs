@@ -911,9 +911,23 @@ fn tracks_card(
             let cover_rect = Rect::from_center_size(pos2(rect.left() + 50.0, rect.center().y), vec2(40.0, 40.0));
             common::cover(ui, r.track.cover.as_ref(), cover_rect, 8.0);
 
-            let right_meta_w = if phone { 120.0 } else { 190.0 };
+            let dur = r.track.duration.map(common::fmt_time).unwrap_or_default();
+            let plays_str = if phone && rect.width() < 380.0 {
+                format!("×{}", fmt_num(r.plays))
+            } else {
+                i18n::stats::fmt_plays(r.plays)
+            };
+            let dur_g = (!dur.is_empty()).then(|| {
+                ui.painter().layout_no_wrap(dur, TypeRole::BodySmall.font_id(), s.on_surface_variant)
+            });
+            let plays_g = ui.painter().layout_no_wrap(plays_str, TypeRole::LabelMedium.font_id(), s.primary);
+            let dur_right = rect.right() - 8.0;
+            let dur_slot = dur_g.as_ref().map_or(0.0, |g| g.size().x + 12.0);
+            let plays_right = dur_right - dur_slot;
+            let right_meta_w = 8.0 + dur_slot + plays_g.size().x + 12.0;
+
             let text_left = rect.left() + 80.0;
-            let text_right = (rect.right() - right_meta_w).max(text_left + 80.0);
+            let text_right = (rect.right() - right_meta_w).max(text_left + 48.0);
 
             let title_rect = Rect::from_min_max(pos2(text_left, rect.top() + 7.0), pos2(text_right, rect.top() + 26.0));
             let mut tui = ui.new_child(egui::UiBuilder::new().max_rect(title_rect).id_salt((salt, "t", i)));
@@ -927,21 +941,15 @@ fn tracks_card(
             let mut sui = ui.new_child(egui::UiBuilder::new().max_rect(sub_rect).id_salt((salt, "a", i)));
             common::label(&mut sui, &sub_line, TypeRole::BodySmall, s.on_surface_variant);
 
-            let dur = r.track.duration.map(common::fmt_time).unwrap_or_default();
-            let plays_str = i18n::stats::fmt_plays(r.plays);
-            ui.painter().text(
-                pos2(rect.right() - 56.0, rect.center().y),
-                egui::Align2::RIGHT_CENTER,
-                plays_str,
-                TypeRole::LabelMedium.font_id(),
+            ui.painter().galley(
+                pos2(plays_right - plays_g.size().x, rect.center().y - plays_g.size().y * 0.5),
+                plays_g,
                 s.primary,
             );
-            if !dur.is_empty() {
-                ui.painter().text(
-                    pos2(rect.right() - 8.0, rect.center().y),
-                    egui::Align2::RIGHT_CENTER,
-                    dur,
-                    TypeRole::BodySmall.font_id(),
+            if let Some(dg) = dur_g {
+                ui.painter().galley(
+                    pos2(dur_right - dg.size().x, rect.center().y - dg.size().y * 0.5),
+                    dg,
                     s.on_surface_variant,
                 );
             }
@@ -1034,10 +1042,11 @@ fn library_health_card(ui: &mut Ui, st: &StatsView) {
                             .inner_margin(egui::Margin::symmetric(10, 7))
                             .show(ui, |ui| {
                                 ui.set_width((pill_w - 20.0).max(40.0));
-                                ui.horizontal(|ui| {
-                                    common::label(ui, k, TypeRole::LabelSmall, s.on_surface_variant);
-                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                        ui.label(TypeRole::LabelLarge.style().rich(v, s.on_surface));
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    ui.label(TypeRole::LabelLarge.style().rich(v, s.on_surface));
+                                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                        common::label(ui, k, TypeRole::LabelSmall, s.on_surface_variant);
                                     });
                                 });
                             });

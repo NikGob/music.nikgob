@@ -96,6 +96,53 @@ fn touch(order: &mut VecDeque<TrackId>, track: TrackId) {
 
 /// Sentinel error string used internally when a superseded caption lookup finishes.
 const STALE_CAPTION_ERR: &str = "__stale_caption__";
+/// Sentinel prefixes encoding generation for YouTube caption miss/error replies
+/// so out-of-order responses can be matched by generation without dropping newer replies.
+const CAPTION_MISS_PREFIX: &str = "__caption_miss__:";
+const CAPTION_ERR_PREFIX: &str = "__caption_err__:";
+
+fn encode_caption_reply(
+    got: Result<Option<Text>, MetadataError>,
+    guard: &AtomicU64,
+    my_gen: u64,
+) -> Result<Option<Text>, String> {
+    if guard.load(Ordering::Acquire) != my_gen {
+        return Err(STALE_CAPTION_ERR.to_owned());
+    }
+    match got {
+        Ok(Some(mut t)) => {
+            t.fetch_gen = my_gen;
+            Ok(Some(t))
+        }
+        Ok(None) => Err(format!("{CAPTION_MISS_PREFIX}{my_gen}")),
+        Err(e) => Err(format!("{CAPTION_ERR_PREFIX}{my_gen}:{e}")),
+    }
+}
+
+fn decode_caption_reply(got: Result<Option<Text>, String>) -> (Option<u64>, Result<Option<Text>, String>) {
+    match got {
+        Ok(Some(t)) => {
+            let fetch_gen = (t.fetch_gen != 0).then_some(t.fetch_gen);
+            (fetch_gen, Ok(Some(t)))
+        }
+        Ok(None) => (None, Ok(None)),
+        Err(e) if e == STALE_CAPTION_ERR => (Some(0), Err(e)),
+        Err(e) => {
+            if let Some(rest) = e.strip_prefix(CAPTION_MISS_PREFIX)
+                && let Ok(fetch_gen) = rest.parse::<u64>()
+            {
+                return (Some(fetch_gen), Ok(None));
+            }
+            if let Some(rest) = e.strip_prefix(CAPTION_ERR_PREFIX)
+                && let Some((gen_s, err)) = rest.split_once(':')
+                && let Ok(fetch_gen) = gen_s.parse::<u64>()
+            {
+                return (Some(fetch_gen), Err(err.to_owned()));
+            }
+            (None, Err(e))
+        }
+    }
+}
 
 /// Tracks in-flight foreground lyrics lookups so background lyrics backfill
 /// immediately yields whenever the currently playing/shown track is searching.
@@ -1278,11 +1325,7 @@ impl Worker {
         svc.spawn(async move {
             let _fg = ForegroundGuard::enter();
             let got = ask_source(meta, lib, row, LyricsSource::YoutubeCaptions, targets).await;
-            let payload = if guard_counter.load(Ordering::Acquire) != my_gen {
-                Err(STALE_CAPTION_ERR.to_owned())
-            } else {
-                got.map_err(|e| e.to_string())
-            };
+            let payload = encode_caption_reply(got, &guard_counter, my_gen);
             let _ = tx.send(Internal::LyricsFetched(
                 track,
                 LyricsSource::YoutubeCaptions,
@@ -1521,10 +1564,8 @@ impl Worker {
             svc.spawn(async move {
                 let _fg = ForegroundGuard::enter();
                 let got = ask_source(meta, lib, row, source, src_streams).await;
-                let payload = if let Some((ref counter, my_gen)) = caption_guard
-                    && counter.load(Ordering::Acquire) != my_gen
-                {
-                    Err(STALE_CAPTION_ERR.to_owned())
+                let payload = if let Some((ref counter, my_gen)) = caption_guard {
+                    encode_caption_reply(got, counter, my_gen)
                 } else {
                     got.map_err(|e| e.to_string())
                 };
@@ -1582,12 +1623,11 @@ impl Worker {
 
     pub(crate) fn lyrics_fetched(&mut self, track: TrackId, source: LyricsSource, got: Result<Option<Text>, String>) {
         let Some(svc) = &mut self.import else { return };
-        if source == LyricsSource::YoutubeCaptions {
+        let got = if source == LyricsSource::YoutubeCaptions {
+            let (msg_gen, decoded) = decode_caption_reply(got);
             let stale = if let Some(tl) = svc.lyrics_cache.get_mut(&track) {
                 tl.caption_outstanding = tl.caption_outstanding.saturating_sub(1);
-                matches!(&got, Err(e) if e == STALE_CAPTION_ERR)
-                    || tl.caption_outstanding > 0
-                    || matches!(&got, Ok(Some(t)) if t.fetch_gen != 0 && t.fetch_gen != tl.current_caption_gen())
+                msg_gen.is_some_and(|g| g != tl.current_caption_gen())
             } else {
                 svc.lyrics_asking.remove(&(track, source));
                 return;
@@ -1598,7 +1638,10 @@ impl Worker {
                 }
                 return;
             }
-        }
+            decoded
+        } else {
+            got
+        };
         svc.lyrics_asking.remove(&(track, source));
         let Some(tl) = svc.lyrics_cache.get_mut(&track) else { return };
         match got {
@@ -1868,5 +1911,35 @@ mod fallback_cache_tests {
         inflight.failed = true;
         inflight.pending.insert(LyricsSource::BetterLyrics);
         assert!(inflight.cache_usable());
+    }
+
+    #[test]
+    fn caption_reply_generation_accepts_newer_out_of_order_and_drops_older() {
+        let guard = AtomicU64::new(2);
+        let mut ru = Text::from_lrc(Some("[00:01.00]Привет"), None).unwrap();
+        ru.language = Some("ru".into());
+
+        // Newer gen=2 succeeds while older gen=1 is still in flight.
+        let newest = encode_caption_reply(Ok(Some(ru.clone())), &guard, 2);
+        let (msg_gen, decoded) = decode_caption_reply(newest);
+        assert_eq!(msg_gen, Some(2));
+        assert_eq!(decoded.unwrap().unwrap().language.as_deref(), Some("ru"));
+
+        // Newer gen=2 miss encodes generation so it is accepted without hanging pending.
+        let miss = encode_caption_reply(Ok(None), &guard, 2);
+        let (miss_gen, miss_decoded) = decode_caption_reply(miss);
+        assert_eq!(miss_gen, Some(2));
+        assert!(miss_decoded.unwrap().is_none());
+
+        // Newer gen=2 error preserves error message and generation.
+        let err = encode_caption_reply(Err(MetadataError::Network("timeout".into())), &guard, 2);
+        let (err_gen, err_decoded) = decode_caption_reply(err);
+        assert_eq!(err_gen, Some(2));
+        assert!(err_decoded.unwrap_err().contains("timeout"));
+
+        // Older gen=1 finishing later is marked stale (gen=0) even if it had text.
+        let stale = encode_caption_reply(Ok(Some(ru)), &guard, 1);
+        let (stale_gen, _) = decode_caption_reply(stale);
+        assert_eq!(stale_gen, Some(0));
     }
 }

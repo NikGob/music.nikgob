@@ -6,6 +6,7 @@ import android.content.pm.PackageManager
 import android.graphics.Color
 import android.hardware.camera2.CameraManager
 import android.net.ConnectivityManager
+import android.net.LinkProperties
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
@@ -22,6 +23,8 @@ import java.io.ByteArrayOutputStream
 import java.io.File
 import java.lang.ref.WeakReference
 import java.net.HttpURLConnection
+import java.net.Inet4Address
+import java.net.Inet6Address
 import java.net.URL
 import java.util.concurrent.atomic.AtomicLong
 
@@ -81,6 +84,13 @@ object NativeBridge {
     private var connectivityReported = false
     private var lastOnlineState = false
     private var lastMeteredState = false
+    private val wifiTrackerLock = Any()
+    private var wifiCallback: ConnectivityManager.NetworkCallback? = null
+    private var vpnCallback: ConnectivityManager.NetworkCallback? = null
+    private var activeWifi: Network? = null
+    private var activeVpn: Network? = null
+    private val vpnTailscaleByNet = HashMap<Network, Boolean>()
+    private var tailscaleActive = false
     @Volatile
     private var activityForeground = false
     @Volatile
@@ -289,10 +299,141 @@ object NativeBridge {
         return false
     }
 
+    /**
+     * Tracks the physical Wi-Fi network (excluding VPN transports) AND any
+     * active VPN network (detecting Tailscale 100.64.0.0/10 or
+     * fd7a:115c:a1e0::/48) process-wide so Rust binds LAN mesh sockets to Wi-Fi
+     * when a non-Tailscale VPN is on (even in headless/background service mode),
+     * while leaving iroh unbound when Tailscale is on so both LAN and Tailscale
+     * peers are reachable.
+     */
+    fun ensurePhysicalWifiTracker(context: Context) {
+        val appCtx = context.applicationContext
+        synchronized(wifiTrackerLock) {
+            if (wifiCallback != null && vpnCallback != null) return
+            val cm = appCtx.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+                ?: return
+            if (wifiCallback == null) {
+                val wifiReq = NetworkRequest.Builder()
+                    .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+                    .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+                    .build()
+                val wcb = object : ConnectivityManager.NetworkCallback() {
+                    override fun onAvailable(network: Network) {
+                        synchronized(wifiTrackerLock) {
+                            activeWifi = network
+                            pushNetworkStateLocked()
+                        }
+                        syncConnectivityState(appCtx, force = false)
+                    }
+
+                    override fun onLost(network: Network) {
+                        var changed = false
+                        synchronized(wifiTrackerLock) {
+                            if (activeWifi == network) {
+                                activeWifi = null
+                                changed = true
+                                pushNetworkStateLocked()
+                            }
+                        }
+                        if (changed) {
+                            syncConnectivityState(appCtx, force = false)
+                        }
+                    }
+                }
+                try {
+                    cm.registerNetworkCallback(wifiReq, wcb)
+                    wifiCallback = wcb
+                } catch (e: RuntimeException) {
+                    Log.w("nikgob", "Unable to register physical Wi-Fi callback", e)
+                }
+            }
+            if (vpnCallback == null) {
+                val vpnReq = NetworkRequest.Builder()
+                    .addTransportType(NetworkCapabilities.TRANSPORT_VPN)
+                    .removeCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+                    .build()
+                val vcb = object : ConnectivityManager.NetworkCallback() {
+                    override fun onAvailable(network: Network) {
+                        val isTs = isTailscaleLink(runCatching { cm.getLinkProperties(network) }.getOrNull())
+                        synchronized(wifiTrackerLock) {
+                            vpnTailscaleByNet[network] = isTs
+                            activeVpn = network
+                            tailscaleActive = vpnTailscaleByNet.values.any { it }
+                            pushNetworkStateLocked()
+                        }
+                        syncConnectivityState(appCtx, force = false)
+                    }
+
+                    override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
+                        val isTs = isTailscaleLink(linkProperties)
+                        synchronized(wifiTrackerLock) {
+                            vpnTailscaleByNet[network] = isTs
+                            activeVpn = network
+                            tailscaleActive = vpnTailscaleByNet.values.any { it }
+                            pushNetworkStateLocked()
+                        }
+                        syncConnectivityState(appCtx, force = false)
+                    }
+
+                    override fun onLost(network: Network) {
+                        synchronized(wifiTrackerLock) {
+                            vpnTailscaleByNet.remove(network)
+                            if (activeVpn == network) {
+                                activeVpn = vpnTailscaleByNet.keys.lastOrNull()
+                            }
+                            tailscaleActive = vpnTailscaleByNet.values.any { it }
+                            pushNetworkStateLocked()
+                        }
+                        syncConnectivityState(appCtx, force = false)
+                    }
+                }
+                try {
+                    cm.registerNetworkCallback(vpnReq, vcb)
+                    vpnCallback = vcb
+                } catch (e: RuntimeException) {
+                    Log.w("nikgob", "Unable to register VPN callback", e)
+                }
+            }
+        }
+    }
+
+    private fun pushNetworkStateLocked() {
+        val handle = activeWifi?.networkHandle ?: 0L
+        onWifiNetwork(handle, tailscaleActive)
+    }
+
+    private fun isTailscaleLink(lp: LinkProperties?): Boolean {
+        if (lp == null) return false
+        for (la in lp.linkAddresses) {
+            val addr = la.address
+            if (addr is Inet4Address) {
+                val b = addr.address
+                if (b.size == 4 && (b[0].toInt() and 0xFF) == 100 && (b[1].toInt() and 0xC0) == 64) {
+                    return true
+                }
+            } else if (addr is Inet6Address) {
+                val b = addr.address
+                if (b.size == 16 &&
+                    (b[0].toInt() and 0xFF) == 0xFD &&
+                    (b[1].toInt() and 0xFF) == 0x7A &&
+                    (b[2].toInt() and 0xFF) == 0x11 &&
+                    (b[3].toInt() and 0xFF) == 0x5C &&
+                    (b[4].toInt() and 0xFF) == 0xA1 &&
+                    (b[5].toInt() and 0xFF) == 0xE0
+                ) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
     private fun prepareProcessEnvironment(appCtx: Context) {
         ensureSslCertDir()
         pushSystemLocaleAndCacheDir(appCtx)
         ensureConnectivityTracker(appCtx)
+        ensurePhysicalWifiTracker(appCtx)
         syncConnectivityState(appCtx, force = false)
     }
 
@@ -377,6 +518,22 @@ object NativeBridge {
         if (cached != null) {
             applySyncFromNotice(activity, cached, mediaHoldingForeground = isServiceInForeground())
         }
+    }
+
+    fun onActivityBackground() {
+        serviceRef.get()?.onAppEnteredBackground()
+    }
+
+    fun onDataSyncForegroundChanged() {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            serviceRef.get()?.onDataSyncForegroundChanged()
+        } else {
+            mainHandler.post { serviceRef.get()?.onDataSyncForegroundChanged() }
+        }
+    }
+
+    fun trimMediaArtCache() {
+        serviceRef.get()?.trimArtCache()
     }
 
     fun detachActivity(activity: MainActivity) {
@@ -779,6 +936,20 @@ object NativeBridge {
     fun shouldClearYoutubeCookies(attemptId: Long): Boolean =
         youtubeActiveAttempt == 0L || youtubeActiveAttempt == attemptId
 
+    fun finishSoundCloudLogin(attemptId: Long, status: Int, cookie: String) {
+        if (soundCloudActiveAttempt == attemptId) {
+            soundCloudActiveAttempt = 0L
+        }
+        onSoundCloudLoginResult(attemptId, status, cookie)
+    }
+
+    fun finishYoutubeLogin(attemptId: Long, status: Int, cookies: String) {
+        if (youtubeActiveAttempt == attemptId) {
+            youtubeActiveAttempt = 0L
+        }
+        onYoutubeLoginResult(attemptId, status, cookies)
+    }
+
     @JvmStatic
     fun openSoundCloudLogin(attemptId: Long) {
         mainHandler.post {
@@ -794,10 +965,7 @@ object NativeBridge {
                     .putExtra(SoundCloudLoginActivity.EXTRA_ATTEMPT_ID, attemptId)
                 act.startActivity(intent)
             } catch (_: RuntimeException) {
-                if (soundCloudActiveAttempt == attemptId) {
-                    soundCloudActiveAttempt = 0L
-                }
-                onSoundCloudLoginResult(attemptId, LOGIN_ERROR, "")
+                finishSoundCloudLogin(attemptId, LOGIN_ERROR, "")
             }
         }
     }
@@ -834,10 +1002,7 @@ object NativeBridge {
                     .putExtra(YoutubeLoginActivity.EXTRA_ATTEMPT_ID, attemptId)
                 act.startActivity(intent)
             } catch (_: RuntimeException) {
-                if (youtubeActiveAttempt == attemptId) {
-                    youtubeActiveAttempt = 0L
-                }
-                onYoutubeLoginResult(attemptId, LOGIN_ERROR, "")
+                finishYoutubeLogin(attemptId, LOGIN_ERROR, "")
             }
         }
     }

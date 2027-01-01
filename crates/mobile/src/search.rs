@@ -7,7 +7,7 @@
 //! answer with nothing in it says so.
 
 use egui::{Id, Rect, Sense, Stroke, Ui, UiBuilder, pos2, vec2};
-use nikgob_core::i18n::{Locale, common, common_in, mobile, mobile_in};
+use nikgob_core::i18n::{Locale, common_in, mobile_in};
 use nikgob_md3e::components::paint::{self, Radii};
 use nikgob_md3e::components::{Button, Card, IconButton, SearchBar, Size, Style, anim};
 use nikgob_md3e::{Icon, Theme, TypeRole};
@@ -326,16 +326,19 @@ impl Search {
         self.ensure_sources(state, out);
         let ctx = ui.ctx().clone();
         let now = anim::now(&ctx);
+        let loc = state.prefs.resolved_locale();
+        let m = mobile_in(loc);
         let rect = frame.rect;
         let show_back = !state.prefs.mobile_search_in_bar;
         let bar = Rect::from_min_size(pos2(rect.left() + 16.0, rect.top() + frame.top + 8.0), vec2(rect.width() - 32.0, 56.0));
         let mut bui = ui.new_child(UiBuilder::new().max_rect(bar).id_salt("phone-search-bar"));
         let o = SearchBar::new("phone-search")
-            .placeholder(common().search)
+            .placeholder(common_in(loc).search)
             .back(show_back)
             .shortcut(false)
             .width(bar.width())
             .show(&mut bui, &mut self.query);
+        crate::fonts::ensure_cjk_for_text(&ctx, &self.query);
         if o.back_clicked {
             page.back = true;
         }
@@ -349,7 +352,6 @@ impl Search {
         if changed {
             self.edited = Some(now);
         }
-        let loc = state.prefs.resolved_locale();
         if self.debounce(now, o.submitted, out) {
             if o.submitted || open_link_card(&mut cui, loc) {
                 self.open_link(&o.response, out);
@@ -377,7 +379,7 @@ impl Search {
         }
 
         if q.is_empty() {
-            if let Some(picked) = self.show_history(&mut cui, frame, &state.prefs.search_history, out) {
+            if let Some(picked) = self.show_history(&mut cui, frame, &state.prefs.search_history, loc, out) {
                 self.query = picked;
                 self.sent.clear();
                 self.history_pending = None;
@@ -424,7 +426,7 @@ impl Search {
                 } else if let Some(note) = &a.note {
                     paint_note(ui, note);
                 } else {
-                    parts::nothing(ui);
+                    parts::nothing(ui, loc);
                 }
                 return;
             }
@@ -433,7 +435,7 @@ impl Search {
             }
             let picks = || a.tracks.iter().map(SearchTrack::pick).collect();
             if let Some(top) = &a.top {
-                parts::section_head(ui, mobile().section_top_result);
+                parts::section_head(ui, m.section_top_result);
                 match top {
                     TopResult::Track(t) => {
                         let (uri, sub) = track_face(t);
@@ -459,7 +461,7 @@ impl Search {
                 }
             }
             if !a.tracks.is_empty() {
-                parts::section_head(ui, mobile().chip_tracks);
+                parts::section_head(ui, m.chip_tracks);
                 let here = Route::Home;
                 let has_mesh_peer = rows::has_mesh_peer(state);
                 let area = rows::list(ui, "search-tracks", a.tracks.len(), rows::ROW_H, |ui, i, r| match &a.tracks[i] {
@@ -506,7 +508,7 @@ impl Search {
                 });
             }
             if !a.albums.is_empty() {
-                parts::section_head(ui, mobile().chip_albums);
+                parts::section_head(ui, m.chip_albums);
                 parts::grid2_prefetch(
                     ui,
                     "search-al",
@@ -530,7 +532,7 @@ impl Search {
                 );
             }
             if !a.artists.is_empty() {
-                parts::section_head(ui, mobile().chip_artists);
+                parts::section_head(ui, m.chip_artists);
                 parts::grid2_prefetch(
                     ui,
                     "search-ar",
@@ -554,11 +556,11 @@ impl Search {
                 );
             }
             if !a.playlists.is_empty() {
-                parts::section_head(ui, mobile().chip_playlists);
+                parts::section_head(ui, m.chip_playlists);
                 for (i, p) in a.playlists.iter().enumerate() {
                     match p {
                         SearchPlaylist::Library(c) => {
-                            if parts::playlist_media_row(ui, Id::new(("search-pl", i)), c, &text::tracks(u64::from(c.track_count))).clicked() {
+                            if parts::playlist_media_row(ui, Id::new(("search-pl", i)), c, &text::tracks_in(loc, u64::from(c.track_count))).clicked() {
                                 page.nav = Some(Route::Playlist(c.id));
                                 interacted_result = true;
                             }
@@ -600,10 +602,10 @@ impl Search {
 
     /// Empty Search landing screen: recent searches (with tap-to-run, per-row
     /// remove, and Clear all) or an inviting MD3E prompt when history is empty.
-    fn show_history(&mut self, ui: &mut Ui, frame: PageFrame, history: &[String], out: &mut Vec<Command>) -> Option<String> {
+    fn show_history(&mut self, ui: &mut Ui, frame: PageFrame, history: &[String], loc: Locale, out: &mut Vec<Command>) -> Option<String> {
         let theme = Theme::get(ui.ctx());
         let s = theme.scheme;
-        let m = mobile();
+        let m = mobile_in(loc);
         if history.is_empty() {
             let (area, _) = ui.allocate_exact_size(vec2(ui.available_width(), 240.0), Sense::hover());
             let badge = Rect::from_center_size(pos2(area.center().x, area.top() + 86.0), vec2(76.0, 76.0));

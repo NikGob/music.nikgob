@@ -192,8 +192,12 @@ impl Library {
     /// the only photo a role shows.
     pub fn locked_artist_photos(&self) -> Result<std::collections::HashSet<ArtistId>> {
         self.read(|c| {
-            let mut stmt =
-                c.prepare_cached("SELECT artist_id FROM artist_photo WHERE path IS NOT NULL AND photo_locked = 1")?;
+            let mut stmt = c.prepare_cached(
+                "SELECT artist_id FROM artist_photo
+                  WHERE photo_locked = 1
+                    AND (path IS NOT NULL
+                         OR EXISTS (SELECT 1 FROM picture p WHERE p.kind = 'artist' AND p.id = artist_photo.artist_id))",
+            )?;
             let rows = stmt.query_map([], |r| get_id::<ArtistId>(r, 0))?;
             Ok(rows.collect::<rusqlite::Result<std::collections::HashSet<_>>>()?)
         })
@@ -215,14 +219,18 @@ impl Library {
     /// [`Library::set_artist_photo`] of a photo from `source` (`deezer`,
     /// `youtube`, `spotify`, `wikimedia`).
     pub fn set_artist_photo_from(&self, artist: ArtistId, path: Option<&str>, source: &str) -> Result<()> {
+        let aid = artist.to_string();
         self.write(|tx| {
-            tx.execute(
+            let changed = tx.execute(
                 "INSERT INTO artist_photo(artist_id, path, source, fetched_at) VALUES (?1, ?2, ?3, ?4)
                  ON CONFLICT(artist_id) DO UPDATE SET path = excluded.path,
                     source = excluded.source, fetched_at = excluded.fetched_at
                  WHERE photo_locked = 0",
-                params![artist.to_string(), path, source, now_ms()],
+                params![&aid, path, source, now_ms()],
             )?;
+            if changed > 0 && path.is_some() {
+                crate::sync::invalidate_picture_src_in(tx, "artist", &aid)?;
+            }
             Ok(())
         })
     }
@@ -308,14 +316,16 @@ impl Library {
         std::fs::write(&tmp, bytes)?;
         std::fs::rename(&tmp, &path)?;
         let stored = path.display().to_string();
+        let aid = artist.to_string();
         self.write(|tx| {
             tx.execute(
                 "INSERT INTO artist_photo(artist_id, path, source, fetched_at, photo_locked)
                  VALUES (?1, ?2, 'custom', ?3, 1)
                  ON CONFLICT(artist_id) DO UPDATE SET path = excluded.path,
                     source = 'custom', fetched_at = excluded.fetched_at, photo_locked = 1",
-                params![artist.to_string(), stored, now_ms()],
+                params![&aid, stored, now_ms()],
             )?;
+            crate::sync::invalidate_picture_src_in(tx, "artist", &aid)?;
             Ok(())
         })?;
         Ok(path)
@@ -324,10 +334,11 @@ impl Library {
     /// Drops the photo and its lock: the artist becomes "never tried" and the
     /// worker resolves a photo again. A custom file is deleted.
     pub fn clear_artist_photo(&self, artist: ArtistId) -> Result<()> {
+        let aid = artist.to_string();
         let old = self.read(|c| {
             Ok(c.query_row(
                 "SELECT path FROM artist_photo WHERE artist_id = ?1 AND source = 'custom'",
-                [artist.to_string()],
+                [&aid],
                 |r| r.get::<_, Option<String>>(0),
             )
             .optional()?
@@ -337,8 +348,10 @@ impl Library {
             tx.execute(
                 "UPDATE artist_photo SET path = NULL, source = 'deezer', fetched_at = 0,
                         photo_locked = 0 WHERE artist_id = ?1",
-                [artist.to_string()],
+                [&aid],
             )?;
+            crate::sync::invalidate_picture_src_in(tx, "artist", &aid)?;
+            tx.execute("DELETE FROM picture WHERE kind = 'artist' AND id = ?1", [&aid])?;
             Ok(())
         })?;
         if let Some(old) = old {

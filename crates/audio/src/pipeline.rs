@@ -750,6 +750,10 @@ impl Decoder {
                     self.set_stems(item_id, StemAttach::Detach, gen_id);
                     if pending.revert_on_fail
                         && self
+                            .deferred_stems
+                            .as_ref()
+                            .is_none_or(|(id, _)| *id != item_id)
+                        && self
                             .cur
                             .as_ref()
                             .is_some_and(|c| c.id() == item_id && c.item.is_progressive_stems())
@@ -763,8 +767,12 @@ impl Decoder {
                     item.restore_deferred_backup(source);
                 }
                 let gave_way = item.gave_way();
-                if !gave_way {
-                    self.report(Some(item_id), &e);
+                if !gave_way && pending.detach_wanted {
+                    if pending.revert_on_fail {
+                        self.report(Some(item_id), &e);
+                    } else {
+                        self.report_stem(item_id, &e);
+                    }
                 }
                 if pending.revert_on_fail
                     && self
@@ -936,6 +944,8 @@ impl Decoder {
                 self.start_active(next, gen_id);
                 return;
             }
+            let failed_id = next.id();
+            self.release_detaches_where(|p| p.item_id == failed_id);
             if let Some(s) = &next.item.slot {
                 s.cancel();
             }
@@ -959,9 +969,11 @@ impl Decoder {
             return;
         }
 
-        if item.source.is_stream() && item.stems.is_none() {
-            // Cut what plays now and start the stream once it is open. The
-            // silence keeps the old generation, so until the start the
+        if item.source.is_stream() {
+            // Cut what plays now and start the stream once it is open (even
+            // when `stems` are attached, so a stem-open fallback to the network
+            // stream runs on the opener thread instead of stalling the decoder).
+            // The silence keeps the old generation, so until the start the
             // player reports the requested item at its start (and a seek of
             // it waits for it, see `seek`).
             self.xfade = None;
@@ -1754,14 +1766,23 @@ impl Decoder {
         if let Some(x) = self.xfade.take() {
             self.cur = Some(x.to);
         }
+        let was_chained = self
+            .cur
+            .as_ref()
+            .is_some_and(|c| c.stream.as_ref().is_some_and(|s| s.chained));
         // Resume the audible item where the listener is.
-        let unapplied_play = self.sh.cursor.read().applied_gen < self.play_gen;
+        let cursor = self.sh.cursor.read();
+        let unapplied_play = cursor.applied_gen < self.play_gen;
+        let settled = cursor.applied_gen >= self.last_gen;
         let mut start = None;
         if let Some(cur) = self.cur.as_mut() {
             let id = cur.id();
-            let consumed = self.sh.consumed.pos_of(id);
+            let consumed = settled.then(|| self.sh.consumed.pos_of(id)).flatten();
             let pos_ns = consumed.unwrap_or_else(|| frames_to_ns(cur.start_src, cur.item.src_rate));
-            let frame = ns_to_frames(pos_ns, cur.item.src_rate);
+            let mut frame = ns_to_frames(pos_ns, cur.item.src_rate);
+            if let Some(total) = cur.item.total_src {
+                frame = frame.min(total);
+            }
             // Nothing was read since the source was last positioned: it is
             // there already (and a source that cannot seek, e.g. a live PCM
             // stream, must not be asked to).
@@ -1784,7 +1805,9 @@ impl Decoder {
                 }
             }
         }
-        if let Some(next) = self.next.as_mut() {
+        if let Some(next) = self.next.as_mut()
+            && (was_chained || next.stream.is_some() || next.produced > 0 || next.start_src > 0)
+        {
             next.rewind();
         }
         let gen_for_flush = self.last_gen;
@@ -2343,9 +2366,21 @@ impl Decoder {
         self.push_samples_buf(to_stems);
         if finished && let Some(x) = self.xfade.take() {
             if has_to_err {
-                // `x.to` already reported its error above; do not promote a
-                // broken item into `self.cur` where it could loop or emit a
-                // second conflicting error/EOF.
+                // `x.to` already reported its error above, and `start_crossfade`
+                // already shifted the renderer to `to_id`. Emit a closing mark
+                // so `Renderer::cur` does not stall in infinite underruns.
+                self.push_mark(Mark {
+                    at: self.pushed,
+                    vocal_at: self.vocal_pushed,
+                    flush: false,
+                    skip_to: None,
+                    vocal_skip_to: 0,
+                    cfg_gen: cfg.gen_id,
+                    gen_id: self.last_gen,
+                    ended: Some(to_id),
+                    start: None,
+                });
+                self.release_detaches_where(|p| p.item_id == to_id && !p.is_next);
                 self.cur = None;
             } else {
                 self.cur = Some(x.to);
@@ -2773,4 +2808,89 @@ fn failed_gapless_read_ahead_ends_the_resampled_current_item_at_its_boundary() {
         assert_eq!(errors, [Some(1)]);
         assert_eq!(ended, [3]);
     }
+}
+
+#[test]
+fn failed_incoming_track_during_crossfade_emits_closing_ended_and_queue_empty() {
+    use crate::{Event, OfflineOptions, PcmError, PcmRead, PcmSource, Player};
+
+    struct Samples {
+        left: usize,
+        fail: bool,
+    }
+
+    impl PcmSource for Samples {
+        fn sample_rate(&self) -> u32 {
+            48_000
+        }
+
+        fn channels(&self) -> u16 {
+            1
+        }
+
+        fn read(&mut self, out: &mut [f32]) -> Result<PcmRead, PcmError> {
+            if self.left == 0 {
+                return if self.fail {
+                    Err("broken incoming crossfade".into())
+                } else {
+                    Ok(PcmRead::End)
+                };
+            }
+            let n = self.left.min(out.len());
+            out[..n].fill(0.25);
+            self.left -= n;
+            Ok(PcmRead::Frames(n))
+        }
+    }
+
+    let (player, events, mut device) = Player::offline(OfflineOptions {
+        sample_rate: 48_000,
+        channels: 1,
+        ..OfflineOptions::default()
+    })
+    .unwrap();
+    player.set_crossfade(Some(Duration::from_millis(500)));
+    player.play(PlayItem::pcm(
+        1,
+        Box::new(Samples {
+            left: 96_000,
+            fail: false,
+        }),
+        Some(Duration::from_secs(2)),
+    ));
+    player.set_next(PlayItem::pcm(
+        2,
+        Box::new(Samples {
+            left: 4_000,
+            fail: true,
+        }),
+        Some(Duration::from_secs(2)),
+    ));
+
+    let _ = device.drain(200_000);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut changed = Vec::new();
+    let mut errors = Vec::new();
+    let mut ended = Vec::new();
+    let mut empty = false;
+    while !empty {
+        assert!(
+            Instant::now() < deadline,
+            "stalled waiting for QueueEmpty: changed={changed:?}, errors={errors:?}, ended={ended:?}"
+        );
+        match events.recv_deadline(deadline).expect("playback events") {
+            Event::TrackChanged { from, to, .. } => changed.push((from, to)),
+            Event::Error { id, message } => {
+                assert!(message.contains("broken incoming crossfade"), "{message}");
+                errors.push(id);
+            }
+            Event::Ended { id } => ended.push(id),
+            Event::QueueEmpty => empty = true,
+            _ => {}
+        }
+    }
+    assert_eq!(changed, [(1, 2)]);
+    assert_eq!(errors, [Some(2)]);
+    assert_eq!(ended, [2]);
+    assert_eq!(player.underruns(), 0);
 }

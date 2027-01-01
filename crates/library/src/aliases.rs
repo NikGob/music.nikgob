@@ -58,7 +58,10 @@ impl Library {
     /// Records `name` as an alias of `artist` (ignored when it matches the artist's own name).
     pub fn add_artist_alias(&self, artist: ArtistId, name: &str, source: &str) -> Result<()> {
         let id = artist.to_string();
-        self.write(|tx| add_alias(tx, &id, name, source))
+        self.write(|tx| {
+            add_alias(tx, &id, name, source)?;
+            refresh_artist_tracks_search(tx, &id)
+        })
     }
 }
 
@@ -136,6 +139,20 @@ pub(crate) fn refresh_track_search(conn: &Connection, track: &str) -> Result<()>
            FROM track t WHERE t.id = ?1",
         [track],
     )?;
+    Ok(())
+}
+
+/// Refreshes `track_fts` for every track linked to `artist` so newly added or
+/// merged artist aliases become immediately searchable on existing tracks.
+fn refresh_artist_tracks_search(conn: &Connection, artist: &str) -> Result<()> {
+    let ids: Vec<String> = {
+        let mut stmt = conn.prepare_cached("SELECT track_id FROM track_artist WHERE artist_id = ?1")?;
+        let rows = stmt.query_map([artist], |r| r.get(0))?;
+        rows.collect::<rusqlite::Result<_>>()?
+    };
+    for id in ids {
+        refresh_track_search(conn, &id)?;
+    }
     Ok(())
 }
 
@@ -229,6 +246,7 @@ pub(crate) fn merge_artists_in(conn: &Connection, from: &str, into: &str, device
     for t in &tracks {
         refresh_track_search(conn, t)?;
     }
+    refresh_artist_tracks_search(conn, into)?;
     note!("library: artist «{from_name}» {from} is «{into_name}» {into}, merged");
     Ok(true)
 }

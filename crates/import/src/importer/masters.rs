@@ -509,16 +509,61 @@ struct OwnedMasterSidecar {
     quality_score: i32,
 }
 
+/// Resolves `path` to a canonical path even when its trailing components do
+/// not exist yet (by canonicalizing the deepest existing ancestor and
+/// appending the remaining lexical components).
+fn canonical_prefix(path: &Path) -> Option<PathBuf> {
+    let mut cur = path;
+    let mut tail = Vec::new();
+    loop {
+        if long_path(cur).exists() {
+            let mut base = std::fs::canonicalize(long_path(cur)).ok()?;
+            for part in tail.into_iter().rev() {
+                base.push(part);
+            }
+            return Some(base);
+        }
+        let name = cur.file_name()?.to_os_string();
+        tail.push(name);
+        cur = cur.parent()?;
+    }
+}
+
+/// Ensures `dst` does not already contain a different file before copying `src`.
+fn ensure_no_clobber(src: &Path, dst: &Path, expected_hash: Option<&str>) -> Result<()> {
+    if !long_path(dst).exists() {
+        return Ok(());
+    }
+    let expected_size = fsutil::file_size(src)?;
+    let expected = match expected_hash {
+        Some(h) if !h.is_empty() => h.to_ascii_lowercase(),
+        _ => fsutil::hash_file(src)?,
+    };
+    if fsutil::file_size(dst).ok() == Some(expected_size)
+        && fsutil::hash_file(dst).ok().as_deref() == Some(expected.as_str())
+    {
+        return Ok(());
+    }
+    Err(ImportError::io(
+        dst,
+        std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "destination already contains a different file",
+        ),
+    ))
+}
+
 /// Safely migrates all lossless master files (both flat `{file_hash}.<ext>`
 /// masters and named album-folder masters like `Artist/Year - Album/file.flac`),
 /// album covers, `.cue` sheets, and `.json` sidecars from `old_dir` to `new_dir`:
-/// 1. Probes `new_dir` for write access.
+/// 1. Rejects overlapping directories and probes `new_dir` for write access.
 /// 2. Copies each file preserving relative hierarchy to a `.nikgob-part`
 ///    temporary file in `new_dir`, flushes to disk (`sync_all`), verifies its
-///    byte size and BLAKE3 hash (for audio masters), renames into place, and
-///    deletes the original in `old_dir` only after verification succeeds.
+///    byte size and BLAKE3 hash (for audio masters), and renames into place
+///    without clobbering differing existing files.
 /// 3. Moves and updates `.json` sidecars and atomically rewrites both
-///    `master.file_path` and `master.origin_path` in the library database.
+///    `master.file_path` and `master.origin_path` in the library database
+///    before removing originals in `old_dir`.
 /// 4. Prunes empty subdirectories and removes `old_dir` if it becomes empty.
 pub fn relocate_masters<F>(
     lib: &Library,
@@ -530,21 +575,30 @@ where
     F: FnMut(usize, usize, &Path),
 {
     let _writes = master_writes();
+    if old_dir == new_dir {
+        fsutil::create_dir_all(new_dir)?;
+        return Ok(RelocateReport::default());
+    }
+    if long_path(old_dir).exists()
+        && let (Some(a), Some(b)) = (canonical_prefix(old_dir), canonical_prefix(new_dir))
+    {
+        if a == b {
+            return Ok(RelocateReport::default());
+        }
+        if b.starts_with(&a) || a.starts_with(&b) {
+            return Err(ImportError::Other(
+                "old and new masters directories must not overlap".into(),
+            ));
+        }
+    }
+
     fsutil::create_dir_all(new_dir)?;
     let probe = new_dir.join(".nikgob-write-probe");
     std::fs::write(long_path(&probe), b"ok").map_err(fsutil::io_err(&probe))?;
     fsutil::remove_file(&probe)?;
 
-    if old_dir == new_dir || !long_path(old_dir).exists() {
+    if !long_path(old_dir).exists() {
         return Ok(RelocateReport::default());
-    }
-    if let (Ok(a), Ok(b)) = (
-        std::fs::canonicalize(long_path(old_dir)),
-        std::fs::canonicalize(long_path(new_dir)),
-    ) {
-        if a == b {
-            return Ok(RelocateReport::default());
-        }
     }
 
     let mut audio_files = Vec::new();
@@ -580,6 +634,7 @@ where
     }
 
     let mut report = RelocateReport::default();
+    let mut sources_to_remove: Vec<PathBuf> = Vec::new();
     let total = audio_files.len();
 
     for (idx, src) in audio_files.iter().enumerate() {
@@ -618,7 +673,9 @@ where
         if let Some(parent) = dst.parent() {
             fsutil::create_dir_all(parent)?;
         }
-        fsutil::move_file_verified(src, &dst, expected_hash.as_deref())?;
+        ensure_no_clobber(src, &dst, expected_hash.as_deref())?;
+        fsutil::copy_file_verified(src, &dst, expected_hash.as_deref())?;
+        sources_to_remove.push(src.clone());
         report.audio_moved += 1;
         report.bytes_moved += size;
     }
@@ -631,7 +688,9 @@ where
         if let Some(parent) = dst.parent() {
             fsutil::create_dir_all(parent)?;
         }
-        fsutil::move_file_verified(src, &dst, None)?;
+        ensure_no_clobber(src, &dst, None)?;
+        fsutil::copy_file_verified(src, &dst, None)?;
+        sources_to_remove.push(src.clone());
     }
 
     for src_json in &sidecar_files {
@@ -667,11 +726,16 @@ where
             let _ = fsutil::remove_file(&tmp);
             ImportError::io(&dst_json, e)
         })?;
-        fsutil::remove_file(src_json)?;
+        sources_to_remove.push(src_json.clone());
         report.sidecars_moved += 1;
     }
 
+    // Update DB paths before removing source files so a mid-transfer or DB
+    // failure never leaves originals deleted while DB still points at `old_dir`.
     lib.relocate_master_paths(old_dir, new_dir)?;
+    for src in &sources_to_remove {
+        let _ = fsutil::remove_file(src);
+    }
 
     // Prune empty album subdirectories bottom-up, then remove `old_dir` if empty.
     subdirs.sort_by(|a, b| b.components().count().cmp(&a.components().count()).then_with(|| b.cmp(a)));
@@ -734,4 +798,37 @@ fn walk_relocate(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod relocate_safety_tests {
+    use super::*;
+
+    #[test]
+    fn relocate_masters_rejects_overlapping_dirs_and_never_clobbers_existing_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = Library::open_in_memory().unwrap();
+        let old_dir = dir.path().join("masters");
+        std::fs::create_dir_all(&old_dir).unwrap();
+        let src_file = old_dir.join("track.flac");
+        std::fs::write(&src_file, b"original-flac").unwrap();
+
+        // Nested child destination must be rejected BEFORE creating it.
+        let nested = old_dir.join("sub");
+        assert!(relocate_masters(&lib, &old_dir, &nested, |_, _, _| {}).is_err());
+        assert!(!nested.exists(), "nested target dir must not be created");
+        assert_eq!(std::fs::read(&src_file).unwrap(), b"original-flac");
+
+        // Parent destination must also be rejected.
+        assert!(relocate_masters(&lib, &old_dir, dir.path(), |_, _, _| {}).is_err());
+
+        // Pre-existing differing file at destination must not be clobbered, and source stays intact.
+        let new_dir = dir.path().join("masters_new");
+        std::fs::create_dir_all(&new_dir).unwrap();
+        let dst_file = new_dir.join("track.flac");
+        std::fs::write(&dst_file, b"different-existing-file").unwrap();
+        assert!(relocate_masters(&lib, &old_dir, &new_dir, |_, _, _| {}).is_err());
+        assert_eq!(std::fs::read(&dst_file).unwrap(), b"different-existing-file");
+        assert_eq!(std::fs::read(&src_file).unwrap(), b"original-flac");
+    }
 }

@@ -213,7 +213,8 @@ pub fn load_for(route: &Route) -> Option<Command> {
         Route::Downloads(_) => Some(Command::LoadWishlist),
         Route::Stats => Some(Command::LoadStats(Default::default())),
         Route::History => Some(Command::LoadHistory),
-        Route::Mix { .. }
+        Route::Mix { world: Some(w), .. } => Some(Command::LoadWorld(w.clone())),
+        Route::Mix { world: None, .. }
         | Route::NewReleases
         | Route::Settings
         | Route::Lyrics
@@ -342,5 +343,19 @@ mod tests {
             load_for(&release(3)),
             Some(Command::LoadRelease(_))
         ));
+        assert_eq!(
+            load_for(&Route::Mix {
+                key: nikgob_view::MixKey::World(nikgob_view::WorldMix::Best),
+                world: Some("ost".into()),
+            }),
+            Some(Command::LoadWorld("ost".into()))
+        );
+        assert_eq!(
+            load_for(&Route::Mix {
+                key: nikgob_view::MixKey::Daily(0),
+                world: None,
+            }),
+            None
+        );
     }
 }

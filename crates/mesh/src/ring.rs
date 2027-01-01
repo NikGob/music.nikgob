@@ -92,7 +92,13 @@ pub fn verify_migration(old_ring: &Ring, from_ring: &str, to_ring: &str, issued_
     if from_ring != old_ring.public.to_string() || to_ring == from_ring {
         return false;
     }
-    signature(sig_old_ring).is_some_and(|sig| old_ring.public.verify(&migration_message(from_ring, to_ring, issued_ms), &sig).is_ok())
+    if !parse_id(to_ring).is_some_and(|k| to_ring == k.to_string()) {
+        return false;
+    }
+    signature(sig_old_ring).is_some_and(|sig| {
+        sig_old_ring == hex(&sig.to_bytes())
+            && old_ring.public.verify(&migration_message(from_ring, to_ring, issued_ms), &sig).is_ok()
+    })
 }
 
 impl RingMigration {
@@ -174,6 +180,9 @@ impl Cert {
     /// Signed by `ring`, as it says.
     pub fn verify(&self, ring: &PublicKey) -> bool {
         let (Some(node), Some(sig)) = (self.node_id(), signature(&self.sig)) else { return false };
+        if self.node != node.to_string() || self.sig != hex(&sig.to_bytes()) {
+            return false;
+        }
         ring.verify(&Self::message(&node, &self.name, self.kind, self.scope, self.issued_ms), &sig).is_ok()
     }
 }
@@ -202,6 +211,9 @@ impl Revocation {
 
     pub fn verify(&self, ring: &PublicKey) -> bool {
         let (Some(node), Some(sig)) = (parse_id(&self.node), signature(&self.sig)) else { return false };
+        if self.node != node.to_string() || self.sig != hex(&sig.to_bytes()) {
+            return false;
+        }
         ring.verify(&Self::message(&node, self.revoked_ms), &sig).is_ok()
     }
 }
@@ -794,5 +806,65 @@ pub(crate) mod tests {
         assert!(!a.merge(&[], std::slice::from_ref(&rev)));
         assert!(b.merge(&[], std::slice::from_ref(&rev)));
         assert_eq!(a.revoked, b.revoked);
+    }
+
+    #[test]
+    fn non_canonical_cert_revocation_and_migration_encodings_are_rejected() {
+        let ring_key = key(1);
+        let target_key = key(9);
+        let (pc, tv) = (key(2).public(), key(4).public());
+        let mut ring = Ring::create(&ring_key, &pc, "PC", MeshKind::Pc, 10);
+        let cert = Cert::issue(&ring_key, &tv, "TV", MeshKind::Tv, MeshScope::Guest, 20);
+        assert!(cert.verify(&ring_key.public()));
+        assert!(ring.merge(&[cert.clone()], &[]));
+
+        // Whitespace-padded or uppercase node/sig cannot bypass canonical equality
+        // or dodge revocation/dedup lookups.
+        let mut padded_node = cert.clone();
+        padded_node.node = format!(" {} ", cert.node);
+        assert!(!padded_node.verify(&ring_key.public()));
+        assert!(!ring.merge(&[padded_node], &[]));
+
+        let mut upper_node = cert.clone();
+        upper_node.node = cert.node.to_ascii_uppercase();
+        assert!(!upper_node.verify(&ring_key.public()));
+
+        let mut padded_sig = cert.clone();
+        padded_sig.sig = format!("{} ", cert.sig);
+        assert!(!padded_sig.verify(&ring_key.public()));
+
+        let mut upper_sig = cert.clone();
+        upper_sig.sig = cert.sig.to_ascii_uppercase();
+        assert!(!upper_sig.verify(&ring_key.public()));
+
+        let rev = Revocation::issue(&ring_key, &tv, 30);
+        assert!(rev.verify(&ring_key.public()));
+
+        let mut padded_rev_node = rev.clone();
+        padded_rev_node.node = format!(" {}", rev.node);
+        assert!(!padded_rev_node.verify(&ring_key.public()));
+
+        let mut upper_rev_sig = rev.clone();
+        upper_rev_sig.sig = rev.sig.to_ascii_uppercase();
+        assert!(!upper_rev_sig.verify(&ring_key.public()));
+
+        // Migration rejects non-canonical to_ring or sig_old_ring.
+        let target_ring = Ring::create(&target_key, &pc, "PC", MeshKind::Pc, 40);
+        let mig = RingMigration::new(&ring, &target_ring, &ring_key, 50, Vec::new());
+        assert!(verify_migration(&ring, &mig.from_ring, &mig.to_ring, mig.issued_ms, &mig.sig_old_ring));
+        assert!(!verify_migration(
+            &ring,
+            &mig.from_ring,
+            &format!("{} ", mig.to_ring),
+            mig.issued_ms,
+            &mig.sig_old_ring
+        ));
+        assert!(!verify_migration(
+            &ring,
+            &mig.from_ring,
+            &mig.to_ring,
+            mig.issued_ms,
+            &mig.sig_old_ring.to_ascii_uppercase()
+        ));
     }
 }

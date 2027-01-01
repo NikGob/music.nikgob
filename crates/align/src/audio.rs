@@ -410,22 +410,20 @@ pub fn decode_for(path: &Path, target_rate: u32, max_channels: usize) -> Result<
     decode_with(path, Some(target_rate), None, max_channels, MAX_SECONDS, MAX_DECODE_BYTES)
 }
 
-/// Mirror-reflects a signed sample index into `[0, len)` without allocation.
+/// Mirror-reflects a signed sample index into `[0, len)` in O(1) without allocation.
 #[inline]
-pub fn reflect_index(mut idx: isize, len: usize) -> usize {
+pub fn reflect_index(idx: isize, len: usize) -> usize {
     if len <= 1 {
         return 0;
     }
-    let last = (len - 1) as isize;
-    while idx < 0 || idx > last {
-        if idx < 0 {
-            idx = -idx;
-        }
-        if idx > last {
-            idx = 2 * last - idx;
-        }
+    let last = (len - 1) as i128;
+    let period = 2 * last;
+    let m = (idx as i128).rem_euclid(period);
+    if m > last {
+        (period - m) as usize
+    } else {
+        m as usize
     }
-    idx as usize
 }
 
 enum StereoBacking {
@@ -1192,5 +1190,52 @@ mod tests {
             leftovers.is_empty(),
             "spill file must be removed on drop: {leftovers:?}"
         );
+    }
+
+    #[test]
+    fn reflect_index_is_o1_and_matches_mirror_folding() {
+        fn ref_slow(mut idx: isize, len: usize) -> usize {
+            if len <= 1 {
+                return 0;
+            }
+            let last = (len - 1) as isize;
+            while idx < 0 || idx > last {
+                if idx < 0 {
+                    idx = -idx;
+                }
+                if idx > last {
+                    idx = 2 * last - idx;
+                }
+            }
+            idx as usize
+        }
+
+        for len in [0usize, 1, 2, 3, 10] {
+            for idx in -40isize..=40 {
+                let got = reflect_index(idx, len);
+                assert_eq!(got, ref_slow(idx, len), "len={len} idx={idx}");
+                if len > 0 {
+                    assert!(got < len);
+                }
+            }
+            for &extreme in &[
+                -1_000_000isize,
+                -374_850,
+                374_850,
+                1_000_000,
+                isize::MIN,
+                isize::MAX,
+            ] {
+                let got = reflect_index(extreme, len);
+                if len == 0 {
+                    assert_eq!(got, 0);
+                } else {
+                    assert!(got < len, "len={len} extreme={extreme} got={got}");
+                }
+            }
+        }
+        assert_eq!(reflect_index(374_850, 2), 0);
+        assert_eq!(reflect_index(374_851, 2), 1);
+        assert_eq!(reflect_index(-374_851, 2), 1);
     }
 }

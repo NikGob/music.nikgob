@@ -145,7 +145,7 @@ mod enrich;
 mod gain;
 mod hd_covers;
 mod heap;
-pub use heap::release_thread_memory;
+pub use heap::{release_thread_memory, tune_allocator};
 mod home;
 mod home_build;
 mod home_feed;
@@ -190,6 +190,9 @@ mod soulseek {
     impl SoulseekService {
         pub(crate) fn new(_library_dir: PathBuf, _state_dir: Option<PathBuf>) -> Self {
             Self
+        }
+        pub(crate) fn with_downloads_dir(self, _dir: Option<PathBuf>) -> Self {
+            self
         }
         pub(crate) fn phases(&self) -> HashMap<PathBuf, SlskPhase> {
             HashMap::new()
@@ -474,6 +477,61 @@ pub mod bench_hooks {
     pub fn stop_publish_recording() -> Vec<PublishSample> {
         RECORDING.store(false, Ordering::Release);
         std::mem::take(&mut *SAMPLES.lock())
+    }
+}
+
+struct RuntimeCacheEntry {
+    addr: usize,
+    state: std::sync::Weak<RwLock<ViewState>>,
+    cache_dir: PathBuf,
+}
+
+/// Authoritative `cache_dir` registered per live [`Runtime`] instance, keyed by
+/// the pinned heap address of its `ViewState` inside `Arc<RwLock<ViewState>>`
+/// alongside a `Weak` guard so dead runtimes are pruned and addresses can never
+/// collide across tests or restarts.
+static RUNTIME_CACHE_DIRS: parking_lot::Mutex<Vec<RuntimeCacheEntry>> =
+    parking_lot::Mutex::new(Vec::new());
+
+fn register_runtime_cache_dir(
+    addr: usize,
+    state: std::sync::Weak<RwLock<ViewState>>,
+    cache_dir: PathBuf,
+) {
+    let mut map = RUNTIME_CACHE_DIRS.lock();
+    map.retain(|e| e.addr != addr && e.state.strong_count() > 0);
+    map.push(RuntimeCacheEntry { addr, state, cache_dir });
+}
+
+fn unregister_runtime_cache_dir(addr: usize) {
+    let mut map = RUNTIME_CACHE_DIRS.lock();
+    map.retain(|e| e.addr != addr && e.state.strong_count() > 0);
+}
+
+fn runtime_cache_dir_for(addr: usize) -> Option<PathBuf> {
+    let mut map = RUNTIME_CACHE_DIRS.lock();
+    map.retain(|e| e.state.strong_count() > 0);
+    map.iter()
+        .find(|e| e.addr == addr && e.state.strong_count() > 0)
+        .map(|e| e.cache_dir.clone())
+}
+
+impl RuntimeHandle {
+    /// Authoritative ephemeral cache directory (`stems/`, `updates/`, `covers/`,
+    /// `stems-upload/`) configured for this runtime once the worker has
+    /// initialized, or `None` before worker startup finishes.
+    pub fn cache_dir(&self) -> Option<PathBuf> {
+        let addr = {
+            let guard = self.state();
+            std::ptr::from_ref(&*guard) as usize
+        };
+        runtime_cache_dir_for(addr)
+    }
+
+    /// Authoritative karaoke stems cache directory (`<cache_dir>/stems`)
+    /// configured for this runtime once the worker has initialized.
+    pub fn stems_dir(&self) -> Option<PathBuf> {
+        self.cache_dir().map(|d| d.join("stems"))
     }
 }
 
@@ -843,6 +901,8 @@ struct Worker {
     /// Mobile/Android stream-only download mode ([`RuntimeOptions::stream_only_downloads`]):
     /// no FLAC/lossless web sources, torrents, Soulseek, Prowlarr, or quality upgrades.
     pub(crate) stream_only_downloads: bool,
+    /// True when hosted by headless `nikgobd` (no GUI views to keep warm).
+    pub(crate) headless_daemon: bool,
     /// The sound lowered for a while ([`duck`]).
     duck: duck::DuckState,
     /// The local API's settings and the tokens' uses ([`api`]).
@@ -866,6 +926,19 @@ struct Worker {
     play_intent_gen: u64,
     /// Monotonic generation for Quick Connect TV pairing requests.
     tv_pair_gen: u64,
+    /// Currently running Quick Connect TV pairing task (aborted on cancel or superseding attempt).
+    tv_pair_task: Option<tokio::task::JoinHandle<()>>,
+    /// Registration key for [`RUNTIME_CACHE_DIRS`], removed on worker drop.
+    state_addr: usize,
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        if let Some(handle) = self.tv_pair_task.take() {
+            handle.abort();
+        }
+        unregister_runtime_cache_dir(self.state_addr);
+    }
 }
 
 /// Work a background thread hands back to the worker's loop: what it is
@@ -985,6 +1058,7 @@ impl Worker {
         options: RuntimeOptions,
     ) -> Self {
         let stream_only_downloads = options.stream_only_downloads;
+        let headless_daemon = options.headless_daemon;
         let (torrent_state, torrent_offline) = config
             .import
             .as_ref()
@@ -992,7 +1066,8 @@ impl Worker {
             .unwrap_or_default();
         let slsk_state = config.import.as_ref().map(|i| i.torrent_state_dir.with_file_name("soulseek"));
         let sharing = sharing::Sharing::new(config.import.as_ref().and_then(|i| i.torrent_state_dir.parent()));
-        let soulseek = soulseek::SoulseekService::new(config.library_dir.clone(), slsk_state);
+        let soulseek = soulseek::SoulseekService::new(config.library_dir.clone(), slsk_state)
+            .with_downloads_dir(config.import.as_ref().map(|i| i.config.downloads_dir.clone()));
         let streaming = streams::Streams::new(internal.clone());
         let analysis = analysis::FileAnalysis::new(internal.clone());
         let quality = quality::QualityJob::new(internal.clone());
@@ -1007,6 +1082,11 @@ impl Worker {
             .cache_dir
             .clone()
             .unwrap_or_else(|| data_dir.join("cache"));
+        let state_addr = {
+            let guard = state.read();
+            std::ptr::from_ref(&*guard) as usize
+        };
+        register_runtime_cache_dir(state_addr, Arc::downgrade(&state), cache_dir.clone());
         let karaoke_models_dir = models_dir.clone().unwrap_or_else(|| data_dir.join("models"));
         let updates_dir = cache_dir.join("updates");
         let home_keep_path = if options.cache_dir.is_some() || config.prefs_path.is_some() {
@@ -1073,19 +1153,20 @@ impl Worker {
 
         }
         config.library.set_album_likes_tracks(config.prefs.album_like_tracks);
-        let web = if stream_only_downloads {
+        let skip_download_sources = stream_only_downloads || (headless_daemon && import.is_none());
+        let web = if skip_download_sources {
             nikgob_sources::WebSources::empty()
         } else {
             search::web_sources_from(config.settings_path.as_deref())
         };
-        let sources_mtime = if stream_only_downloads {
+        let sources_mtime = if skip_download_sources {
             None
         } else {
             config.settings_path.as_ref().and_then(|p| {
                 std::fs::metadata(nikgob_sources::config::beside(p)).and_then(|m| m.modified()).ok()
             })
         };
-        let indexer = if stream_only_downloads {
+        let indexer = if skip_download_sources {
             None
         } else {
             search::indexer_from(config.settings_path.as_deref())
@@ -1221,6 +1302,7 @@ impl Worker {
             userdata_export: options.userdata_export,
             autostart_deferred: options.autostart,
             stream_only_downloads,
+            headless_daemon,
             duck: Default::default(),
             api: Default::default(),
             mesh: Default::default(),
@@ -1232,6 +1314,8 @@ impl Worker {
             cloud: cloud_backup::CloudBackupKeep::default(),
             play_intent_gen: 0,
             tv_pair_gen: 0,
+            tv_pair_task: None,
+            state_addr,
         }
     }
 
@@ -1362,7 +1446,9 @@ impl Worker {
         // The last run's home page at once from `home.json`; fresh home/library
         // loads arrive via `Command::LoadLibrary` + `Command::LoadHome` on
         // interactive startup, or wait until wake on cold `--autostart`.
-        self.show_kept_home();
+        if !self.headless_daemon {
+            self.show_kept_home();
+        }
         // Once each, after a backup: doubles of a song, an artist or an
         // album become one, and every album has a line per place it counts.
         self.lib.repair_catalog();
@@ -1546,7 +1632,9 @@ impl Worker {
                     self.maybe_export(false);
                     self.turn.lap("export");
                     self.save_prefs_due();
-                    self.keep_home_due();
+                    if !self.headless_daemon {
+                        self.keep_home_due();
+                    }
                     self.turn.lap("session");
                     self.stream_tick();
                     self.turn.lap("streams");
@@ -1558,7 +1646,7 @@ impl Worker {
                     self.turn.lap("mesh");
                     self.replica_tick();
                     self.turn.lap("replica");
-                    if !self.stream_only_downloads {
+                    if !self.stream_only_downloads && !self.headless_daemon {
                         self.reload_sources_file();
                     }
                     self.scrobble_retry_due();
@@ -1582,11 +1670,14 @@ impl Worker {
         self.flush_prefs_now();
         self.prefs_saver.shutdown();
         self.api_flush();
+        self.abort_tv_pair_task();
         self.mesh_flush();
         self.session_saved.flush();
         self.recs_flush_weights(true);
         self.niche_flush();
-        self.keep_home(true);
+        if !self.headless_daemon {
+            self.keep_home(true);
+        }
         self.maybe_export(true);
         self.playback.stop();
         self.shutdown_torrents();

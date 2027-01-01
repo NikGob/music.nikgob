@@ -118,7 +118,7 @@ pub fn group_albums(results: &[SearchResult]) -> Vec<AlbumResult> {
         let folder = r.folder();
         match out.iter_mut().find(|a| a.user == r.user && a.folder == folder) {
             Some(a) => {
-                a.size += r.size;
+                a.size = a.size.saturating_add(r.size);
                 a.files.push(r.clone());
             }
             None => out.push(AlbumResult {

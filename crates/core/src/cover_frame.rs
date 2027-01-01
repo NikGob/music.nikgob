@@ -62,6 +62,9 @@ pub fn content(width: u32, height: u32, rgba: &[u8]) -> Option<(u32, u32, u32, u
     }
     let bottom = (0..h).rev().take_while(|&y| row_bar(y)).count();
     let left = (0..w).take_while(|&x| col_bar(x)).count();
+    if left == w {
+        return None;
+    }
     let right = (0..w).rev().take_while(|&x| col_bar(x)).count();
     let min_v = (MIN_BAR * h as f32).ceil() as usize;
     let min_h = (MIN_BAR * w as f32).ceil() as usize;
@@ -70,7 +73,12 @@ pub fn content(width: u32, height: u32, rgba: &[u8]) -> Option<(u32, u32, u32, u
     if top + bottom + left + right == 0 {
         return uniform_pillarbox(w, h, rgba);
     }
-    let (cw, ch) = (w - left - right, h - top - bottom);
+    let (Some(cw), Some(ch)) = (
+        w.checked_sub(left.saturating_add(right)),
+        h.checked_sub(top.saturating_add(bottom)),
+    ) else {
+        return None;
+    };
     // What is left must still be a picture.
     if cw * 4 < w || ch * 4 < h {
         return None;
@@ -207,5 +215,18 @@ mod tests {
             }
         }
         assert_eq!(content(w, h, &out), Some((90, 0, 220, 400)));
+    }
+
+    #[test]
+    fn thin_bright_strip_in_dark_frame_does_not_underflow() {
+        let (w, h) = (1280u32, 720u32);
+        let mut out = vec![0u8; (w * h * 4) as usize];
+        // One bright row across a black 16:9 frame: row_bar(360) is false (top < h),
+        // while every column is >99% dark (left == w && right == w).
+        for px in 0..w {
+            let i = ((360 * w + px) * 4) as usize;
+            out[i..i + 4].copy_from_slice(&[255, 255, 255, 255]);
+        }
+        assert_eq!(content(w, h, &out), None);
     }
 }

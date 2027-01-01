@@ -931,11 +931,8 @@ fn cache_limits(ui: &mut Ui, state: &ViewState, p: &mut Prefs, loc: Locale) {
     rows::group(ui, st.group_cache_limits);
     rows::titles(ui);
     ui.scope(|ui| {
-        // The standard row learns its control width after the first frame.
-        // Use its stacked layout immediately for a column too small for a slider.
-        let full = rows::column_room(ui);
-        let minimum = rows::label_column(full) + 16.0 + 160.0 + 8.0 + rows::VALUE_W;
-        ui.set_max_width(if full < minimum { full.min(419.0) } else { full });
+        // Each slider decides when to stack using its own localized readout width.
+        ui.set_max_width(rows::column_room(ui));
         let streams = usage(loc, state.stream_cache_bytes, 0);
         if let Some(v) = rows::slider_note_with(
             ui,
@@ -1351,6 +1348,28 @@ mod tests {
                         }
                         assert!(screen.out.is_empty());
                     }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn unlimited_karaoke_cache_fits_one_line_on_first_frame_and_resize() {
+        let mut state = populated();
+        state.prefs.karaoke_cache_mb = KARAOKE_CACHE_MB_UNLIMITED;
+        for loc in [Locale::Ru, Locale::En] {
+            let mut screen = Screen::new(460.0, loc, true);
+            for width in [460.0, 840.0, 480.0, 420.0] {
+                screen.width = width;
+                screen.frame(&state, vec![]);
+                let value = screen.label(i18n::karaoke_in(loc).cache_unlimited).expect("cache readout");
+                assert!(value.height() <= TypeRole::BodyMedium.style().line_height + 1.0, "{loc:?} {width}: {value:?}");
+                let rows = settings_help::drawn_rows(&screen.ctx).1;
+                let row = rows.iter().find(|r| r.id == Id::KaraokeCache).unwrap();
+                let control = row.control.unwrap();
+                assert!(control.expand(1.0).contains_rect(value));
+                if width <= 460.0 {
+                    assert!(control.top() > row.button.bottom());
                 }
             }
         }

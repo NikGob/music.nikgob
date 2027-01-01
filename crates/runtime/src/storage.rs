@@ -45,6 +45,7 @@ type DiskPaths = Vec<(PathBuf, String)>;
 #[derive(Clone, Debug)]
 struct CachePaths {
     library_dir: PathBuf,
+    masters_dir: PathBuf,
     data_dir: PathBuf,
     cache_dir: PathBuf,
     models_dir: Option<PathBuf>,
@@ -111,12 +112,21 @@ impl Storage {
 
 impl Worker {
     fn storage_cache_paths(&self, library_dir: PathBuf) -> CachePaths {
+        let masters_dir = {
+            let m = self.state.read().prefs.masters_dir.clone();
+            if m.as_os_str().is_empty() {
+                library_dir.join(".musiclib").join("masters")
+            } else {
+                m
+            }
+        };
         let log_dir = self.log_dir.clone().or_else(|| {
             let candidate = self.data_dir.join("logs");
             candidate.is_dir().then_some(candidate)
         });
         CachePaths {
             library_dir,
+            masters_dir,
             data_dir: self.data_dir.clone(),
             cache_dir: self.cache_dir.clone(),
             models_dir: self.models_dir.clone(),
@@ -388,6 +398,11 @@ impl Worker {
         if report.stream_after.is_some() {
             // Reconcile against any stream-cache scan that was already in flight.
             self.publish_stream_cache();
+        }
+        if matches!(what, v::StorageCleanup::Covers | v::StorageCleanup::AllCaches)
+            && (report.freed_bytes > 0 || report.did_work)
+        {
+            self.res.invalidate();
         }
         #[cfg(feature = "align")]
         if report.reconcile_karaoke {
@@ -1323,9 +1338,12 @@ fn scan_temp_bytes_with_age(paths: &CachePaths, stale_age: Duration) -> u64 {
             }
         }
     }
-    if let Some(upload_dir) = real_sub_dir(&std::env::temp_dir(), &["nikgob-stems-upload"])
-        && let Ok(entries) = std::fs::read_dir(&upload_dir)
-    {
+    let upload_dirs = [
+        real_sub_dir(&paths.cache_dir, &["stems-upload"]),
+        real_sub_dir(&std::env::temp_dir(), &["nikgob-stems-upload"]),
+    ];
+    for upload_dir in upload_dirs.into_iter().flatten() {
+        let Ok(entries) = std::fs::read_dir(&upload_dir) else { continue };
         for e in entries.flatten() {
             let Ok(kind) = e.file_type() else { continue };
             if !kind.is_file() {
@@ -1472,9 +1490,12 @@ fn clear_temp_with_age(paths: &CachePaths, stale_age: Duration) -> (u64, bool) {
             }
         }
     }
-    if let Some(upload_dir) = real_sub_dir(&std::env::temp_dir(), &["nikgob-stems-upload"])
-        && let Ok(entries) = std::fs::read_dir(&upload_dir)
-    {
+    let upload_dirs = [
+        real_sub_dir(&paths.cache_dir, &["stems-upload"]),
+        real_sub_dir(&std::env::temp_dir(), &["nikgob-stems-upload"]),
+    ];
+    for upload_dir in upload_dirs.into_iter().flatten() {
+        let Ok(entries) = std::fs::read_dir(&upload_dir) else { continue };
         for e in entries.flatten() {
             let Ok(kind) = e.file_type() else { continue };
             if !kind.is_file() {
@@ -1647,8 +1668,13 @@ fn run_clean_storage(lib: &Library, paths: &CachePaths, what: v::StorageCleanup)
         }
         v::StorageCleanup::DatabaseAndLogs => {
             let (log_f, log_p) = clear_archived_logs(paths.log_dir.as_deref());
-            rep.freed_bytes = rep.freed_bytes.saturating_add(log_f);
+            let backup_f = lib.prune_old_backups();
+            rep.freed_bytes = rep
+                .freed_bytes
+                .saturating_add(log_f)
+                .saturating_add(backup_f);
             rep.partial |= log_p;
+            rep.did_work |= log_f > 0 || backup_f > 0;
             match lib.optimize_storage() {
                 Ok((db_f, db_p)) => {
                     rep.freed_bytes = rep.freed_bytes.saturating_add(db_f);
@@ -1657,7 +1683,7 @@ fn run_clean_storage(lib: &Library, paths: &CachePaths, what: v::StorageCleanup)
                 }
                 Err(e) => {
                     log::warn!("storage: optimize_storage failed: {e}");
-                    rep.failed = log_f == 0;
+                    rep.failed = log_f == 0 && backup_f == 0;
                     rep.partial = true;
                 }
             }
@@ -1666,7 +1692,11 @@ fn run_clean_storage(lib: &Library, paths: &CachePaths, what: v::StorageCleanup)
             let (cov_f, cov_p) = clear_covers(paths);
             let (tmp_f, tmp_p) = clear_temp_with_age(paths, TEMP_STALE_AGE);
             let (log_f, log_p) = clear_archived_logs(paths.log_dir.as_deref());
-            rep.freed_bytes = cov_f.saturating_add(tmp_f).saturating_add(log_f);
+            let backup_f = lib.prune_old_backups();
+            rep.freed_bytes = cov_f
+                .saturating_add(tmp_f)
+                .saturating_add(log_f)
+                .saturating_add(backup_f);
             rep.partial = cov_p || tmp_p || log_p;
             rep.did_work = rep.freed_bytes > 0;
             match lib.optimize_storage() {
@@ -1687,19 +1717,33 @@ fn run_clean_storage(lib: &Library, paths: &CachePaths, what: v::StorageCleanup)
 }
 
 /// One-shot cold-start disk hygiene run off the main loop: cleans stale `.part`
-/// and `tmp/cue` leftovers, enforces log directory budget, and prunes expired
+/// and `tmp/cue` leftovers, enforces log directory budget, rotates expired DB
+/// backups, sweeps dead-PID `nikgob-live-*.lock` files, and prunes expired
 /// ephemeral `meta` cache rows.
 fn run_cold_hygiene(lib: &Library, paths: &CachePaths) -> u64 {
     let (temp_freed, _) = clear_temp_with_age(paths, TEMP_STALE_AGE);
     let logs_freed = enforce_logs_hygiene(paths.log_dir.as_deref());
+    let backups_freed = lib.prune_old_backups();
+    let locks_removed = if paths.masters_dir.as_os_str().is_empty() {
+        0
+    } else {
+        nikgob_import::master_files::clean_stale_live_locks(
+            &[paths.masters_dir.as_path()],
+            TEMP_STALE_AGE,
+        )
+    };
     let _ = lib.prune_ephemeral_cache(14 * 86_400_000, 64);
-    let total = temp_freed.saturating_add(logs_freed);
-    if total > 0 {
+    let total = temp_freed
+        .saturating_add(logs_freed)
+        .saturating_add(backups_freed);
+    if total > 0 || locks_removed > 0 {
         log::info!(
-            "storage hygiene: freed {} B (temp {} B, logs {} B)",
+            "storage hygiene: freed {} B (temp {} B, logs {} B, backups {} B, live locks {})",
             total,
             temp_freed,
-            logs_freed
+            logs_freed,
+            backups_freed,
+            locks_removed
         );
     }
     total
@@ -2257,12 +2301,21 @@ mod tests {
         // Temp leftovers
         let part_file = lib_dir.join(".musiclib").join("replica").join("x.part");
         let cue_file = cache_dir.join("tmp").join("cue").join("chunk.wav");
+        let upload_dir = cache_dir.join("stems-upload");
+        std::fs::create_dir_all(&upload_dir).unwrap();
+        let upload_file = upload_dir.join("mesh-1-abc-1.audio");
         std::fs::write(&part_file, vec![0u8; 1_200]).unwrap();
         std::fs::write(&cue_file, vec![0u8; 800]).unwrap();
+        std::fs::write(&upload_file, vec![0u8; 500]).unwrap();
 
         let db_path = data_dir.join("library.sqlite");
         let lib = Library::open(&db_path).unwrap();
+        let old_backup = data_dir.join("after-takeout-import-20200101");
+        std::fs::create_dir_all(&old_backup).unwrap();
+        std::fs::write(old_backup.join("library.sqlite"), vec![0u8; 2_200]).unwrap();
+
         let paths = CachePaths {
+            masters_dir: lib_dir.join(".musiclib").join("masters"),
             library_dir: lib_dir,
             data_dir,
             cache_dir,
@@ -2279,13 +2332,18 @@ mod tests {
         assert_eq!(scanned.logs_clearable_bytes, 5_000);
         // Fresh temp files (< 24h) are NOT counted as stale temp yet.
         assert_eq!(scanned.temp_bytes, 0);
-        // With age 0, temp files ARE counted & cleaned.
-        assert_eq!(scan_temp_bytes_with_age(&paths, Duration::ZERO), 2_000);
+        // With age 0, temp files (including private stems-upload) ARE counted & cleaned.
+        assert_eq!(scan_temp_bytes_with_age(&paths, Duration::ZERO), 2_500);
 
         let (temp_freed, temp_partial) = clear_temp_with_age(&paths, Duration::ZERO);
-        assert_eq!(temp_freed, 2_000);
+        assert_eq!(temp_freed, 2_500);
         assert!(!temp_partial);
-        assert!(!part_file.exists() && !cue_file.exists());
+        assert!(!part_file.exists() && !cue_file.exists() && !upload_file.exists());
+
+        // Cold hygiene rotates expired DB backups beside library.sqlite.
+        let cold_freed = run_cold_hygiene(&lib, &paths);
+        assert!(cold_freed >= 2_200, "cold hygiene must prune expired backups: {cold_freed}");
+        assert!(!old_backup.exists());
 
         let rep = run_clean_storage(&lib, &paths, v::StorageCleanup::AllCaches);
         assert!(!rep.failed);

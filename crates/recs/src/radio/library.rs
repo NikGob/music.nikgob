@@ -529,7 +529,7 @@ pub(super) struct Ranker<'a> {
 
 impl Ranker<'_> {
     fn value(&self, c: usize) -> f32 {
-        let relevance = self.weights.next.score(&self.model.features(&self.m, c));
+        let relevance = self.weights.next.clamped().score(&self.model.features(&self.m, c));
         let mut x = self.model.skip_features(&self.m, c, nikgob_core::model::EventContext::Radio);
         x[0] = 1.0;
         let p = self.model.skip_risk(c, self.weights.skip.p(&x)).min(0.99);

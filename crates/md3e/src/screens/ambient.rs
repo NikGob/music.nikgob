@@ -39,7 +39,7 @@ pub fn paint(ctx: &Context, painter: &Painter, rect: Rect, bass: f32, moving: bo
     let theme = Theme::get(ctx);
     let phase = drift(ctx, moving && !theme.reduced_motion);
     paint_at(ctx, painter, rect, bass, phase, strength);
-    if moving {
+    if moving && !theme.reduced_motion {
         // Clouds drift at 0.015-0.033 Hz (30-67 s/cycle); 30 Hz is indistinguishable
         // when ambient is the sole active visual while still riding 120+ Hz with fast widgets.
         ctx.request_repaint_after(std::time::Duration::from_millis(33));

@@ -298,15 +298,22 @@ impl Inner {
             .map_err(|e| IndexerError::Parse(format!("bad candidate handle: {e}")))?;
         let mut last = None;
         if let Some(download_url) = non_empty(handle.download_url) {
-            let url = Url::parse(&download_url)
-                .map_err(|e| IndexerError::Parse(format!("bad download URL: {e}")))?;
-            match self.download(url).await {
-                Ok(p) => return Ok(p),
-                // A wrong key is wrong for the magnet link too.
-                Err(e @ IndexerError::Unauthorized) => return Err(e),
+            if is_magnet(&download_url) {
+                return Ok(TorrentPayload::Magnet(download_url));
+            }
+            match Url::parse(&download_url) {
+                Ok(url) => match self.download(url).await {
+                    Ok(p) => return Ok(p),
+                    // A wrong key is wrong for the magnet link too.
+                    Err(e @ IndexerError::Unauthorized) => return Err(e),
+                    Err(e) => {
+                        log::info!("prowlarr: the .torrent did not come ({e}), trying the magnet");
+                        last = Some(e);
+                    }
+                },
                 Err(e) => {
-                    log::info!("prowlarr: the .torrent did not come ({e}), trying the magnet");
-                    last = Some(e);
+                    log::info!("prowlarr: bad download URL ({e}), trying the magnet");
+                    last = Some(IndexerError::Parse(format!("bad download URL: {e}")));
                 }
             }
         }
@@ -314,11 +321,13 @@ impl Inner {
             Some(magnet) if is_magnet(&magnet) => return Ok(TorrentPayload::Magnet(magnet)),
             // A Prowlarr link that answers with the magnet (or the file).
             Some(link) if link.starts_with("http://") || link.starts_with("https://") => {
-                let url = Url::parse(&link).map_err(|e| IndexerError::Parse(format!("bad magnet link: {e}")))?;
-                match self.download(url).await {
-                    Ok(p) => return Ok(p),
-                    Err(e @ IndexerError::Unauthorized) => return Err(e),
-                    Err(e) => last = Some(e),
+                match Url::parse(&link) {
+                    Ok(url) => match self.download(url).await {
+                        Ok(p) => return Ok(p),
+                        Err(e @ IndexerError::Unauthorized) => return Err(e),
+                        Err(e) => last = Some(e),
+                    },
+                    Err(e) => last = Some(IndexerError::Parse(format!("bad magnet link: {e}"))),
                 }
             }
             Some(_) => last = Some(IndexerError::Parse("magnetUrl is not a magnet link".into())),
@@ -485,6 +494,42 @@ mod tests {
         assert_eq!(
             p.inner.endpoint("api/v1/search").as_str(),
             "https://example.com/prowlarr/api/v1/search"
+        );
+    }
+
+    #[tokio::test]
+    async fn fetch_handles_magnet_download_url_and_invalid_url_fallback() {
+        let p = Prowlarr::new(&ProwlarrSettings {
+            url: "https://example.com".into(),
+            api_key: "k".into(),
+        })
+        .unwrap();
+        let h_magnet = CandidateHandle(
+            serde_json::to_string(&Handle {
+                download_url: Some("magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567".into()),
+                magnet_url: None,
+                info_hash: None,
+                title: None,
+            })
+            .unwrap(),
+        );
+        assert_eq!(
+            p.inner.fetch(&h_magnet).await.unwrap(),
+            TorrentPayload::Magnet("magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567".into())
+        );
+
+        let h_bad_url = CandidateHandle(
+            serde_json::to_string(&Handle {
+                download_url: Some(":::not-a-url:::".into()),
+                magnet_url: Some("http://[::1".into()),
+                info_hash: Some("0123456789abcdef0123456789abcdef01234567".into()),
+                title: Some("Fallback".into()),
+            })
+            .unwrap(),
+        );
+        assert_eq!(
+            p.inner.fetch(&h_bad_url).await.unwrap(),
+            TorrentPayload::Magnet("magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=Fallback".into())
         );
     }
 

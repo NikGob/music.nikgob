@@ -472,6 +472,7 @@ impl Worker {
             self.quality.kick();
         }
         if old.allow_bg_enrichment() != p.allow_bg_enrichment() {
+            self.update_enrichment();
             self.update_import_network();
         }
         self.import_prefs(&p);

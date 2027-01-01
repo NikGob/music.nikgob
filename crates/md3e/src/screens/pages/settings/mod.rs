@@ -368,7 +368,8 @@ pub(super) fn page(
         req.opacity = ui.opacity();
         // Трек · Текст · Главная · Альбом: which screen is on the stage,
         // and a way to look at any.
-        let labels: Vec<&str> = Scene::ALL.iter().map(|s| s.label()).collect();
+        let loc = rows::current_locale(&ctx);
+        let labels = Scene::ALL.map(|s| s.label_in(loc));
         let at_scene = Scene::ALL.iter().position(|s| *s == req.scene).unwrap_or(0);
         let mut bui = ui.new_child(UiBuilder::new().max_rect(buttons).id_salt(("settings-stage-scenes", tab)));
         if let Some(n) = connected(&mut bui, egui::Id::new("settings-stage-scene"), &labels, at_scene, &[]).0 {
@@ -404,7 +405,7 @@ fn option_prefs(id: Id, p: &Prefs, i: usize) -> Option<Prefs> {
         // The presets offer their own (the chevron's «Свои» too); the
         // sections of Главная are places, not values.
         Id::Preset(_) | Id::HomeSections => None,
-        _ if i < id.choices().len() => {
+        _ if i < id.choices_in(p.resolved_locale()).len() => {
             let mut q = p.clone();
             id.choose(&mut q, i);
             Some(q)
@@ -567,14 +568,15 @@ fn restored(before: &Prefs, now: &Prefs) -> Prefs {
 /// «Настройки» on the left and «Просто · Подробно» on the right, with
 /// the switch on its own line when the two don't fit side by side.
 fn header(ui: &mut Ui, deep: bool) -> Option<bool> {
+    let loc = rows::current_locale(ui.ctx());
     let s = Theme::get(ui.ctx()).scheme;
-    let levels = i18n::settings();
+    let levels = i18n::settings_in(loc);
     let modes = [levels.level_simple, levels.level_deep];
     let w = ui.available_width();
     let toggle_w = super::connected_width(ui, &modes).min(w);
     let h = Size::S.height();
     let (line, _) = ui.allocate_exact_size(vec2(w, 40.0), Sense::hover());
-    let title = i18n::nav().settings;
+    let title = i18n::nav_in(loc).settings;
     let title_g = crate::typography::layout(ui.painter(), TypeRole::HeadlineMedium.style().job(title, s.on_surface));
     let title_w = title_g.size().x;
     ui.painter().galley(pos2(line.left(), line.center().y - title_g.size().y * 0.5), title_g, s.on_surface);
@@ -698,11 +700,6 @@ fn recs_patches(before: &Prefs, p: &Prefs) -> Vec<PrefPatch> {
         out.push(PrefPatch::KaraokeShowButton(p.karaoke_show_button));
     }
     out
-}
-
-/// «317 МБ», «1,1 ГБ».
-fn size_label(bytes: u64) -> String {
-    i18n::settings_tabs::fmt_size(bytes)
 }
 
 /// Commands from list items' trailing closures (they cannot borrow `out`).
@@ -880,14 +877,17 @@ mod tests {
     #[test]
     fn the_track_menu_has_its_row() {
         let ctx = context();
-        let state = crate::screens::sweep::survey_state();
+        let mut state = crate::screens::sweep::survey_state();
+        state.prefs.language = i18n::LangPref::Ru;
         let deep = drawn(&ctx, &state, settings_help::TAB_LOOK, true, 1280.0);
         let row = deep.iter().find(|r| r.id == Id::TrackMenu).expect("the row");
         assert_eq!((row.label.as_str(), row.group.as_str()), ("Меню трека", "Окно"));
         assert!(!drawn(&ctx, &state, settings_help::TAB_LOOK, false, 1280.0).iter().any(|r| r.id == Id::TrackMenu));
-        assert_eq!(look::track_menu_places().len(), nikgob_view::TrackMenuPlace::ALL.len());
-        let names: std::collections::BTreeSet<&str> = nikgob_view::TrackMenuItem::ALL.iter().map(|i| i.label()).collect();
-        assert_eq!(names.len(), nikgob_view::TrackMenuItem::ALL.len());
+        for loc in [i18n::Locale::Ru, i18n::Locale::En] {
+            assert_eq!(look::track_menu_places(loc).len(), nikgob_view::TrackMenuPlace::ALL.len());
+            let names: std::collections::BTreeSet<&str> = nikgob_view::TrackMenuItem::ALL.iter().map(|i| i.label_in(loc)).collect();
+            assert_eq!(names.len(), nikgob_view::TrackMenuItem::ALL.len());
+        }
     }
 
     /// A link to a row «Просто» does not show opens this visit in
@@ -1293,9 +1293,10 @@ mod tests {
             let simple: Vec<Id> = drawn(&ctx, &state, tab, false, 1280.0).into_iter().map(|r| r.id).collect();
             assert!(simple.contains(&Id::Preset(area)), "{area:?} in «Просто»");
         }
-        for tab in [settings_help::TAB_LOOK, settings_help::TAB_LYRICS] {
+        let st = i18n::settings_tabs_in(state.prefs.resolved_locale());
+        for (tab, group) in [(settings_help::TAB_LOOK, st.g_track_screen), (settings_help::TAB_LYRICS, st.g_lyrics_look)] {
             let rows = drawn(&ctx, &state, tab, true, 1280.0);
-            let staged: Vec<&DrawnRow> = rows.iter().filter(|r| r.group == "Экран трека" || r.group == "Вид текста").collect();
+            let staged: Vec<&DrawnRow> = rows.iter().filter(|r| r.group == group).collect();
             assert!(staged.len() > 10, "tab {tab}");
             for r in staged {
                 assert!(r.id.scene().is_some() && r.id.part().is_some(), "{:?}", r.id);
@@ -1334,13 +1335,14 @@ mod tests {
         let simple = drawn(&ctx, &state, settings_help::TAB_LOOK, false, 1280.0);
         let first = simple.first().expect("first row of TAB_LOOK");
         assert_eq!(first.id, Id::Language);
-        assert_eq!(first.group, "Тема");
+        assert_eq!(first.group, "Theme");
         assert_eq!(first.label, "Language");
 
         state.prefs.language = nikgob_view::LangPref::Ru;
         let deep = drawn(&ctx, &state, settings_help::TAB_LOOK, true, 1280.0);
         let first_deep = deep.first().expect("first row of TAB_LOOK in deep mode");
         assert_eq!(first_deep.id, Id::Language);
+        assert_eq!(first_deep.group, "Тема");
         assert_eq!(first_deep.label, "Язык");
     }
 }

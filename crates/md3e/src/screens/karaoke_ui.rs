@@ -11,7 +11,7 @@ use std::f32::consts::{FRAC_PI_2, PI, TAU};
 
 use egui::{
     Align, Align2, Color32, Context, Id, Key, LayerId, Layout, Modifiers, Order, Painter, Pos2,
-    Rect, Response, Sense, Shape, Stroke, StrokeKind, Ui, UiBuilder, epaint::PathShape, pos2, vec2,
+    Rect, Response, Sense, Shape, Stroke, StrokeKind, Ui, UiBuilder, pos2, vec2,
 };
 use nikgob_core::i18n::{KaraokeStrings, Locale, karaoke_in};
 use nikgob_motion::Spring;
@@ -147,57 +147,6 @@ pub fn mic_glyph_outlined(painter: &Painter, rect: Rect, color: Color32) {
 /// Filled microphone glyph matching [`crate::components::Glyph`].
 pub fn mic_glyph_filled(painter: &Painter, rect: Rect, color: Color32) {
     paint_mic_glyph(painter, rect, color, true);
-}
-
-/// Draws a crisp Material Symbols Rounded bookmark glyph centred in `rect`
-/// (used for «Сохранить караоке» / pinned stems).
-pub fn paint_bookmark_glyph(painter: &Painter, rect: Rect, color: Color32, filled: bool) {
-    let scale = rect.width().min(rect.height()) / 24.0;
-    if scale <= 0.0 {
-        return;
-    }
-    let origin = pos2(
-        rect.center().x - scale * 12.0,
-        rect.center().y - scale * 12.0,
-    );
-    let p = |x: f32, y: f32| origin + vec2(x * scale, y * scale);
-    if filled {
-        // Rounded top header + two strictly convex trapezoids so the bottom V-notch stays crisp.
-        let top = Rect::from_min_max(p(6.0, 3.8), p(18.0, 8.2));
-        painter.rect_filled(top, 2.0 * scale, color);
-        painter.add(Shape::convex_polygon(
-            vec![p(6.0, 6.2), p(12.0, 6.2), p(12.0, 16.4), p(6.0, 20.0)],
-            color,
-            Stroke::NONE,
-        ));
-        painter.add(Shape::convex_polygon(
-            vec![p(12.0, 6.2), p(18.0, 6.2), p(18.0, 20.0), p(12.0, 16.4)],
-            color,
-            Stroke::NONE,
-        ));
-    } else {
-        let stroke = Stroke::new((1.85 * scale).max(1.0), color);
-        let pts = vec![
-            p(6.4, 5.8),
-            p(7.8, 4.4),
-            p(16.2, 4.4),
-            p(17.6, 5.8),
-            p(17.6, 19.6),
-            p(12.0, 16.4),
-            p(6.4, 19.6),
-        ];
-        painter.add(Shape::Path(PathShape::closed_line(pts, stroke)));
-    }
-}
-
-/// Outlined bookmark glyph matching [`crate::components::Glyph`].
-pub fn bookmark_glyph_outlined(painter: &Painter, rect: Rect, color: Color32) {
-    paint_bookmark_glyph(painter, rect, color, false);
-}
-
-/// Filled bookmark glyph matching [`crate::components::Glyph`].
-pub fn bookmark_glyph_filled(painter: &Painter, rect: Rect, color: Color32) {
-    paint_bookmark_glyph(painter, rect, color, true);
 }
 
 /// Draws a crisp Material Symbols Rounded «Чисто вокал» (vocals-only / acapella)
@@ -370,13 +319,6 @@ fn phase_is_error(phase: &KaraokePhase) -> bool {
         phase,
         KaraokePhase::Error(_) | KaraokePhase::Unavailable | KaraokePhase::NeedsPeer
     )
-}
-
-fn turn_off_label(loc: Locale) -> &'static str {
-    match loc {
-        Locale::Ru => "Выключить караоке",
-        Locale::En => "Turn off karaoke",
-    }
 }
 
 fn turn_off_short(loc: Locale) -> &'static str {
@@ -1794,7 +1736,7 @@ pub(crate) fn show_lyrics_control(
         }
         menu = menu
             .divider()
-            .item(MenuItem::new(turn_off_label(loc)).icon(Icon::Close))
+            .item(MenuItem::new(k.turn_off).icon(Icon::Close))
             .item(MenuItem::new(settings_label(loc)).icon(Icon::Settings));
 
         match menu.attach(&menu_resp) {
@@ -2275,7 +2217,7 @@ pub(crate) fn overlays(ctx: &Context, state: &ViewState, out: &mut Vec<Command>)
                         let off_label = if can_retry {
                             turn_off_short(loc)
                         } else {
-                            turn_off_label(loc)
+                            k.turn_off
                         };
                         if ui
                             .add(

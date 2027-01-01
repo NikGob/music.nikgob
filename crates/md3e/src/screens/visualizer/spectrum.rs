@@ -84,11 +84,21 @@ impl Spectrum {
                 self.peak[i] = (self.peak[i] - self.peak_v[i] * dt).max(self.shown[i]);
             }
         }
+        // Clear inactive tail slots when the window narrows so paused frames
+        // still settle to `still() == true` and widening never flashes stale bars.
+        for i in n..MAX {
+            self.shown[i] = 0.0;
+            self.fall[i] = 0.0;
+            self.peak[i] = 0.0;
+            self.peak_v[i] = 0.0;
+            self.hold[i] = 0.0;
+        }
     }
 
     /// Settled: every bar and peak down.
     pub fn still(&self) -> bool {
-        self.shown.iter().chain(&self.peak).all(|v| *v < REST)
+        let n = self.half.min(MAX);
+        self.shown[..n].iter().chain(&self.peak[..n]).all(|v| *v < REST)
     }
 
     pub fn paint(&self, painter: &Painter, rect: Rect, s: &ColorScheme) {
@@ -146,5 +156,23 @@ mod tests {
         assert_eq!(half_for(300.0), 12);
         assert_eq!(half_for(1280.0), 29);
         assert_eq!(half_for(5000.0), MAX);
+    }
+
+    #[test]
+    fn narrowing_window_still_settles_to_still() {
+        let mut sp = Spectrum::default();
+        let mut sig = Signal::default();
+        (sig.dt, sig.bands) = (1.0 / 60.0, vec![1.0; 64]);
+        sp.update(&sig, 1920.0, false);
+        assert!(sp.half > 30);
+        assert!(!sp.still());
+        // Narrow the window (e.g. exit fullscreen) and pause audio.
+        sig.bands.fill(0.0);
+        for _ in 0..180 {
+            sp.update(&sig, 1280.0, false);
+        }
+        assert!(sp.still(), "paused spectrum must settle after narrowing window");
+        assert!(sp.shown[sp.half..].iter().all(|&v| v == 0.0));
+        assert!(sp.peak[sp.half..].iter().all(|&v| v == 0.0));
     }
 }

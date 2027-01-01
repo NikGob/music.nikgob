@@ -17,7 +17,7 @@ use std::time::Duration;
 use super::{
     CopyTarget, JoinMePlateOpts, RENEW_BEFORE_MS, RENEW_EVERY_S, SheetView, TvPairSheet, action,
     awaiting_key_block, back_row, banner, caption, disclosure, heading, join_me_plate,
-    pairing_feedback, paragraph, primary, scan, spinner, wall_ms,
+    pairing_feedback, paragraph, peer_version_older_than, primary, scan, spinner, wall_ms,
 };
 use crate::text;
 
@@ -244,13 +244,7 @@ impl TvPairSheet {
                             if can_merge
                                 && mesh.nodes.iter().any(|node| {
                                     node.version.as_deref().is_some_and(|version| {
-                                        let raw = version.trim().trim_start_matches('v');
-                                        let mut parts = raw.split('.').filter_map(|part| part.parse::<u32>().ok());
-                                        match (parts.next(), parts.next(), parts.next()) {
-                                            (Some(0), Some(minor), Some(patch)) => (minor, patch) < (2, 6),
-                                            (Some(major), ..) => major < 1,
-                                            _ => true,
-                                        }
+                                        peer_version_older_than(version, (0, 2, 6))
                                     })
                                 })
                             {
@@ -267,6 +261,7 @@ impl TvPairSheet {
                                     .id_salt("phone-owner-merge");
                                 if ui.add(btn).clicked() && !working {
                                     self.cancel_invite(out);
+                                    self.switching_network = true;
                                     out.push(Command::MeshMergeInto { ticket: t.clone() });
                                     self.ticket.clear();
                                     self.pairing_active = true;

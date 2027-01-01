@@ -328,6 +328,7 @@ impl Library {
     /// The state of the library's files and texts; `examples` fake lossless
     /// files named at most.
     pub fn library_health(&self, examples: u32) -> Result<LibraryHealth> {
+        let me = self.device_id();
         self.read(|c| {
             let mut h = LibraryHealth {
                 tracks: count(c, "SELECT COUNT(*) FROM track WHERE deleted_at IS NULL")?,
@@ -354,9 +355,18 @@ impl Library {
                                                 AND COALESCE(json_extract(x.body, '$.weak'), 0) = 0)))",
                 )?,
                 masters: count(c, "SELECT COUNT(*) FROM master")?,
-                masters_without_replica: count(
-                    c,
-                    "SELECT COUNT(*) FROM master m WHERE NOT EXISTS(SELECT 1 FROM replica r WHERE r.file_hash = m.file_hash AND r.verified_at IS NOT NULL)",
+                masters_without_replica: c.query_row(
+                    "SELECT COUNT(*) FROM master m
+                      WHERE NOT EXISTS(
+                          SELECT 1 FROM replica r
+                           WHERE r.file_hash = m.file_hash
+                             AND r.verified_at IS NOT NULL
+                             AND r.node_id <> ?1
+                             AND (r.node_id LIKE 'cloud:%'
+                                  OR EXISTS (SELECT 1 FROM node n WHERE n.id = r.node_id AND n.scope = 'owner'))
+                      )",
+                    [me.as_str()],
+                    |r| r.get(0),
                 )?,
                 missing_files: count(
                     c,
@@ -797,5 +807,54 @@ mod tests {
         assert_eq!(format_group("FLAC"), "lossless");
         assert_eq!(format_group("opus"), "opus");
         assert_eq!(format_group("xyz"), "other");
+    }
+
+    #[test]
+    fn masters_without_replica_ignores_self_guest_and_unverified_receipts() {
+        use nikgob_core::model::{Master, Replica};
+        let lib = Library::open_in_memory().unwrap();
+        let a = lib.upsert_artist(&Artist::new("A")).unwrap();
+        let rel = lib.upsert_release(&Release::new("R", ArtistCredit::single("A", Some(a.id)))).unwrap();
+        let t = song(&lib, &a, &rel, "One", 100_000, Codec::Flac);
+        let hash = "a".repeat(64);
+        let m = Master {
+            track_id: t.id,
+            codec: Codec::Flac,
+            file_hash: hash.clone(),
+            size_bytes: 1_000,
+            origin: None,
+            file_path: None,
+            replicas: Vec::new(),
+        };
+        lib.put_master(&m).unwrap();
+        assert_eq!(lib.library_health(5).unwrap().masters_without_replica, 1);
+
+        // Self-receipt does not count as an off-device backup.
+        let me = lib.device_id();
+        lib.put_replica(&Replica { file_hash: hash.clone(), node_id: me, verified_at: Some(1) }).unwrap();
+        assert_eq!(lib.library_health(5).unwrap().masters_without_replica, 1);
+
+        // Guest peer and forgotten/unregistered peer do not count.
+        lib.put_nodes(&[crate::NodeRow { id: "guest-1".into(), name: "Guest".into(), kind: "phone".into(), scope: "guest".into(), profile: "full".into(), ..Default::default() }]).unwrap();
+        lib.put_replica(&Replica { file_hash: hash.clone(), node_id: "guest-1".into(), verified_at: Some(1) }).unwrap();
+        lib.put_replica(&Replica { file_hash: hash.clone(), node_id: "forgotten-peer".into(), verified_at: Some(1) }).unwrap();
+        assert_eq!(lib.library_health(5).unwrap().masters_without_replica, 1);
+
+        // Unverified owner peer does not count.
+        lib.put_nodes(&[crate::NodeRow { id: "owner-1".into(), name: "Pi".into(), kind: "pi".into(), scope: "owner".into(), profile: "full".into(), ..Default::default() }]).unwrap();
+        lib.put_replica(&Replica { file_hash: hash.clone(), node_id: "owner-1".into(), verified_at: None }).unwrap();
+        assert_eq!(lib.library_health(5).unwrap().masters_without_replica, 1);
+
+        // Verified owner peer counts.
+        lib.put_replica(&Replica { file_hash: hash.clone(), node_id: "owner-1".into(), verified_at: Some(2) }).unwrap();
+        assert_eq!(lib.library_health(5).unwrap().masters_without_replica, 0);
+
+        // Verified cloud replica also counts independently.
+        let t2 = song(&lib, &a, &rel, "Two", 100_000, Codec::Flac);
+        let hash2 = "b".repeat(64);
+        lib.put_master(&Master { track_id: t2.id, file_hash: hash2.clone(), ..m }).unwrap();
+        assert_eq!(lib.library_health(5).unwrap().masters_without_replica, 1);
+        lib.put_replica(&Replica { file_hash: hash2, node_id: "cloud:gdrive".into(), verified_at: Some(3) }).unwrap();
+        assert_eq!(lib.library_health(5).unwrap().masters_without_replica, 0);
     }
 }

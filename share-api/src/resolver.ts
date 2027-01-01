@@ -14,6 +14,14 @@ export interface ResolveInput {
 	tracks: TrackItem[];
 }
 
+export interface ResolveOptions {
+	/**
+	 * When true (untrusted callers), overwrite caller-supplied metadata with canonical
+	 * upstream provider metadata and reject verification if no provider confirmed it.
+	 */
+	canonicalize?: boolean;
+}
+
 export interface ResolveResult {
 	title: string;
 	artist: string;
@@ -157,18 +165,20 @@ export function parseMusicLinkHtml(html: string, kind: CardKind): {
 					(kind === 'album' && typ === 'MusicAlbum');
 				if (!matchesKind && !Array.isArray(rec.sameAs)) continue;
 
-				if (typeof rec.name === 'string' && !title) title = rec.name.trim();
-				if (typeof rec.isrcCode === 'string' && !isrc) isrc = rec.isrcCode.trim();
-				if (typeof rec.image === 'string' && !cover) {
-					cover = sanitizeCoverUrl(rec.image) ?? undefined;
-				}
-				if (rec.byArtist && typeof rec.byArtist === 'object' && !artist) {
-					const by = rec.byArtist as Record<string, unknown>;
-					if (typeof by.name === 'string') artist = by.name.trim();
-				}
-				if (rec.inAlbum && typeof rec.inAlbum === 'object' && !album) {
-					const al = rec.inAlbum as Record<string, unknown>;
-					if (typeof al.name === 'string') album = al.name.trim();
+				if (matchesKind) {
+					if (typeof rec.name === 'string' && !title) title = rec.name.trim();
+					if (typeof rec.isrcCode === 'string' && !isrc) isrc = rec.isrcCode.trim();
+					if (typeof rec.image === 'string' && !cover) {
+						cover = sanitizeCoverUrl(rec.image) ?? undefined;
+					}
+					if (rec.byArtist && typeof rec.byArtist === 'object' && !artist) {
+						const by = rec.byArtist as Record<string, unknown>;
+						if (typeof by.name === 'string') artist = by.name.trim();
+					}
+					if (rec.inAlbum && typeof rec.inAlbum === 'object' && !album) {
+						const al = rec.inAlbum as Record<string, unknown>;
+						if (typeof al.name === 'string') album = al.name.trim();
+					}
 				}
 				if (Array.isArray(rec.sameAs)) {
 					for (const u of rec.sameAs) {
@@ -292,14 +302,118 @@ function upgradeItunesArtwork(url: string | undefined): string | null {
 	return sanitizeCoverUrl(upgraded);
 }
 
+interface ItunesResolved {
+	appleUrl?: string;
+	coverUrl?: string;
+	title?: string;
+	artist?: string;
+	album?: string;
+	duration_ms?: number;
+	tracks?: TrackItem[];
+	direct?: boolean;
+}
+
+function extractAppleMusicLookupId(kind: CardKind, rawUrl: string): string | null {
+	try {
+		const u = new URL(rawUrl);
+		const host = u.hostname.toLowerCase();
+		if (host !== 'music.apple.com' && host !== 'geo.music.apple.com' && host !== 'itunes.apple.com') {
+			return null;
+		}
+		if (kind === 'track') {
+			const iParam = u.searchParams.get('i');
+			if (iParam && /^\d+$/.test(iParam)) return iParam;
+			const songMatch = /\/song\/(?:[^/]+\/)?(\d+)/i.exec(u.pathname);
+			return songMatch ? songMatch[1] : null;
+		}
+		if (kind === 'album') {
+			if (u.searchParams.get('i')) return null;
+			const albumMatch = /\/album\/(?:[^/]+\/)?(\d+)/i.exec(u.pathname);
+			return albumMatch ? albumMatch[1] : null;
+		}
+	} catch {
+		return null;
+	}
+	return null;
+}
+
 async function resolveItunes(
 	kind: CardKind,
 	artist: string,
 	title: string,
 	durationMs: number | null,
-	needTracks: boolean
-): Promise<{ appleUrl?: string; coverUrl?: string; tracks?: TrackItem[] }> {
-	if (kind === 'playlist' || !title) return {};
+	needTracks: boolean,
+	existingAppleUrl?: string
+): Promise<ItunesResolved> {
+	if (kind === 'playlist') return {};
+
+	if (existingAppleUrl) {
+		const id = extractAppleMusicLookupId(kind, existingAppleUrl);
+		if (id) {
+			const lookupUrl =
+				kind === 'album'
+					? `https://itunes.apple.com/lookup?id=${id}&entity=song&limit=100`
+					: `https://itunes.apple.com/lookup?id=${id}`;
+			const lookup = await fetchJson<{ results?: ItunesResult[] }>(lookupUrl, 3000);
+			const results = lookup?.results ?? [];
+			if (kind === 'album') {
+				const collection = results.find((r) => r.wrapperType === 'collection' && r.collectionName);
+				const songs = results.filter((r) => r.wrapperType === 'track' && r.trackName);
+				if (collection) {
+					const rawUrl = collection.collectionViewUrl;
+					const appleUrl = rawUrl
+						? sanitizeProviderUrl('apple_music', rawUrl.replace(/^https?:\/\/itunes\.apple\.com/i, 'https://music.apple.com')) ?? undefined
+						: sanitizeProviderUrl('apple_music', existingAppleUrl) ?? undefined;
+					const coverUrl = upgradeItunesArtwork(collection.artworkUrl100) ?? undefined;
+					let tracks: TrackItem[] | undefined;
+					if (needTracks && songs.length > 0) {
+						tracks = songs.map((s, idx) => {
+							const trackApple = s.trackViewUrl
+								? sanitizeProviderUrl('apple_music', s.trackViewUrl.replace(/^https?:\/\/itunes\.apple\.com/i, 'https://music.apple.com'))
+								: null;
+							return {
+								index: idx + 1,
+								title: s.trackName!.trim(),
+								artist: (s.artistName || collection.artistName || artist).trim(),
+								duration_ms: s.trackTimeMillis ?? null,
+								isrc: null,
+								links: trackApple ? { apple_music: trackApple } : undefined,
+								card_id: null
+							};
+						});
+					}
+					return {
+						appleUrl,
+						coverUrl,
+						title: collection.collectionName?.trim() || undefined,
+						artist: collection.artistName?.trim() || undefined,
+						tracks,
+						direct: true
+					};
+				}
+			} else {
+				const song = results.find((r) => r.wrapperType === 'track' && r.trackName);
+				if (song) {
+					const rawUrl = song.trackViewUrl;
+					const appleUrl = rawUrl
+						? sanitizeProviderUrl('apple_music', rawUrl.replace(/^https?:\/\/itunes\.apple\.com/i, 'https://music.apple.com')) ?? undefined
+						: sanitizeProviderUrl('apple_music', existingAppleUrl) ?? undefined;
+					const coverUrl = upgradeItunesArtwork(song.artworkUrl100) ?? undefined;
+					return {
+						appleUrl,
+						coverUrl,
+						title: song.trackName?.trim() || undefined,
+						artist: song.artistName?.trim() || undefined,
+						album: song.collectionName?.trim() || undefined,
+						duration_ms: song.trackTimeMillis ?? undefined,
+						direct: true
+					};
+				}
+			}
+		}
+	}
+
+	if (!title) return {};
 	const searchTitle = kind === 'album' ? cleanAlbumTitle(title) || title : title;
 	const query = [artist, searchTitle].filter(Boolean).join(' ').trim();
 	if (!query) return {};
@@ -341,7 +455,7 @@ async function resolveItunes(
 				return {
 					index: idx + 1,
 					title: s.trackName!.trim(),
-					artist: (s.artistName || artist).trim(),
+					artist: (s.artistName || hit.artistName || artist).trim(),
 					duration_ms: s.trackTimeMillis ?? null,
 					isrc: null,
 					links: trackApple ? { apple_music: trackApple } : undefined,
@@ -351,7 +465,16 @@ async function resolveItunes(
 		}
 	}
 
-	return { appleUrl, coverUrl, tracks };
+	return {
+		appleUrl,
+		coverUrl,
+		title: (kind === 'album' ? hit.collectionName : hit.trackName)?.trim() || undefined,
+		artist: hit.artistName?.trim() || undefined,
+		album: kind === 'track' ? hit.collectionName?.trim() || undefined : undefined,
+		duration_ms: kind === 'track' ? hit.trackTimeMillis ?? undefined : undefined,
+		tracks,
+		direct: false
+	};
 }
 
 async function resolveItunesByUpc(
@@ -361,7 +484,7 @@ async function resolveItunesByUpc(
 	artist: string,
 	durationMs: number | null,
 	needTracks: boolean
-): Promise<{ appleUrl?: string; coverUrl?: string; tracks?: TrackItem[] }> {
+): Promise<ItunesResolved> {
 	if (!upc || kind === 'playlist') return {};
 	const lookupOnce = async (country?: string) => {
 		const c = country ? `&country=${country}` : '';
@@ -370,7 +493,8 @@ async function resolveItunesByUpc(
 			3200
 		);
 	};
-	const data = (await lookupOnce())?.results?.length ? await lookupOnce() : await lookupOnce('RU');
+	const first = await lookupOnce();
+	const data = first?.results?.length ? first : await lookupOnce('RU');
 	const results = data?.results ?? [];
 	if (results.length === 0) return {};
 
@@ -392,7 +516,7 @@ async function resolveItunesByUpc(
 				return {
 					index: idx + 1,
 					title: s.trackName!.trim(),
-					artist: (s.artistName || artist).trim(),
+					artist: (s.artistName || collection?.artistName || artist).trim(),
 					duration_ms: s.trackTimeMillis ?? null,
 					isrc: null,
 					links: trackApple ? { apple_music: trackApple } : undefined,
@@ -400,7 +524,13 @@ async function resolveItunesByUpc(
 				};
 			});
 		}
-		return { appleUrl, coverUrl, tracks };
+		return {
+			appleUrl,
+			coverUrl,
+			title: collection?.collectionName?.trim() || undefined,
+			artist: collection?.artistName?.trim() || undefined,
+			tracks
+		};
 	}
 
 	const matchedSong = songs.find((s) => {
@@ -415,7 +545,14 @@ async function resolveItunesByUpc(
 			matchedSong.trackViewUrl.replace(/^https?:\/\/itunes\.apple\.com/i, 'https://music.apple.com')
 		) ?? undefined;
 	const coverUrl = upgradeItunesArtwork(matchedSong.artworkUrl100) ?? undefined;
-	return { appleUrl, coverUrl };
+	return {
+		appleUrl,
+		coverUrl,
+		title: matchedSong.trackName?.trim() || undefined,
+		artist: matchedSong.artistName?.trim() || undefined,
+		album: matchedSong.collectionName?.trim() || undefined,
+		duration_ms: matchedSong.trackTimeMillis ?? undefined
+	};
 }
 
 interface DeezerTrack {
@@ -439,6 +576,21 @@ interface DeezerAlbum {
 	tracks?: { data?: DeezerTrack[] };
 }
 
+interface DeezerResolved {
+	deezerUrl?: string;
+	coverUrl?: string;
+	title?: string;
+	artist?: string;
+	album?: string;
+	duration_ms?: number;
+	isrc?: string;
+	upc?: string;
+	albumId?: number;
+	tracks?: TrackItem[];
+	albumTrackUrls?: string[];
+	direct?: boolean;
+}
+
 async function resolveDeezer(
 	kind: CardKind,
 	artist: string,
@@ -447,18 +599,10 @@ async function resolveDeezer(
 	durationMs: number | null,
 	existingDeezerUrl: string | undefined,
 	needTracks: boolean
-): Promise<{
-	deezerUrl?: string;
-	coverUrl?: string;
-	isrc?: string;
-	upc?: string;
-	albumId?: number;
-	tracks?: TrackItem[];
-	albumTrackUrls?: string[];
-}> {
+): Promise<DeezerResolved> {
 	if (kind === 'playlist') return {};
 
-	const mapDeezerAlbum = (al: DeezerAlbum) => {
+	const mapDeezerAlbum = (al: DeezerAlbum, direct: boolean): DeezerResolved => {
 		const coverUrl = sanitizeCoverUrl(al.cover_xl || al.cover_big) ?? undefined;
 		const rawTracks = (al.tracks?.data ?? []).filter((t) => t.title);
 		const albumTrackUrls = rawTracks
@@ -470,7 +614,7 @@ async function resolveDeezer(
 			tracks = rawTracks.map((t, idx) => ({
 				index: idx + 1,
 				title: t.title!.trim(),
-				artist: (t.artist?.name || artist).trim(),
+				artist: (t.artist?.name || al.artist?.name || artist).trim(),
 				duration_ms: t.duration ? t.duration * 1000 : null,
 				isrc: t.isrc || null,
 				links: t.id ? { deezer: `https://www.deezer.com/track/${t.id}` } : undefined,
@@ -480,9 +624,12 @@ async function resolveDeezer(
 		return {
 			deezerUrl: `https://www.deezer.com/album/${al.id}`,
 			coverUrl,
+			title: al.title?.trim() || undefined,
+			artist: al.artist?.name?.trim() || undefined,
 			upc: al.upc || undefined,
 			tracks,
-			albumTrackUrls
+			albumTrackUrls,
+			direct
 		};
 	};
 
@@ -490,7 +637,7 @@ async function resolveDeezer(
 		const m = /deezer\.com\/(?:[a-z]{2}\/)?album\/(\d+)/i.exec(existingDeezerUrl);
 		if (m) {
 			const al = await fetchJson<DeezerAlbum>(`https://api.deezer.com/album/${m[1]}`, 3000);
-			if (al && al.id) return mapDeezerAlbum(al);
+			if (al && al.id) return mapDeezerAlbum(al, true);
 		}
 	}
 
@@ -503,8 +650,13 @@ async function resolveDeezer(
 			return {
 				deezerUrl: `https://www.deezer.com/track/${tr.id}`,
 				coverUrl: sanitizeCoverUrl(tr.album?.cover_xl || tr.album?.cover_big) ?? undefined,
+				title: tr.title?.trim() || undefined,
+				artist: tr.artist?.name?.trim() || undefined,
+				album: tr.album?.title?.trim() || undefined,
+				duration_ms: tr.duration ? tr.duration * 1000 : undefined,
 				isrc: tr.isrc || isrc,
-				albumId: tr.album?.id
+				albumId: tr.album?.id,
+				direct: true
 			};
 		}
 	}
@@ -517,8 +669,13 @@ async function resolveDeezer(
 				return {
 					deezerUrl: `https://www.deezer.com/track/${tr.id}`,
 					coverUrl: sanitizeCoverUrl(tr.album?.cover_xl || tr.album?.cover_big) ?? undefined,
+					title: tr.title?.trim() || undefined,
+					artist: tr.artist?.name?.trim() || undefined,
+					album: tr.album?.title?.trim() || undefined,
+					duration_ms: tr.duration ? tr.duration * 1000 : undefined,
 					isrc: tr.isrc || undefined,
-					albumId: tr.album?.id
+					albumId: tr.album?.id,
+					direct: true
 				};
 			}
 		}
@@ -542,8 +699,13 @@ async function resolveDeezer(
 		return {
 			deezerUrl: `https://www.deezer.com/track/${hit.id}`,
 			coverUrl: sanitizeCoverUrl(hit.album?.cover_xl || hit.album?.cover_big) ?? undefined,
+			title: hit.title?.trim() || undefined,
+			artist: hit.artist?.name?.trim() || undefined,
+			album: hit.album?.title?.trim() || undefined,
+			duration_ms: hit.duration ? hit.duration * 1000 : undefined,
 			isrc: hit.isrc || undefined,
-			albumId: hit.album?.id
+			albumId: hit.album?.id,
+			direct: false
 		};
 	}
 
@@ -560,14 +722,23 @@ async function resolveDeezer(
 		if (!hit?.id) return {};
 		// Always fetch full album details to obtain UPC and track IDs for cross-platform resolution.
 		const full = await fetchJson<DeezerAlbum>(`https://api.deezer.com/album/${hit.id}`, 3000);
-		if (full && full.id) return mapDeezerAlbum(full);
+		if (full && full.id) return mapDeezerAlbum(full, false);
 		return {
 			deezerUrl: `https://www.deezer.com/album/${hit.id}`,
-			coverUrl: sanitizeCoverUrl(hit.cover_xl || hit.cover_big) ?? undefined
+			coverUrl: sanitizeCoverUrl(hit.cover_xl || hit.cover_big) ?? undefined,
+			title: hit.title?.trim() || undefined,
+			artist: hit.artist?.name?.trim() || undefined,
+			direct: false
 		};
 	}
 
 	return {};
+}
+
+interface YouTubeMusicResolved {
+	url: string;
+	title?: string;
+	artist?: string;
 }
 
 async function resolveYouTubeMusic(
@@ -575,7 +746,7 @@ async function resolveYouTubeMusic(
 	artist: string,
 	title: string,
 	durationMs: number | null
-): Promise<string | null> {
+): Promise<YouTubeMusicResolved | null> {
 	if (kind === 'playlist' || !title) return null;
 	const searchTitle = kind === 'album' ? cleanAlbumTitle(title) || title : title;
 	const query = [artist, searchTitle].filter(Boolean).join(' ').trim();
@@ -668,9 +839,14 @@ async function resolveYouTubeMusic(
 			if (!titlesMatch(title, gotTitle)) continue;
 
 			const subParts = sub.split(/\s*[•·]\s*/).filter(Boolean);
+			let matchedArtist: string | undefined;
 			if (artist) {
-				const artistOk = subParts.some((p) => artistsMatch(artist, p));
-				if (!artistOk) continue;
+				matchedArtist = subParts.find((p) => artistsMatch(artist, p));
+				if (!matchedArtist) continue;
+			} else {
+				matchedArtist = subParts.find(
+					(p) => !/^\d+:\d{2}$/.test(p) && !/^(song|album|single|ep|песня|альбом|сингл)$/i.test(p)
+				);
 			}
 
 			if (kind === 'track') {
@@ -685,18 +861,21 @@ async function resolveYouTubeMusic(
 					r.overlay?.musicItemThumbnailOverlayRenderer?.content?.musicPlayButtonRenderer?.playNavigationEndpoint
 						?.watchEndpoint?.videoId;
 				if (vid && /^[A-Za-z0-9_-]{11}$/.test(vid)) {
-					return sanitizeProviderUrl('youtube_music', `https://music.youtube.com/watch?v=${vid}`);
+					const clean = sanitizeProviderUrl('youtube_music', `https://music.youtube.com/watch?v=${vid}`);
+					if (clean) return { url: clean, title: gotTitle || undefined, artist: matchedArtist || undefined };
 				}
 			} else {
 				const pl =
 					r.overlay?.musicItemThumbnailOverlayRenderer?.content?.musicPlayButtonRenderer?.playNavigationEndpoint
 						?.watchPlaylistEndpoint?.playlistId;
 				if (pl && /^[A-Za-z0-9_-]+$/.test(pl)) {
-					return sanitizeProviderUrl('youtube_music', `https://music.youtube.com/playlist?list=${pl}`);
+					const clean = sanitizeProviderUrl('youtube_music', `https://music.youtube.com/playlist?list=${pl}`);
+					if (clean) return { url: clean, title: gotTitle || undefined, artist: matchedArtist || undefined };
 				}
 				const browse = r.navigationEndpoint?.browseEndpoint?.browseId;
 				if (browse && /^[A-Za-z0-9_-]+$/.test(browse)) {
-					return sanitizeProviderUrl('youtube_music', `https://music.youtube.com/browse/${browse}`);
+					const clean = sanitizeProviderUrl('youtube_music', `https://music.youtube.com/browse/${browse}`);
+					if (clean) return { url: clean, title: gotTitle || undefined, artist: matchedArtist || undefined };
 				}
 			}
 		}
@@ -789,17 +968,38 @@ function buildVkSearchUrl(artist: string, title: string): string | null {
 	return `https://vk.com/audio?q=${encodeURIComponent(q)}`;
 }
 
-export async function resolveCardMetadata(input: ResolveInput): Promise<ResolveResult> {
-	const links: ServiceLinks = { ...input.links };
+export async function resolveCardMetadata(input: ResolveInput, opts?: ResolveOptions): Promise<ResolveResult> {
+	const canonicalize = Boolean(opts?.canonicalize);
+	const links: ServiceLinks = canonicalize ? {} : { ...input.links };
 	const providerLinks: ServiceLinks = {};
 	let verifiedByProvider = false;
 	let coverFromProvider = false;
 	let title = input.title;
 	let artist = input.artist;
-	let album = input.album;
-	let isrc = input.isrc;
-	let cover_url = input.cover_url;
-	let tracks = input.tracks.slice();
+	let album = canonicalize ? null : input.album;
+	let duration_ms = canonicalize ? null : input.duration_ms;
+	let isrc = canonicalize ? null : input.isrc;
+	let cover_url = canonicalize ? null : input.cover_url;
+	let tracks = canonicalize ? [] : input.tracks.slice();
+
+	let canonicalTitle: string | undefined;
+	let canonicalArtist: string | undefined;
+	let canonicalAlbum: string | undefined;
+	let canonicalDurationMs: number | undefined;
+	let directMetadataMismatch = false;
+	let searchMatchedCaller = false;
+
+	const adoptCanonical = (
+		meta: { title?: string; artist?: string; album?: string; duration_ms?: number } | null | undefined
+	) => {
+		if (!meta) return;
+		if (!canonicalTitle && meta.title) canonicalTitle = meta.title;
+		if (!canonicalArtist && meta.artist) canonicalArtist = meta.artist;
+		if (input.kind === 'track' && !canonicalAlbum && meta.album) canonicalAlbum = meta.album;
+		if (input.kind === 'track' && canonicalDurationMs === undefined && meta.duration_ms) {
+			canonicalDurationMs = meta.duration_ms;
+		}
+	};
 
 	const recordProviderLink = (k: ServiceKey, v: string | undefined | null) => {
 		if (!v) return;
@@ -817,16 +1017,33 @@ export async function resolveCardMetadata(input: ResolveInput): Promise<ResolveR
 			album: null,
 			duration_ms: input.duration_ms,
 			isrc: null,
-			cover_url,
-			links,
-			tracks,
+			cover_url: input.cover_url,
+			links: { ...input.links },
+			tracks: input.tracks.slice(),
 			verified: false,
 			provider_links: {},
 			cover_from_provider: false
 		};
 	}
 
-	const seedUrl = links.spotify || links.deezer || links.youtube_music || links.apple_music || links.soundcloud;
+	const seedUrl =
+		input.links.spotify ||
+		input.links.deezer ||
+		input.links.youtube_music ||
+		input.links.apple_music ||
+		input.links.soundcloud;
+	const existingDeezerUrl = canonicalize
+		? seedUrl && seedUrl === input.links.deezer
+			? input.links.deezer
+			: undefined
+		: input.links.deezer;
+	const existingAppleUrl = canonicalize
+		? seedUrl && seedUrl === input.links.apple_music
+			? input.links.apple_music
+			: undefined
+		: input.links.apple_music;
+	const deezerIsrcArg = canonicalize && seedUrl ? null : input.isrc;
+
 	const needTracks = input.kind === 'album' && tracks.length === 0;
 	const triedCross = new Set<string>();
 	// Keep total synchronous resolution within ~7.5s so the player's 12s timeout never fires prematurely.
@@ -852,14 +1069,18 @@ export async function resolveCardMetadata(input: ResolveInput): Promise<ResolveR
 		]);
 	};
 
-	const [cross1, itRes, dzRes, ytmUrl] = await Promise.all([
+	const [cross1, itRes, dzRes, ytmRes] = await Promise.all([
 		seedUrl ? runCrossResolvers(seedUrl) : Promise.resolve([null, null] as const),
-		resolveItunes(input.kind, artist, title, input.duration_ms, needTracks),
-		resolveDeezer(input.kind, artist, title, isrc, input.duration_ms, links.deezer, needTracks),
-		!links.youtube_music ? resolveYouTubeMusic(input.kind, artist, title, input.duration_ms) : Promise.resolve(null)
+		resolveItunes(input.kind, artist, title, input.duration_ms, needTracks, existingAppleUrl),
+		resolveDeezer(input.kind, artist, title, deezerIsrcArg, input.duration_ms, existingDeezerUrl, needTracks),
+		!input.links.youtube_music || canonicalize
+			? resolveYouTubeMusic(input.kind, artist, title, input.duration_ms)
+			: Promise.resolve(null)
 	]);
 
 	let [mlRes, slRes] = cross1;
+	let effectiveDzRes: DeezerResolved = dzRes;
+	let effectiveItRes: ItunesResolved = itRes;
 
 	const mergeCross = (
 		ml: ReturnType<typeof parseMusicLinkHtml> | null,
@@ -869,6 +1090,7 @@ export async function resolveCardMetadata(input: ResolveInput): Promise<ResolveR
 			for (const [k, v] of Object.entries(ml.links) as Array<[ServiceKey, string]>) {
 				recordProviderLink(k, v);
 			}
+			adoptCanonical(ml);
 			if (!title && ml.title) title = ml.title;
 			if (!artist && ml.artist) artist = ml.artist;
 			if (!album && ml.album) album = ml.album;
@@ -883,35 +1105,126 @@ export async function resolveCardMetadata(input: ResolveInput): Promise<ResolveR
 
 	mergeCross(mlRes, slRes);
 
-	recordProviderLink('apple_music', itRes.appleUrl);
-	recordProviderLink('deezer', dzRes.deezerUrl);
-	if (dzRes.isrc) {
-		if (!isrc) isrc = dzRes.isrc;
-		if (input.kind === 'track') verifiedByProvider = true;
+	// Adopt direct anchor lookups first so canonical metadata from a direct URL/ISRC
+	// takes precedence over untrusted caller text-search results.
+	if (dzRes.direct) {
+		recordProviderLink('deezer', dzRes.deezerUrl);
+		adoptCanonical(dzRes);
+		if (dzRes.isrc) {
+			if (!isrc) isrc = dzRes.isrc;
+			if (input.kind === 'track') verifiedByProvider = true;
+		}
 	}
-	recordProviderLink('youtube_music', ytmUrl);
+	if (itRes.direct) {
+		recordProviderLink('apple_music', itRes.appleUrl);
+		adoptCanonical(itRes);
+	}
+
+	// If canonicalizing an untrusted request and direct cross-resolvers only returned links
+	// (e.g. song.link without metadata), fetch canonical metadata from a verified provider link
+	// BEFORE checking for metadata mismatch or considering text-search results.
+	if (canonicalize && !canonicalTitle && budget(1000) >= 600) {
+		if (providerLinks.deezer && !effectiveDzRes.direct) {
+			const dzFallback = await resolveDeezer(input.kind, '', '', null, null, providerLinks.deezer, needTracks);
+			if (dzFallback.deezerUrl || dzFallback.title) {
+				effectiveDzRes = dzFallback;
+				recordProviderLink('deezer', dzFallback.deezerUrl);
+				adoptCanonical(dzFallback);
+				if (dzFallback.isrc) {
+					if (!isrc) isrc = dzFallback.isrc;
+					if (input.kind === 'track') verifiedByProvider = true;
+				}
+			}
+		}
+		if (!canonicalTitle && providerLinks.apple_music && !effectiveItRes.direct && budget(1000) >= 600) {
+			const itFallback = await resolveItunes(input.kind, '', '', null, needTracks, providerLinks.apple_music);
+			if (itFallback.appleUrl || itFallback.title) {
+				effectiveItRes = itFallback;
+				recordProviderLink('apple_music', itFallback.appleUrl);
+				adoptCanonical(itFallback);
+			}
+		}
+	}
+
+	if (canonicalize && (canonicalTitle || canonicalArtist)) {
+		const titleDiff = Boolean(input.title && canonicalTitle && !titlesMatch(input.title, canonicalTitle));
+		const artistDiff = Boolean(input.artist && canonicalArtist && !artistsMatch(input.artist, canonicalArtist));
+		directMetadataMismatch = titleDiff || artistDiff;
+		if (canonicalTitle) title = canonicalTitle;
+		if (canonicalArtist) artist = canonicalArtist;
+		else if (directMetadataMismatch) artist = '';
+		if (input.kind === 'track') {
+			album = canonicalAlbum ?? null;
+			duration_ms = canonicalDurationMs ?? null;
+		}
+	}
+
+	const blockUntrustedTextSearch =
+		directMetadataMismatch || (canonicalize && Boolean(seedUrl) && !canonicalTitle);
+
+	if (blockUntrustedTextSearch) {
+		if (!effectiveDzRes.direct) effectiveDzRes = {};
+		if (!effectiveItRes.direct) effectiveItRes = {};
+	} else {
+		if (!effectiveItRes.direct) {
+			recordProviderLink('apple_music', effectiveItRes.appleUrl);
+			if (effectiveItRes.appleUrl) {
+				adoptCanonical(effectiveItRes);
+				searchMatchedCaller = true;
+			}
+		}
+		if (!effectiveDzRes.direct) {
+			recordProviderLink('deezer', effectiveDzRes.deezerUrl);
+			if (effectiveDzRes.deezerUrl) {
+				adoptCanonical(effectiveDzRes);
+				searchMatchedCaller = true;
+			}
+			if (effectiveDzRes.isrc) {
+				if (!isrc) isrc = effectiveDzRes.isrc;
+				if (input.kind === 'track') verifiedByProvider = true;
+			}
+		}
+		if (ytmRes) {
+			recordProviderLink('youtube_music', ytmRes.url);
+			adoptCanonical(ytmRes);
+			searchMatchedCaller = true;
+		}
+	}
+
+	if (canonicalize && canonicalTitle) {
+		const titleDiff = Boolean(input.title && !titlesMatch(input.title, canonicalTitle));
+		const artistDiff = Boolean(input.artist && canonicalArtist && !artistsMatch(input.artist, canonicalArtist));
+		if (titleDiff || artistDiff) directMetadataMismatch = true;
+		title = canonicalTitle;
+		artist = canonicalArtist ?? (searchMatchedCaller ? input.artist : '');
+		if (input.kind === 'track') {
+			album = canonicalAlbum ?? null;
+			duration_ms = canonicalDurationMs ?? null;
+		}
+	}
 
 	// Pass 1b: UPC/GTIN lookup via iTunes (Apple Music) and Harmony (Spotify) in parallel.
 	// Catches regional & new releases where text search or song.link/musiclink.one miss Spotify or Apple Music.
-	let upcItRes: { appleUrl?: string; coverUrl?: string; tracks?: TrackItem[] } = {};
+	let upcItRes: ItunesResolved = {};
 	let harmonySpTracks: Array<{ title: string; url: string }> = [];
 	if ((!links.apple_music || !links.spotify) && budget(1000) >= 800) {
-		let upc = dzRes.upc;
-		if (!upc && input.kind === 'track' && dzRes.albumId && budget(1500) >= 600) {
-			const dzAl = await fetchJson<DeezerAlbum>(`https://api.deezer.com/album/${dzRes.albumId}`, budget(2200));
+		let upc = effectiveDzRes.upc;
+		if (!upc && input.kind === 'track' && effectiveDzRes.albumId && budget(1500) >= 600) {
+			const dzAl = await fetchJson<DeezerAlbum>(`https://api.deezer.com/album/${effectiveDzRes.albumId}`, budget(2200));
 			if (dzAl?.upc) upc = dzAl.upc;
 		}
 		if (upc && budget(1000) >= 600) {
 			const [itUpc, spUpc] = await Promise.all([
 				!links.apple_music
-					? resolveItunesByUpc(input.kind, upc, title, artist, input.duration_ms, input.kind === 'album' && tracks.length === 0)
-					: Promise.resolve({} as { appleUrl?: string; coverUrl?: string; tracks?: TrackItem[] }),
+					? resolveItunesByUpc(input.kind, upc, title, artist, duration_ms, input.kind === 'album' && tracks.length === 0)
+					: Promise.resolve({} as ItunesResolved),
 				!links.spotify
 					? resolveSpotifyViaHarmonyUpc(input.kind, upc, title)
 					: Promise.resolve({} as { spotifyUrl?: string; albumTrackUrls?: Array<{ title: string; url: string }> })
 			]);
 			upcItRes = itUpc;
 			recordProviderLink('apple_music', upcItRes.appleUrl);
+			adoptCanonical(upcItRes);
 			recordProviderLink('spotify', spUpc.spotifyUrl);
 			if (spUpc.albumTrackUrls?.length) harmonySpTracks = spUpc.albumTrackUrls;
 		}
@@ -937,7 +1250,7 @@ export async function resolveCardMetadata(input: ResolveInput): Promise<ResolveR
 	// Pass 3 (Albums): If Spotify album URL is still missing and budget remains, resolve via a track.
 	if (input.kind === 'album' && !links.spotify && budget(1500) >= 800) {
 		const sampleTrackUrl =
-			dzRes.albumTrackUrls?.[0] ||
+			effectiveDzRes.albumTrackUrls?.[0] ||
 			tracks.find((t) => t.links?.spotify || t.links?.deezer || t.links?.apple_music)?.links?.spotify ||
 			tracks.find((t) => t.links?.deezer)?.links?.deezer ||
 			tracks.find((t) => t.links?.apple_music)?.links?.apple_music;
@@ -964,9 +1277,10 @@ export async function resolveCardMetadata(input: ResolveInput): Promise<ResolveR
 		}
 	}
 
-	if (!input.title && title && !links.apple_music) {
-		const retryIt = await resolveItunes(input.kind, artist, title, input.duration_ms, input.kind === 'album' && tracks.length === 0);
+	if ((!input.title || directMetadataMismatch) && title && !links.apple_music) {
+		const retryIt = await resolveItunes(input.kind, artist, title, duration_ms, input.kind === 'album' && tracks.length === 0);
 		recordProviderLink('apple_music', retryIt.appleUrl);
+		adoptCanonical(retryIt);
 		if (!cover_url && retryIt.coverUrl) {
 			cover_url = retryIt.coverUrl;
 			coverFromProvider = true;
@@ -974,13 +1288,16 @@ export async function resolveCardMetadata(input: ResolveInput): Promise<ResolveR
 		if (tracks.length === 0 && retryIt.tracks?.length) tracks = retryIt.tracks;
 	}
 
-	if (!input.title && title && !links.youtube_music) {
-		const retryYtm = await resolveYouTubeMusic(input.kind, artist, title, input.duration_ms);
-		recordProviderLink('youtube_music', retryYtm);
+	if ((!input.title || directMetadataMismatch) && title && !links.youtube_music) {
+		const retryYtm = await resolveYouTubeMusic(input.kind, artist, title, duration_ms);
+		if (retryYtm) {
+			recordProviderLink('youtube_music', retryYtm.url);
+			adoptCanonical(retryYtm);
+		}
 	}
 
 	if (!cover_url) {
-		const foundCover = dzRes.coverUrl || itRes.coverUrl || upcItRes.coverUrl || mlRes?.cover || null;
+		const foundCover = effectiveDzRes.coverUrl || effectiveItRes.coverUrl || upcItRes.coverUrl || mlRes?.cover || null;
 		if (foundCover) {
 			cover_url = foundCover;
 			coverFromProvider = true;
@@ -988,8 +1305,8 @@ export async function resolveCardMetadata(input: ResolveInput): Promise<ResolveR
 	}
 
 	if (input.kind === 'album' && tracks.length === 0) {
-		if (dzRes.tracks && dzRes.tracks.length > 0) tracks = dzRes.tracks;
-		else if (itRes.tracks && itRes.tracks.length > 0) tracks = itRes.tracks;
+		if (effectiveDzRes.tracks && effectiveDzRes.tracks.length > 0) tracks = effectiveDzRes.tracks;
+		else if (effectiveItRes.tracks && effectiveItRes.tracks.length > 0) tracks = effectiveItRes.tracks;
 		else if (upcItRes.tracks && upcItRes.tracks.length > 0) tracks = upcItRes.tracks;
 	}
 
@@ -1001,6 +1318,17 @@ export async function resolveCardMetadata(input: ResolveInput): Promise<ResolveR
 			if (!match) return t;
 			return { ...t, links: { ...(t.links ?? {}), spotify: match.url } };
 		});
+	}
+
+	if (canonicalize) {
+		if (canonicalTitle) {
+			title = canonicalTitle;
+			artist = canonicalArtist ?? (searchMatchedCaller ? input.artist : '');
+			album = input.kind === 'track' ? canonicalAlbum ?? null : null;
+			duration_ms = input.kind === 'track' ? canonicalDurationMs ?? null : null;
+		} else if (!searchMatchedCaller) {
+			verifiedByProvider = false;
+		}
 	}
 
 	if (!links.vk_music && title) {
@@ -1015,7 +1343,7 @@ export async function resolveCardMetadata(input: ResolveInput): Promise<ResolveR
 		title: title || (input.kind === 'album' ? 'Альбом' : 'Трек'),
 		artist,
 		album,
-		duration_ms: input.duration_ms,
+		duration_ms,
 		isrc,
 		cover_url,
 		links,

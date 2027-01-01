@@ -450,6 +450,17 @@ impl Table {
                 Change::Nothing
             }
             _ => {
+                const MAX_NEARBY: usize = 64;
+                if !self.by_name.contains_key(fullname)
+                    && self.by_name.len() >= MAX_NEARBY
+                    && let Some(oldest) = self
+                        .by_name
+                        .iter()
+                        .min_by_key(|(_, s)| s.at)
+                        .map(|(k, _)| k.clone())
+                {
+                    self.by_name.remove(&oldest);
+                }
                 self.by_name.insert(fullname.to_owned(), seen);
                 Change::Changed
             }
@@ -724,5 +735,21 @@ mod tests {
         );
         assert_eq!(paired_v6.mesh_addrs, [ip("100.101.1.2"), ip("fd7a:115c:a1e0::2")]);
         assert_eq!(paired_v6.lan_subnets.len(), 2);
+    }
+
+    #[test]
+    fn discovery_table_caps_entries_and_evicts_oldest() {
+        let me = key(1).public();
+        let mut table = Table::default();
+        let t0 = Instant::now();
+        let addr: IpAddr = "192.168.1.50".parse().unwrap();
+        for i in 2u8..=80u8 {
+            let txt = Txt { id: key(i).public(), ring: None, prev: None, kind: MeshKind::Pc, port: 47220 };
+            let name = format!("peer-{i}._nikgob._udp.local.");
+            table.resolved(&name, txt, vec![addr], &me, t0 + Duration::from_secs(u64::from(i)));
+        }
+        assert!(table.by_name.len() <= 64);
+        assert!(table.by_name.contains_key("peer-80._nikgob._udp.local."));
+        assert!(!table.by_name.contains_key("peer-2._nikgob._udp.local."));
     }
 }

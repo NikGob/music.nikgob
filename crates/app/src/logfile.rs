@@ -57,7 +57,7 @@ const MAX_ARCHIVED_LOG_AGE_SECS: u64 = 14 * 24 * 60 * 60;
 // (a directive is a target prefix). RustyPipe's own records are its tracing
 // spans at level ERROR (noise that reads like failures); the youtube crate
 // logs every request and failure.
-const FILTER: &str = "warn,nikgob=info,nikgob_spotify=debug,nikgob_youtube=debug,nikgob_runtime::streams=debug,nikgob::streams=debug,nikgob::audio=debug,rustypipe=off,lofty=error,netwatch::netmon::windows=error";
+const FILTER: &str = "warn,nikgob=info,nikgob_spotify=debug,nikgob_youtube=debug,nikgob_runtime::streams=debug,nikgob::streams=debug,nikgob::audio=debug,rustypipe=off,lofty=error,netwatch::netmon::windows=error,netwatch::interfaces::windows=error,noq_proto::connection=error,symphonia_bundle_mp3::layer3=error,symphonia_metadata::id3v2=error";
 /// Targets whose records repeat without telling more: each message once.
 const ONCE: &[&str] = &["rustls_platform_verifier"];
 /// Records that say whose account it is: target, how the text starts, and
@@ -124,8 +124,41 @@ pub fn dir() -> PathBuf {
         .map_or_else(|| PathBuf::from(SUBDIR), |d| log_dir_for(d.state_dir(), d.data_local_dir()))
 }
 
-/// Moves pre-upgrade log files out of `legacy_dir` into `target_dir` without
-/// overwriting any log already present in `target_dir`.
+/// Returns `true` only when `a` and `b` are both regular files with byte-for-byte
+/// identical contents; any I/O error returns `false` conservatively.
+fn files_identical(a: &Path, b: &Path) -> bool {
+    use std::io::Read;
+
+    let (Ok(ma), Ok(mb)) = (std::fs::symlink_metadata(a), std::fs::symlink_metadata(b)) else {
+        return false;
+    };
+    if !ma.is_file() || !mb.is_file() || ma.len() != mb.len() {
+        return false;
+    }
+    let (Ok(mut fa), Ok(mut fb)) = (File::open(a), File::open(b)) else {
+        return false;
+    };
+    let mut ba = [0u8; 16 * 1024];
+    let mut bb = [0u8; 16 * 1024];
+    loop {
+        let Ok(na) = fa.read(&mut ba) else {
+            return false;
+        };
+        if na == 0 {
+            let Ok(nb) = fb.read(&mut bb[..1]) else {
+                return false;
+            };
+            return nb == 0;
+        }
+        if fb.read_exact(&mut bb[..na]).is_err() || ba[..na] != bb[..na] {
+            return false;
+        }
+    }
+}
+
+/// Moves pre-upgrade log files (core logs plus orphaned exported
+/// `music-nikgob-log-*.log` archives) out of `legacy_dir` into `target_dir`
+/// without overwriting any log already present in `target_dir`.
 fn migrate_legacy_logs(legacy_dir: &Path, target_dir: &Path) {
     if legacy_dir == target_dir {
         return;
@@ -142,6 +175,56 @@ fn migrate_legacy_logs(legacy_dir: &Path, target_dir: &Path) {
         if std::fs::rename(&src, &dst).is_err() && std::fs::copy(&src, &dst).is_ok() {
             let _ = std::fs::remove_file(&src);
         }
+    }
+    // Also migrate orphaned exported `music-nikgob-log-*.log` files left behind
+    // in a legacy Roaming `logs/` directory so `prune_logs_budget` manages them.
+    if let Ok(entries) = std::fs::read_dir(legacy_dir) {
+        for entry in entries.flatten() {
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if !kind.is_file() || kind.is_symlink() {
+                continue;
+            }
+            let file_name = entry.file_name();
+            let name = file_name.to_string_lossy();
+            if !(name.starts_with("music-nikgob-log-") && name.ends_with(".log")) {
+                continue;
+            }
+            let src = entry.path();
+            let mut dst = target_dir.join(&file_name);
+            if dst.exists() {
+                if files_identical(&src, &dst) {
+                    let _ = std::fs::remove_file(&src);
+                    continue;
+                }
+                let Some(stem) = name.strip_suffix(".log") else {
+                    continue;
+                };
+                let Some(unique) = (1u32..=16)
+                    .map(|n| {
+                        if n == 1 {
+                            target_dir.join(format!("{stem}-legacy.log"))
+                        } else {
+                            target_dir.join(format!("{stem}-legacy-{n}.log"))
+                        }
+                    })
+                    .find(|p| !p.exists())
+                else {
+                    continue;
+                };
+                dst = unique;
+            }
+            if std::fs::create_dir_all(target_dir).is_err() {
+                return;
+            }
+            if std::fs::rename(&src, &dst).is_err() && std::fs::copy(&src, &dst).is_ok() {
+                let _ = std::fs::remove_file(&src);
+            }
+        }
+    }
+    if legacy_dir.file_name().and_then(|n| n.to_str()) == Some(SUBDIR) {
+        let _ = std::fs::remove_dir(legacy_dir);
     }
 }
 
@@ -571,6 +654,10 @@ mod tests {
         say(log::Level::Info, "librqbit::session", "added torrent");
         say(log::Level::Warn, "lofty::id3::v2::read", "unknown frame");
         say(log::Level::Warn, "netwatch::netmon::windows", "Full(..)");
+        say(log::Level::Warn, "netwatch::interfaces::windows", "NoRoute");
+        say(log::Level::Warn, "noq_proto::connection", "failed closing path err=LastOpenPath");
+        say(log::Level::Warn, "symphonia_bundle_mp3::layer3", "invalid main_data_begin");
+        say(log::Level::Warn, "symphonia_metadata::id3v2", "fatal error reading id3v2 frame");
         say(log::Level::Warn, "librqbit::session", "a torrent warning");
         say(log::Level::Info, "nikgob_runtime::lyrics", "our info");
         say(log::Level::Info, "nikgob::player", "the app's info");
@@ -754,12 +841,13 @@ mod tests {
     #[test]
     fn legacy_logs_migrate_into_logs_folder_without_overwriting() {
         let root = tempfile::tempdir().unwrap();
-        let legacy = root.path().join("data");
+        let legacy = root.path().join("data").join(SUBDIR);
         let target = root.path().join("state").join(SUBDIR);
         std::fs::create_dir_all(&legacy).unwrap();
         std::fs::write(legacy.join(FILE), "old main log").unwrap();
         std::fs::write(legacy.join(format!("{FILE}.1")), "old rotated log").unwrap();
         std::fs::write(legacy.join(CRASH), "old crash log").unwrap();
+        std::fs::write(legacy.join("music-nikgob-log-20261224-005648.log"), "orphaned export").unwrap();
         // Pre-populate rotated log in target to ensure migration never clobbers it.
         std::fs::create_dir_all(&target).unwrap();
         std::fs::write(target.join(format!("{FILE}.1")), "existing rotated log").unwrap();
@@ -768,9 +856,46 @@ mod tests {
 
         assert!(!legacy.join(FILE).exists());
         assert!(!legacy.join(CRASH).exists());
+        assert!(!legacy.join("music-nikgob-log-20261224-005648.log").exists());
         assert_eq!(std::fs::read_to_string(target.join(FILE)).unwrap(), "old main log");
         assert_eq!(std::fs::read_to_string(target.join(CRASH)).unwrap(), "old crash log");
+        assert_eq!(
+            std::fs::read_to_string(target.join("music-nikgob-log-20261224-005648.log")).unwrap(),
+            "orphaned export"
+        );
         assert_eq!(std::fs::read_to_string(target.join(format!("{FILE}.1"))).unwrap(), "existing rotated log");
+
+        // A legacy `logs/` dir containing an identical collision, a distinct
+        // collision, and a fresh export deduplicates identical files, renames
+        // distinct collisions uniquely, and removes the emptied legacy dir.
+        let empty_legacy = root.path().join("roaming").join(SUBDIR);
+        std::fs::create_dir_all(&empty_legacy).unwrap();
+        std::fs::write(empty_legacy.join("music-nikgob-log-20261225-010203.log"), "second export").unwrap();
+        std::fs::write(empty_legacy.join("music-nikgob-log-20261224-005648.log"), "orphaned export").unwrap();
+        std::fs::write(target.join("music-nikgob-log-20261226-collision.log"), "target export").unwrap();
+        std::fs::write(empty_legacy.join("music-nikgob-log-20261226-collision.log"), "legacy distinct export").unwrap();
+        migrate_legacy_logs(&empty_legacy, &target);
+        assert!(!empty_legacy.exists(), "emptied legacy logs/ directory must be removed");
+        assert_eq!(
+            std::fs::read_to_string(target.join("music-nikgob-log-20261225-010203.log")).unwrap(),
+            "second export"
+        );
+        assert_eq!(
+            std::fs::read_to_string(target.join("music-nikgob-log-20261224-005648.log")).unwrap(),
+            "orphaned export"
+        );
+        assert!(
+            !target.join("music-nikgob-log-20261224-005648-legacy.log").exists(),
+            "identical collision must deduplicate without creating a -legacy copy"
+        );
+        assert_eq!(
+            std::fs::read_to_string(target.join("music-nikgob-log-20261226-collision.log")).unwrap(),
+            "target export"
+        );
+        assert_eq!(
+            std::fs::read_to_string(target.join("music-nikgob-log-20261226-collision-legacy.log")).unwrap(),
+            "legacy distinct export"
+        );
     }
 
     #[test]

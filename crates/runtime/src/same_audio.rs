@@ -305,10 +305,14 @@ impl Shared {
                         failed: None,
                     }
                 }
-                Err(CheckError::Stopped) => break,
+                Err(CheckError::Stopped) => {
+                    pacer.rest();
+                    break;
+                }
                 Err(CheckError::Unavailable(e)) => {
                     log::info!("same audio: skipping {}: {e}", path.display());
                     skip.insert(t.source_id);
+                    pacer.rest();
                     continue;
                 }
                 Err(CheckError::Undecodable(e)) => {
@@ -368,11 +372,16 @@ impl Shared {
                     Err(e) => log::warn!("one recording: linking {}: {e}", p.track_id),
                 }
             }
-            if let Err(e) = self.lib.mark_print_linked(p.source_id) {
+            let failed = if let Err(e) = self.lib.mark_print_linked(p.source_id) {
                 log::warn!("one recording: marking the print of {}: {e}", p.track_id);
+                true
+            } else {
+                false
+            };
+            pacer.rest();
+            if failed {
                 break;
             }
-            pacer.rest();
         }
         if linked > 0 {
             let _ = self.tx.send(Internal::SameAudio(Msg::Linked(linked)));
@@ -924,5 +933,60 @@ mod tests {
             fmt_failed_words_in(Locale::Ru, 3, &wrong).as_deref(),
             Some("В файле другая песня: «Сфотографирую» · не удалось ещё: 2")
         );
+    }
+
+    #[test]
+    fn missing_file_in_pass_releases_heavy_turn() {
+        let lib = Library::open_in_memory().unwrap();
+        let track = lib
+            .upsert_track(&nikgob_core::model::Track::new(
+                "Missing",
+                nikgob_core::model::ArtistCredit::single("Someone", None),
+            ))
+            .unwrap();
+        let src = nikgob_core::model::Source::new(
+            track.id,
+            nikgob_core::model::SourceKind::LocalFile,
+            "Music/missing.opus",
+            Codec::Opus,
+        );
+        let src_id = src.id;
+        lib.add_source(&src).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        let shared = Shared {
+            lib,
+            root: dir.path().to_path_buf(),
+            tx,
+            stop: AtomicBool::new(false),
+            playing: AtomicBool::new(false),
+            ids_due: AtomicBool::new(false),
+            wake: Mutex::new(Wake::default()),
+            cond: Condvar::new(),
+            idle: Duration::from_secs(60),
+        };
+        let mut pacer = Pacer::heavy(&shared.stop, "same audio missing test");
+        let mut skip = HashSet::new();
+        assert!(shared.pass(&mut skip, &mut pacer));
+        assert!(skip.contains(&src_id));
+        // `pacer` remains alive here (just like in `Shared::run` while sleeping in `pause(idle)`):
+        // skipping an unavailable file must have released the global Heavy turn.
+        assert_ne!(
+            crate::quiet::heavy().holder(),
+            Some("same audio missing test"),
+            "missing file leaked HeavyTurn while pacer is still alive"
+        );
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let mut acquired = false;
+        while std::time::Instant::now() < deadline {
+            if let Some(turn) = crate::quiet::heavy().try_acquire("other heavy job") {
+                turn.release(Duration::ZERO);
+                acquired = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(acquired, "another heavy job stayed blocked while pacer was still alive");
+        drop(pacer);
     }
 }

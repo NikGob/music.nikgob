@@ -109,12 +109,24 @@ export class Api {
         method: 'GET', headers: {
           Authorization: 'Bearer ' + this.token,
           Accept: 'image/*'
-        }, credentials: 'omit', redirect: 'error', cache: 'no-store', referrerPolicy: 'no-referrer'
+        }, credentials: 'omit', redirect: 'follow', cache: 'no-store', referrerPolicy: 'no-referrer'
       })
       const ok = response.ok ?? (response.status >= 200 && response.status < 300)
       if (!ok) return null
+      const ct = (response.headers?.get?.('content-type') || '').toLowerCase()
+      if (ct && (!ct.startsWith('image/') || ct.startsWith('image/svg'))) return null
       return await response.blob()
     } catch { return null }
+  }
+  async tracks(offset = 0, limit = 100, localOnly = false) {
+    const data = await this.json('tracks?offset=' + offset + '&limit=' + limit +
+      (localOnly ? '&local_only=1' : '') + '&sort=added')
+    return list(data.tracks).map(item)
+  }
+  async albums(offset = 0, limit = 50, localOnly = false) {
+    const data = await this.json('albums?offset=' + offset + '&limit=' + limit +
+      (localOnly ? '&local_only=1' : '') + '&sort=added')
+    return list(data.albums).map(item)
   }
   async playlists() { return list(await this.json('playlists')) }
   async track(id) { return item(await this.json('tracks/' + enc(id))) }
@@ -156,9 +168,23 @@ export class Api {
     requireValid(Number.isSafeInteger(entry) && entry >= 0)
     return stateOf(await this.json('queue/' + entry + '/play', {}))
   }
-  subscribe(receive, offline) {
-    let timer, reader, controller, closed = false, delay = 1000
+  subscribe(receive, offline, heartbeatMs = 45000) {
+    let timer, watchdog, reader, controller, closed = false, delay = 1000
+    const clearWatchdog = () => {
+      clearTimeout(watchdog)
+      watchdog = null
+    }
+    const armWatchdog = ctrl => {
+      clearWatchdog()
+      if (!Number.isFinite(heartbeatMs) || heartbeatMs <= 0) return
+      watchdog = setTimeout(() => {
+        if (closed || controller !== ctrl) return
+        ctrl.abort()
+        Promise.resolve(reader?.cancel?.()).catch(() => {})
+      }, heartbeatMs)
+    }
     const reconnect = () => {
+      clearWatchdog()
       if (closed) return
       offline()
       if (closed) return
@@ -167,7 +193,9 @@ export class Api {
     }
     const open = async () => {
       if (closed) return
-      controller = new AbortController()
+      const ctrl = new AbortController()
+      controller = ctrl
+      armWatchdog(ctrl)
       try {
         const response = await this.request(this.base + '/v1/events', {
           method: 'GET',
@@ -175,7 +203,7 @@ export class Api {
             Authorization: 'Bearer ' + this.token,
             Accept: 'text/event-stream'
           },
-          signal: controller.signal,
+          signal: ctrl.signal,
           credentials: 'omit', redirect: 'error', cache: 'no-store', referrerPolicy: 'no-referrer'
         })
         if (closed) {
@@ -185,6 +213,7 @@ export class Api {
         const ok = response.ok ?? (response.status >= 200 && response.status < 300)
         if (!ok) {
           if (response.status === 401 || response.status === 403) {
+            clearWatchdog()
             offline()
             closed = true
             return
@@ -198,6 +227,7 @@ export class Api {
           return
         }
         reader = response.body.getReader()
+        armWatchdog(ctrl)
         const decoder = new TextDecoder()
         let buffer = '', type = '', data = []
         const dispatch = () => {
@@ -229,6 +259,7 @@ export class Api {
             }
             break
           }
+          armWatchdog(ctrl)
           buffer += decoder.decode(result.value, {stream:true})
           let match
           while ((match = /\r\n|\n|\r(?!$)/.exec(buffer))) {
@@ -238,8 +269,9 @@ export class Api {
         }
         if (!closed) reconnect()
       } catch (error) {
-        if (!closed && !controller.signal.aborted) reconnect()
+        if (!closed) reconnect()
       } finally {
+        clearWatchdog()
         reader = null
       }
     }
@@ -247,6 +279,7 @@ export class Api {
     return () => {
       closed = true
       clearTimeout(timer)
+      clearWatchdog()
       controller?.abort()
       Promise.resolve(reader?.cancel()).catch(() => {})
     }

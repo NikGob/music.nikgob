@@ -212,7 +212,8 @@ fn mean(vs: &[Vector]) -> Option<Vector> {
 fn road(recs: &Recs<'_>, m: &UserModel, world: u64, own: &[usize]) -> Option<Vec<usize>> {
     let now = m.now();
     let core_of = |keep: &dyn Fn(usize) -> bool| -> Vec<usize> { own.iter().copied().filter(|&i| keep(i) && m.embedded_at(i).is_some()).collect() };
-    let mut core = core_of(&|i| m.tracks[i].liked(now) || m.tracks[i].aff_long(now) >= CORE_AFFINITY || recs.taste.affinity_at(i) >= CORE_AFFINITY);
+    let core_aff_long = (CORE_AFFINITY / 3.0).tanh();
+    let mut core = core_of(&|i| m.tracks[i].liked(now) || m.tracks[i].aff_long(now) >= core_aff_long || recs.taste.affinity_at(i) >= CORE_AFFINITY);
     if core.is_empty() {
         core = core_of(&|i| recs.taste.affinity_at(i) > 0.0);
     }

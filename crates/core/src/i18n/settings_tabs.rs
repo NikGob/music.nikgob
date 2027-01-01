@@ -417,7 +417,7 @@ pub static RU: SettingsTabsStrings = SettingsTabsStrings {
     logs_key_btn: "Ключ загрузки",
     logs_key_saved: "Ключ сохранён",
     logs_key_not_set: "Для загрузки нужен ключ",
-    logs_key_placeholder: "Введите ключ",
+    logs_key_placeholder: "Введи ключ",
     logs_key_help: "Ключ выдаётся разработчиком для отправки логов ссылкой. Без него можно сохранить файл локально.",
     logs_clear_key: "Удалить ключ",
     logs_copy_link: "Копировать ссылку",

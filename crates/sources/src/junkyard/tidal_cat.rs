@@ -194,7 +194,7 @@ impl TidalCatalogue {
             .await
             .map_err(unreachable)?;
         let status = resp.status();
-        let body = resp.text().await.map_err(unreachable)?;
+        let body = crate::http::read_text_capped(resp, crate::http::MAX_TEXT_BYTES).await?;
         if !status.is_success() {
             return Err(classify(status, &body, None));
         }
@@ -338,7 +338,7 @@ pub fn track_offer(provider: &str, prefix: &str, item: &TrackItem, allow_hires: 
         artist,
         track_title: Some(title),
         album: item.album.as_ref().map(|a| a.title.clone()).filter(|t| !t.is_empty()),
-        duration_ms: item.duration.map(|d| d * 1000),
+        duration_ms: item.duration.and_then(|d| d.checked_mul(1000)),
         isrc: item.isrc.clone(),
         scope: OfferScope::Track,
         format: Some(format),
@@ -367,7 +367,7 @@ pub fn album_offer(provider: &str, prefix: &str, item: &AlbumItem, allow_hires: 
         artist,
         track_title: None,
         album: Some(title),
-        duration_ms: item.duration.map(|d| d * 1000),
+        duration_ms: item.duration.and_then(|d| d.checked_mul(1000)),
         isrc: None,
         scope: OfferScope::Album,
         format: Some(format),
@@ -401,7 +401,7 @@ pub async fn read_with(http: &reqwest::Client, url: &str, token: Option<&str>) -
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.trim().parse::<u64>().ok())
         .map(Duration::from_secs);
-    let body = resp.text().await.map_err(unreachable)?;
+    let body = crate::http::read_text_capped(resp, crate::http::MAX_TEXT_BYTES).await?;
     Ok(Reply { status, body, retry_after })
 }
 

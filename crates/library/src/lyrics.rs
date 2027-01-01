@@ -187,6 +187,48 @@ fn clean_lyrics_line(raw: &str) -> String {
     out.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// Extracts plain searchable lyrics lines from a `lyrics_text.body` payload.
+///
+/// `lyrics_text.body` is normally serialized JSON (either an array of line
+/// objects `[{"text": "..."}]` or an object `{"lines": [{"text": "..."}], "plain": "..."}`).
+/// Scanning the raw JSON would match JSON keys/booleans and return truncated
+/// JSON snippets; non-JSON text falls back to `raw` as-is.
+fn lyrics_text_searchable(raw: &str) -> std::borrow::Cow<'_, str> {
+    let trimmed = raw.trim();
+    if !trimmed.starts_with('[') && !trimmed.starts_with('{') {
+        return std::borrow::Cow::Borrowed(raw);
+    }
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+        return std::borrow::Cow::Borrowed(raw);
+    };
+    let mut lines = Vec::new();
+    let collect_arr = |arr: &[serde_json::Value], out: &mut Vec<String>| {
+        for item in arr {
+            if let Some(text) = item.get("text").and_then(|v| v.as_str()) {
+                let t = text.trim();
+                if !t.is_empty() {
+                    out.push(t.to_owned());
+                }
+            }
+        }
+    };
+    match &val {
+        serde_json::Value::Array(arr) => collect_arr(arr, &mut lines),
+        serde_json::Value::Object(map) => {
+            if let Some(arr) = map.get("lines").and_then(|v| v.as_array()) {
+                collect_arr(arr, &mut lines);
+            }
+            if lines.is_empty()
+                && let Some(plain) = map.get("plain").and_then(|v| v.as_str())
+            {
+                return std::borrow::Cow::Owned(plain.to_owned());
+            }
+        }
+        _ => return std::borrow::Cow::Borrowed(raw),
+    }
+    std::borrow::Cow::Owned(lines.join("\n"))
+}
+
 /// Finds `needle` (already folded with [`fold_phrase`]) in raw lyrics text and
 /// returns a clean snippet of the matching line (or adjacent pair of lines).
 fn find_lyrics_snippet(raw: &str, needle: &str) -> Option<String> {
@@ -360,7 +402,8 @@ impl Library {
                     }
                     let source: String = row.get(1)?;
                     let body: String = row.get(2)?;
-                    if let Some(snippet) = find_lyrics_snippet(&body, &needle)
+                    let searchable = lyrics_text_searchable(&body);
+                    if let Some(snippet) = find_lyrics_snippet(&searchable, &needle)
                         && seen.insert(track_id)
                     {
                         out.push(LyricsPhraseHit {
@@ -775,5 +818,43 @@ mod tests {
         // Blank phrase or limit 0 yields empty.
         assert!(lib.search_lyrics_phrase("   ", 10).unwrap().is_empty());
         assert!(lib.search_lyrics_phrase("место", 0).unwrap().is_empty());
+    }
+
+    #[test]
+    fn search_lyrics_phrase_parses_json_lyrics_text_without_matching_json_keys() {
+        let lib = Library::open_in_memory().unwrap();
+        let a = local_track(&lib, "Synced JSON");
+        let b = local_track(&lib, "Genius Plain JSON");
+        lib.put_lyrics_text(
+            a.id,
+            "lyricsplus",
+            Some(r#"[{"start":{"secs":12},"text":"Midnight train to Georgia","words":[{"text":"Midnight"}]},{"start":{"secs":16},"text":"Going back to find"}]"#),
+        )
+        .unwrap();
+        lib.put_lyrics_text(
+            b.id,
+            "genius",
+            Some(r#"{"lines":[],"weak":false,"plain":"Hello darkness my old friend\nI came to talk"}"#),
+        )
+        .unwrap();
+
+        // JSON field names and literals must never produce false matches.
+        for noise in ["words", "secs", "start", "lines", "weak", "plain", "false"] {
+            assert!(
+                lib.search_lyrics_phrase(noise, 10).unwrap().is_empty(),
+                "JSON token `{noise}` must not match"
+            );
+        }
+
+        // Real lyric phrases match cleanly with human-readable snippets (including cross-line).
+        let hits = lib.search_lyrics_phrase("georgia going back", 10).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].track_id, a.id);
+        assert_eq!(hits[0].snippet, "Midnight train to Georgia / Going back to find");
+
+        let hits = lib.search_lyrics_phrase("old friend", 10).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].track_id, b.id);
+        assert_eq!(hits[0].snippet, "Hello darkness my old friend");
     }
 }

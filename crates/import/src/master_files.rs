@@ -27,6 +27,7 @@ use std::fs::{self, File};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::{Duration, SystemTime};
 
 
 use nikgob_core::model::{Master, ReleaseType, TrackId};
@@ -920,6 +921,130 @@ pub fn clean_stale_temps(root: &Path) -> Cleaned {
     out
 }
 
+/// Parses the PID from an exact `nikgob-live-<pid>.lock` filename.
+fn live_lock_pid(name: &str) -> Option<u32> {
+    let digits = name.strip_prefix("nikgob-live-")?.strip_suffix(".lock")?;
+    if digits.is_empty() || digits.len() > 10 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse().ok()
+}
+
+/// Collects PIDs that currently own any `.part` temp file made on `host` under
+/// `root` (matching the exact layout walked by [`clean_stale_temps`]).
+/// Propagates directory read and `file_type` errors so callers abort lock
+/// deletion conservatively rather than dropping a lock for an unreadable subtree.
+fn collect_temp_pids(root: &Path, host: &str, out: &mut HashSet<u32>) -> std::io::Result<()> {
+    fn walk(
+        dir: &Path,
+        host: &str,
+        depth: usize,
+        in_backup: bool,
+        out: &mut HashSet<u32>,
+    ) -> std::io::Result<()> {
+        for entry in fs::read_dir(long_path(dir))? {
+            let e = entry?;
+            let kind = e.file_type()?;
+            let name = e.file_name().to_string_lossy().into_owned();
+            let path = dir.join(&name);
+            if kind.is_dir() {
+                if depth == 0 && name == BACKUP_DIR {
+                    walk(&path, host, 1, true, out)?;
+                } else if depth < 4 && !in_backup {
+                    walk(&path, host, depth + 1, false, out)?;
+                }
+                continue;
+            }
+            if !kind.is_file() {
+                continue;
+            }
+            if let Some(temp) = temp_of(&name)
+                && temp.host == host
+            {
+                out.insert(temp.pid);
+            }
+        }
+        Ok(())
+    }
+    walk(root, host, 0, false, out)
+}
+
+/// Sweeps unlocked dead-PID `nikgob-live-<pid>.lock` files from the system
+/// temporary folder once they are at least `stale_age` old and no matching
+/// `.part` temp files for that PID remain under any root in `search_roots`.
+///
+/// Preserves [`pid_alive`] crash-recovery safety: if any non-empty configured
+/// root in `search_roots` is currently absent or unreadable (e.g. an unplugged
+/// external masters drive or permission error), nothing is removed so dead-PID
+/// `.part` files on that drive keep their lock marker until next mount.
+pub fn clean_stale_live_locks(search_roots: &[&Path], stale_age: Duration) -> usize {
+    clean_stale_live_locks_in(&std::env::temp_dir(), search_roots, stale_age)
+}
+
+fn clean_stale_live_locks_in(temp_dir: &Path, search_roots: &[&Path], stale_age: Duration) -> usize {
+    let Some(host) = host_tag() else {
+        return 0;
+    };
+    let mut referenced = HashSet::new();
+    for &root in search_roots {
+        if root.as_os_str().is_empty() {
+            continue;
+        }
+        if !long_path(root).is_dir() {
+            // An offline/unplugged masters root may still hold `.part` files
+            // referencing dead PIDs; never drop lock files while we cannot check it.
+            return 0;
+        }
+        if collect_temp_pids(root, host, &mut referenced).is_err() {
+            return 0;
+        }
+    }
+
+    let Ok(rd) = fs::read_dir(temp_dir) else {
+        return 0;
+    };
+    let own_pid = std::process::id();
+    let now = SystemTime::now();
+    let mut removed = 0usize;
+    for e in rd.flatten() {
+        let Ok(kind) = e.file_type() else { continue };
+        if !kind.is_file() || kind.is_symlink() {
+            continue;
+        }
+        let name = e.file_name();
+        let Some(pid) = live_lock_pid(&name.to_string_lossy()) else {
+            continue;
+        };
+        if pid == own_pid || referenced.contains(&pid) {
+            continue;
+        }
+        let Ok(meta) = e.metadata() else { continue };
+        if meta.len() != 0 {
+            continue;
+        }
+        if !stale_age.is_zero() {
+            let Ok(modified) = meta.modified() else { continue };
+            let Ok(age) = now.duration_since(modified) else { continue };
+            if age < stale_age {
+                continue;
+            }
+        }
+        let path = e.path();
+        let unlocked = match File::options().write(true).open(&path) {
+            Ok(f) => {
+                let ok = f.try_lock().is_ok();
+                drop(f);
+                ok
+            }
+            Err(_) => false,
+        };
+        if unlocked && fs::remove_file(&path).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
 /// Is `name` a database copy's own name, `library-YYYY-MM-DD.sqlite`?
 pub fn is_copy_name(name: &str) -> bool {
     let Some(day) = name.strip_prefix("library-").and_then(|n| n.strip_suffix(".sqlite")) else { return false };
@@ -1640,5 +1765,67 @@ mod tests {
         assert_eq!(v["path"], moved.to_string_lossy().as_ref());
         assert_eq!(v["quality_score"], 900);
         assert_eq!(v["track_id"], "t1");
+    }
+
+    #[test]
+    fn clean_stale_live_locks_removes_dead_unreferenced_locks_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake_temp = dir.path().join("tmp");
+        let masters = dir.path().join("masters");
+        fs::create_dir_all(&fake_temp).unwrap();
+        fs::create_dir_all(&masters).unwrap();
+
+        let own_pid = std::process::id();
+        let dead_pid = own_pid.wrapping_add(111_111);
+        let held_pid = own_pid.wrapping_add(222_222);
+        let ref_pid = own_pid.wrapping_add(333_333);
+
+        let own_lock = fake_temp.join(format!("nikgob-live-{own_pid}.lock"));
+        let dead_lock = fake_temp.join(format!("nikgob-live-{dead_pid}.lock"));
+        let held_lock = fake_temp.join(format!("nikgob-live-{held_pid}.lock"));
+        let ref_lock = fake_temp.join(format!("nikgob-live-{ref_pid}.lock"));
+        let other = fake_temp.join("unrelated.lock");
+        for p in [&own_lock, &dead_lock, &held_lock, &ref_lock, &other] {
+            write(p, b"");
+        }
+
+        // Hold an active lock on `held_lock` to simulate another running process.
+        let held_file = File::options().write(true).open(&held_lock).unwrap();
+        held_file.lock().unwrap();
+
+        // Leave a `.part` temp file in `masters` owned by `ref_pid` on this host.
+        let host = host_tag().expect("host tag present");
+        let ref_part = masters.join(format!("{MASTER_TEMP}{host}-{ref_pid}-0{TEMP_END}"));
+        write(&ref_part, b"partial");
+
+        // Fresh locks (< 1h) must not be touched when stale_age is 1h.
+        assert_eq!(
+            clean_stale_live_locks_in(&fake_temp, &[masters.as_path()], Duration::from_secs(3600)),
+            0
+        );
+        assert!(dead_lock.is_file());
+
+        // Missing/unplugged masters root or unreadable path must abort sweep conservatively.
+        let missing = dir.path().join("unplugged-drive");
+        assert!(collect_temp_pids(&missing, host, &mut HashSet::new()).is_err());
+        assert!(collect_temp_pids(&ref_part, host, &mut HashSet::new()).is_err());
+        assert_eq!(
+            clean_stale_live_locks_in(&fake_temp, &[missing.as_path()], Duration::ZERO),
+            0
+        );
+        assert!(dead_lock.is_file());
+
+        // With masters online and stale_age elapsed, ONLY `dead_lock` is removed.
+        assert_eq!(
+            clean_stale_live_locks_in(&fake_temp, &[masters.as_path()], Duration::ZERO),
+            1
+        );
+        assert!(!dead_lock.exists(), "unlocked dead-PID unreferenced lock removed");
+        assert!(own_lock.is_file(), "own PID lock preserved");
+        assert!(held_lock.is_file(), "actively locked file preserved");
+        assert!(ref_lock.is_file(), "lock with remaining .part file preserved");
+        assert!(other.is_file(), "unrelated file preserved");
+
+        drop(held_file);
     }
 }

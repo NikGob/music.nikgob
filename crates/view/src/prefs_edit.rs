@@ -18,10 +18,13 @@ impl Prefs {
     /// names them, so a field added later is covered without a list here.
     pub fn merge_edit(&mut self, before: &Prefs, after: &Prefs) {
         use serde_json::Value;
+        // Runtime-only `#[serde(skip)]` flags must survive the JSON merge round-trip.
+        let lastfm_auth_pending = self.lastfm_auth_pending;
         let (Ok(Value::Object(was)), Ok(Value::Object(now)), Ok(Value::Object(mut merged))) =
             (serde_json::to_value(before), serde_json::to_value(after), serde_json::to_value(&*self))
         else {
             *self = after.clone();
+            self.lastfm_auth_pending = lastfm_auth_pending;
             return;
         };
         let mut changed = false;
@@ -35,9 +38,15 @@ impl Prefs {
             return;
         }
         match serde_json::from_value::<Prefs>(Value::Object(merged)) {
-            Ok(p) => *self = p,
+            Ok(mut p) => {
+                p.lastfm_auth_pending = lastfm_auth_pending;
+                *self = p;
+            }
             // (A value that cannot be written as JSON, a NaN say.)
-            Err(_) => *self = after.clone(),
+            Err(_) => {
+                *self = after.clone();
+                self.lastfm_auth_pending = lastfm_auth_pending;
+            }
         }
     }
 
@@ -159,5 +168,15 @@ mod tests {
         assert_eq!(Prefs::first_start().lyrics_scale, 1.0);
         let saved = serde_json::to_value(Prefs { lyrics_scale: 0.9, ..Prefs::first_start() }).unwrap();
         assert_eq!(Prefs::from_json_lenient(saved).unwrap().lyrics_scale, 0.9);
+    }
+
+    #[test]
+    fn merge_edit_preserves_runtime_only_lastfm_auth_pending() {
+        let base = Prefs::default();
+        let mut runtime = Prefs { lastfm_auth_pending: true, ..base.clone() };
+        let edited = Prefs { scrobble_lastfm: !base.scrobble_lastfm, ..base.clone() };
+        PrefPatch::Edit { before: Box::new(base), after: Box::new(edited.clone()) }.apply(&mut runtime);
+        assert_eq!(runtime.scrobble_lastfm, edited.scrobble_lastfm);
+        assert!(runtime.lastfm_auth_pending, "Settings edit must not wipe pending Last.fm OAuth state");
     }
 }

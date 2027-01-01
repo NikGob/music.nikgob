@@ -286,7 +286,7 @@ fn url_expiry(url: &str) -> Option<std::time::SystemTime> {
         .find_map(|kv| kv.strip_prefix("expire="))?
         .parse()
         .ok()?;
-    Some(std::time::UNIX_EPOCH + Duration::from_secs(secs))
+    std::time::UNIX_EPOCH.checked_add(Duration::from_secs(secs))
 }
 
 /// The runtime every future of the service runs on.
@@ -1498,7 +1498,10 @@ impl StreamService for Youtube {
     }
 
     fn save_audio(&self, id: &str, dir: &Path) -> BoxFuture<'_, Result<PathBuf, StreamError>> {
-        let (id, dir) = (id.to_owned(), dir.to_owned());
+        let Some(safe_id) = cache::safe(id) else {
+            return Box::pin(async { Err(StreamError::Unavailable) });
+        };
+        let (id, dir) = (safe_id.to_owned(), dir.to_owned());
         let handle = self.runtime.handle().clone();
         self.run(move |inner| async move {
             let tags = Self::tags(&inner, &id).await;
@@ -2110,6 +2113,26 @@ mod tests {
         });
         // Opening does no network: an id that does not exist still opens.
         assert!(yt.open_audio("does-not-exist").is_ok());
+        drop(yt);
+    }
+
+    #[test]
+    fn save_audio_rejects_path_traversal_and_url_expiry_handles_overflow() {
+        assert_eq!(url_expiry("https://example.invalid/?expire=18446744073709551615"), None);
+        assert!(url_expiry("https://example.invalid/?expire=1700000000").is_some());
+
+        let tmp = tempfile::tempdir().unwrap();
+        let save_dir = tmp.path().join("downloads");
+        std::fs::create_dir_all(&save_dir).unwrap();
+        let victim = tmp.path().join("victim.raw.part");
+        std::fs::write(&victim, b"keep-me").unwrap();
+
+        let yt = Youtube::new(YoutubeConfig::new(tmp.path())).unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        for bad in ["../victim", "..\\victim", "/abs/path", "a/b", ""] {
+            assert_eq!(rt.block_on(yt.save_audio(bad, &save_dir)), Err(StreamError::Unavailable), "id={bad:?}");
+        }
+        assert_eq!(std::fs::read(&victim).unwrap(), b"keep-me");
         drop(yt);
     }
 }

@@ -119,7 +119,17 @@ impl Library {
                 None => {
                     if !has_local_source(tx, &cid)? {
                         write_stream_meta(tx, &song, Some(clip), false)?;
-                        for table in ["lyrics", "lyrics_text", "lyrics_pick", "analysis", "sound_embedding"] {
+                        for table in [
+                            "lyrics",
+                            "lyrics_text",
+                            "lyrics_pick",
+                            "lyrics_show",
+                            "lyrics_align",
+                            "lyrics_align_done",
+                            "analysis",
+                            "sound_embedding",
+                            "sound_sketch",
+                        ] {
                             tx.execute(&format!("DELETE FROM {table} WHERE track_id = ?1"), [&cid])?;
                         }
                     }

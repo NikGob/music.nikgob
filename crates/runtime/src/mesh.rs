@@ -768,7 +768,8 @@ impl Worker {
                 if snap.paired {
                     let mut write = rows_to_write(&snap, &self.mesh.rows, now);
                     let mut updated_peers: Vec<(String, i64)> = Vec::new();
-                    // Persist peer-chosen (or default ring-holder) profiles reported via presence.
+                    let mut updated_pins: Vec<(String, MeshPins)> = Vec::new();
+                    // Persist peer-chosen (or default ring-holder) profiles and pins reported via presence.
                     for n in &snap.nodes {
                         let v = &n.view;
                         let local_ts = self.mesh.profile_updated.get(&v.id).copied().unwrap_or(0);
@@ -778,6 +779,8 @@ impl Worker {
                             if v.profile_updated_ms > 0 {
                                 self.mesh.profile_updated.insert(v.id.clone(), v.profile_updated_ms);
                                 updated_peers.push((v.id.clone(), v.profile_updated_ms));
+                                set_pins(&mut self.mesh.settings.pins, &v.id, &v.pins);
+                                updated_pins.push((v.id.clone(), v.pins.clone()));
                             }
                             let key = v.profile.key();
                             if let Some(w) = write.iter_mut().find(|r| r.id == v.id) {
@@ -791,26 +794,39 @@ impl Worker {
                         }
                     }
                     let gone = rows_gone(&snap, &self.mesh.rows, &self.mesh.forgetting);
-                    if !updated_peers.is_empty() || !gone.is_empty() {
+                    if !updated_peers.is_empty() || !updated_pins.is_empty() || !gone.is_empty() {
                         let gone_set = gone.clone();
                         for g in &gone_set {
                             self.mesh.profile_updated.remove(g);
+                            self.mesh.settings.pins.retain(|p| p.node != *g);
                         }
-                        self.mesh_edit(move |m| {
-                            let mut changed = false;
-                            for (id, ts) in updated_peers {
-                                if m.profile_updated.get(&id).copied().unwrap_or(0) < ts {
-                                    m.profile_updated.insert(id, ts);
-                                    changed = true;
+                        if self.settings_path.is_some() {
+                            self.mesh_edit(move |m| {
+                                let mut changed = false;
+                                for (id, ts) in updated_peers {
+                                    if m.profile_updated.get(&id).copied().unwrap_or(0) < ts {
+                                        m.profile_updated.insert(id, ts);
+                                        changed = true;
+                                    }
                                 }
-                            }
-                            for g in gone_set {
-                                if m.profile_updated.remove(&g).is_some() {
-                                    changed = true;
+                                for (id, pins) in updated_pins {
+                                    if set_pins(&mut m.pins, &id, &pins) {
+                                        changed = true;
+                                    }
                                 }
-                            }
-                            changed
-                        });
+                                for g in gone_set {
+                                    if m.profile_updated.remove(&g).is_some() {
+                                        changed = true;
+                                    }
+                                    let before = m.pins.len();
+                                    m.pins.retain(|p| p.node != g);
+                                    if m.pins.len() != before {
+                                        changed = true;
+                                    }
+                                }
+                                changed
+                            });
+                        }
                     }
                     self.mesh_put(write);
                     self.mesh_remove(&gone);
@@ -1042,12 +1058,18 @@ impl Worker {
             self.storage_changed();
         }
         if changes.affects_library() || pictures {
-            self.load_library();
-            self.load_home();
-            if changes.affects_library() {
-                self.refresh_stream_page();
+            if self.headless_daemon {
+                if changes.affects_library() {
+                    self.recs_library_changed();
+                }
+            } else {
+                self.load_library();
+                self.load_home();
+                if changes.affects_library() {
+                    self.refresh_stream_page();
+                }
+                self.refresh_open_details_async(changes.affects_library());
             }
-            self.refresh_open_details_async(changes.affects_library());
         }
         if !changes.affects_library() && changes.history_events > 0 {
             self.home_input_changed();
@@ -1906,5 +1928,69 @@ mod tests {
         assert!(w.mesh.paused.is_empty(), "direct ring switch must clear previous ring's paused state");
         let db_ids: Vec<String> = lib.nodes().unwrap().into_iter().map(|r| r.id).collect();
         assert_eq!(db_ids, vec!["ring-b-pi"]);
+    }
+
+    #[test]
+    fn newer_remote_peer_pins_and_unpins_overwrite_stale_local_settings() {
+        use crate::{NullPlayback, RuntimeConfig};
+        use nikgob_library::Library;
+        use nikgob_view::{Prefs, ViewState};
+        use parking_lot::RwLock;
+
+        let dir = tempfile::tempdir().unwrap();
+        let settings_path = dir.path().join("settings.toml");
+        let lib = Library::open_in_memory().unwrap();
+        let pl = lib.create_playlist("Pinned").unwrap().id;
+        let state = Arc::new(RwLock::new(ViewState::default()));
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        let mut w = Worker::new(
+            RuntimeConfig {
+                library: lib,
+                library_dir: dir.path().to_path_buf(),
+                prefs: Prefs::default(),
+                prefs_path: None,
+                settings_path: Some(settings_path.clone()),
+                import: None,
+                streams: Vec::new(),
+            },
+            Box::new(NullPlayback),
+            state.clone(),
+            Arc::new(|| {}),
+            tx,
+        );
+
+        // Seed local stale pin for peer "pi" at T1 = 100.
+        w.mesh.profile_updated.insert("pi".into(), 100);
+        set_pins(&mut w.mesh.settings.pins, "pi", &MeshPins { liked: true, playlists: vec![pl] });
+        let mut s = Settings::default();
+        s.mesh.profile_updated.insert("pi".into(), 100);
+        set_pins(&mut s.mesh.pins, "pi", &MeshPins { liked: true, playlists: vec![pl] });
+        s.save(&settings_path).unwrap();
+
+        // Remote peer unpins everything at T2 = 200 > T1.
+        let mut pi = node("pi", "Pi", true);
+        pi.view.profile = MeshProfile::Favorites { cap_bytes: 16 << 30 };
+        pi.view.profile_updated_ms = 200;
+        pi.view.pins = MeshPins::default();
+        w.mesh_command(Command::MeshUpdate(Box::new(MeshSnapshot {
+            running: true,
+            paired: true,
+            ring_tag: Some("ring-a".into()),
+            ring_loaded: true,
+            ring_holder: true,
+            my_scope: MeshScope::Owner,
+            nodes: vec![pi],
+            ..Default::default()
+        })));
+
+        let view_pins = state.read().mesh.node("pi").unwrap().pins.clone();
+        assert_eq!(view_pins, MeshPins::default(), "remote unpin must propagate to view state");
+        let saved = Settings::load(&settings_path).unwrap();
+        assert_eq!(
+            pins_view(saved.mesh.pins.iter().find(|p| p.node == "pi")),
+            MeshPins::default(),
+            "remote unpin must persist to settings.toml"
+        );
+        assert_eq!(saved.mesh.profile_updated.get("pi").copied(), Some(200));
     }
 }

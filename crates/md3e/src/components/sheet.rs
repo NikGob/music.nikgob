@@ -485,7 +485,7 @@ impl SideSheet {
                                     IconButton::new(Icon::Close)
                                         .size(Size::S)
                                         .style(Style::Standard)
-                                        .tooltip("Close")
+                                        .tooltip(nikgob_core::i18n::common().close)
                                         .id_salt("sheet-close"),
                                 )
                             })
@@ -619,7 +619,7 @@ impl BottomSheet {
 
     /// Associates a caller-owned vertical `ScrollArea` (by its persistent `Id`)
     /// so body swipe-down triggers when that scroll area is at `offset.y <= 1.0`.
-    pub(crate) fn external_scroll(mut self, scroll_id: Id) -> Self {
+    pub fn external_scroll(mut self, scroll_id: Id) -> Self {
         self.external_scroll = Some(scroll_id);
         self
     }

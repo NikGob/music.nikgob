@@ -72,6 +72,7 @@ impl Bandcamp {
     }
 
     async fn page(&self, url: &str) -> Result<String, SourceError> {
+        crate::http::check_remote_url(url, &[&self.api])?;
         self.breaker.check()?;
         self.pace.wait().await;
         let r = get_page(&self.http, url, None).await.and_then(|body| {
@@ -109,7 +110,7 @@ impl Bandcamp {
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.trim().parse::<u64>().ok())
             .map(Duration::from_secs);
-        let text = resp.text().await.map_err(|e| SourceError::Unreachable(e.without_url().to_string()))?;
+        let text = crate::http::read_text_capped(resp, crate::http::MAX_TEXT_BYTES).await?;
         if is_bot_check(status, &text) || is_challenge(&text) {
             return Err(SourceError::Blocked(SCRIPT_CHECK.into()));
         }
@@ -130,8 +131,14 @@ impl Bandcamp {
             let body = self.page(&url).await?;
             let Some(stat) = stat_result(&body) else { return Err(SourceError::Parse("an unreadable download status".into())) };
             match (stat.result.as_str(), stat.download_url, stat.retry_url) {
-                ("ok", Some(file), _) => return Ok(file),
-                (_, _, Some(fresh)) if fresh != link => link = fresh,
+                ("ok", Some(file), _) => {
+                    crate::http::check_remote_url(&file, &[&self.api])?;
+                    return Ok(file);
+                }
+                (_, _, Some(fresh)) if fresh != link => {
+                    crate::http::check_remote_url(&fresh, &[&self.api])?;
+                    link = fresh;
+                }
                 _ => tokio::time::sleep(self.poll).await,
             }
         }

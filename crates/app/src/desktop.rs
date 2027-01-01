@@ -143,7 +143,11 @@ impl Desktop {
                         out.push(Command::ToggleShuffle);
                     }
                 }
-                np::Command::SetRepeat(_) => out.push(Command::CycleRepeat),
+                np::Command::SetRepeat(mode) => {
+                    for _ in 0..repeat_steps(state.player.repeat, mode) {
+                        out.push(Command::CycleRepeat);
+                    }
+                }
                 np::Command::Raise => req.show = true,
                 np::Command::Quit => req.quit = true,
                 np::Command::OpenUri(_) => {}
@@ -301,6 +305,23 @@ fn should_publish(
     (state_changed || (position_moved && position_due), metadata_changed)
 }
 
+/// How many `Command::CycleRepeat` steps advance `cur` to the OS media
+/// controls' requested `want` mode (`Off -> All -> One -> Off`).
+fn repeat_steps(cur: Repeat, want: np::Repeat) -> usize {
+    let target = match want {
+        np::Repeat::Off => Repeat::Off,
+        np::Repeat::Track => Repeat::One,
+        np::Repeat::Playlist => Repeat::All,
+    };
+    let mut steps = 0;
+    let mut r = cur;
+    while r != target && steps < 3 {
+        r = r.next();
+        steps += 1;
+    }
+    steps
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
@@ -399,5 +420,25 @@ mod tests {
         let prev_paused = published_of(&paused, t0);
         let seeked = snapshot(Some(&row), np::Playback::Paused, Duration::from_secs(12));
         assert_eq!(should_publish(Some(&prev_paused), &seeked, false, t0 + Duration::from_millis(16)), (true, false));
+    }
+
+    #[test]
+    fn repeat_steps_maps_every_mpris_smtc_mode_accurately() {
+        for cur in [Repeat::Off, Repeat::All, Repeat::One] {
+            for (want, expected) in [
+                (np::Repeat::Off, Repeat::Off),
+                (np::Repeat::Playlist, Repeat::All),
+                (np::Repeat::Track, Repeat::One),
+            ] {
+                let mut r = cur;
+                for _ in 0..repeat_steps(cur, want) {
+                    r = r.next();
+                }
+                assert_eq!(r, expected, "cur={cur:?}, want={want:?}");
+            }
+        }
+        assert_eq!(repeat_steps(Repeat::Off, np::Repeat::Off), 0);
+        assert_eq!(repeat_steps(Repeat::Off, np::Repeat::Track), 2);
+        assert_eq!(repeat_steps(Repeat::Off, np::Repeat::Playlist), 1);
     }
 }

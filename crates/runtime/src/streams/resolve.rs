@@ -1701,10 +1701,38 @@ impl Worker {
                 self.fail_youtube_save_resolve(item, None, !waiting_play);
             }
         }
-        if waiting_play
-            && let Some(via) = self.play_lookup(track, Duration::ZERO)
+        if let Some(e) = self
+            .playing
+            .filter(|e| e.track == track && self.playing_source.is_none())
         {
-            self.begin_resolve_on(track, via);
+            let paused = self.status == nikgob_view::Status::Paused;
+            let skip = self.tried.clone();
+            if let Some((req, source, kind)) = self.request_skipping(e, &skip) {
+                self.streaming.resolve_limit.retries.retain(|(t, _), _| *t != track);
+                self.start_with(e, req, source, kind);
+                if paused {
+                    self.playback.pause();
+                    self.status = nikgob_view::Status::Paused;
+                    self.publish_player();
+                }
+            } else if self
+                .play_lookup(track, Duration::ZERO)
+                .is_some_and(|via| self.begin_resolve_on(track, via))
+            {
+                // Lookup restarted cleanly; keep waiting.
+            } else {
+                self.streaming.resolve_limit.retries.retain(|(t, _), _| *t != track);
+                let lookup_available = !self.effective_offline()
+                    && ((self.service(Service::Youtube).is_some() && self.has_audio(Service::Youtube))
+                        || (self.service(Service::Spotify).is_some() && self.has_audio(Service::Spotify)));
+                if !lookup_available {
+                    log::info!("{track}: lookup cannot retry (offline or streaming disabled): stopping");
+                    self.stop();
+                } else {
+                    log::info!("{track}: lookup cannot retry: advancing past failed entry");
+                    self.skip_after_async_failure(e.id, paused);
+                }
+            }
         }
     }
 
@@ -2369,5 +2397,108 @@ mod tests {
         };
         assert_eq!(va_q.text(), "Theme");
         assert_eq!(fallback_query(&va_q, &va_q.text()), None);
+    }
+
+    fn resolve_worker(
+        streams: Vec<std::sync::Arc<dyn nikgob_core::streaming::StreamService>>,
+    ) -> (Worker, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        let worker = Worker::new(
+            crate::RuntimeConfig {
+                library: nikgob_library::Library::open_in_memory().unwrap(),
+                streams,
+                library_dir: dir.path().to_path_buf(),
+                prefs: nikgob_view::Prefs::default(),
+                prefs_path: None,
+                settings_path: None,
+                import: None,
+            },
+            Box::new(crate::NullPlayback),
+            std::sync::Arc::new(parking_lot::RwLock::new(nikgob_view::ViewState::default())),
+            std::sync::Arc::new(|| {}),
+            tx,
+        );
+        (worker, dir)
+    }
+
+    fn insert_track(worker: &Worker, title: &str) -> TrackId {
+        worker
+            .lib
+            .upsert_track(&nikgob_core::model::Track::new(
+                title,
+                nikgob_core::model::ArtistCredit::single("Artist", None),
+            ))
+            .unwrap()
+            .id
+    }
+
+    #[test]
+    fn resolve_retry_unwedges_buffering_when_offline_disabled_attached_or_unresolvable() {
+        // 1. Offline while waiting -> stops cleanly instead of staying in Buffering.
+        {
+            let yt = std::sync::Arc::new(nikgob_core::streaming::FakeService::youtube());
+            let (mut worker, _dir) = resolve_worker(vec![yt]);
+            let t = insert_track(&worker, "Offline Track");
+            worker.queue.set(&[t], 0, nikgob_view::QueueOrigin::None);
+            let e = worker.queue.current().unwrap();
+            worker.playing = Some(e);
+            worker.playing_source = None;
+            worker.status = nikgob_view::Status::Buffering;
+            worker.offline = true;
+
+            worker.resolve_retry(t);
+            assert_eq!(worker.status, nikgob_view::Status::Stopped);
+            assert!(worker.playing.is_none());
+        }
+
+        // 2. Streaming disabled (no audio service) -> stops cleanly.
+        {
+            let (mut worker, _dir) = resolve_worker(Vec::new());
+            let t = insert_track(&worker, "Disabled Track");
+            worker.queue.set(&[t], 0, nikgob_view::QueueOrigin::None);
+            let e = worker.queue.current().unwrap();
+            worker.playing = Some(e);
+            worker.playing_source = None;
+            worker.status = nikgob_view::Status::Buffering;
+
+            worker.resolve_retry(t);
+            assert_eq!(worker.status, nikgob_view::Status::Stopped);
+            assert!(worker.playing.is_none());
+        }
+
+        // 3. Source attached meanwhile while paused -> starts playing it and preserves Paused.
+        {
+            let yt = std::sync::Arc::new(nikgob_core::streaming::FakeService::youtube());
+            let (mut worker, _dir) = resolve_worker(vec![yt]);
+            let t = insert_track(&worker, "Attached Track");
+            let st = StreamTrack::new(RemoteId::new(Service::Youtube, "yt-gruppa-1"), "Attached Track");
+            worker.lib.attach_stream_source(t, &st).unwrap();
+            worker.queue.set(&[t], 0, nikgob_view::QueueOrigin::None);
+            let e = worker.queue.current().unwrap();
+            worker.playing = Some(e);
+            worker.playing_source = None;
+            worker.status = nikgob_view::Status::Paused;
+
+            worker.resolve_retry(t);
+            assert_eq!(worker.status, nikgob_view::Status::Paused);
+            assert!(worker.playing_source.is_some(), "attached source must start playback");
+        }
+
+        // 4. Online with lookup available, but track cannot be looked up (deleted) -> skips/stops, never wedges.
+        {
+            let yt = std::sync::Arc::new(nikgob_core::streaming::FakeService::youtube());
+            let (mut worker, _dir) = resolve_worker(vec![yt]);
+            let missing = TrackId::new();
+            worker.queue.set(&[missing], 0, nikgob_view::QueueOrigin::None);
+            let e = worker.queue.current().unwrap();
+            worker.playing = Some(e);
+            worker.playing_source = None;
+            worker.status = nikgob_view::Status::Buffering;
+
+            worker.resolve_retry(missing);
+            assert_eq!(worker.status, nikgob_view::Status::Stopped);
+            assert!(worker.playing.is_none());
+        }
     }
 }

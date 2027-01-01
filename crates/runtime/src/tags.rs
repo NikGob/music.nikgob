@@ -188,12 +188,14 @@ impl Worker {
                 self.reload_after_import();
                 self.retagged_playing(&[track]);
             }
-            Internal::Retagged(_, Err(e)) => {
+            Internal::Retagged(track, Err(e)) => {
                 log::warn!("retag: {e}");
                 let text = format!("{}: {e}", activity_in(loc).save_failed);
                 self.publish(|s| {
-                    s.tag_editor.loading = false;
-                    s.tag_editor.error = Some(text);
+                    if s.tag_editor.track == Some(track) {
+                        s.tag_editor.loading = false;
+                        s.tag_editor.error = Some(text);
+                    }
                 });
             }
             _ => {}

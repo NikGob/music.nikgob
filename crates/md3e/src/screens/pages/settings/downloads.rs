@@ -16,7 +16,8 @@ use crate::{
 };
 
 pub(super) fn show(ui: &mut Ui, state: &ViewState, p: &mut Prefs, pages: &mut PageState, out: &mut Vec<Command>) {
-    let st = i18n::settings_tabs();
+    let loc = rows::current_locale(ui.ctx());
+    let st = i18n::settings_tabs_in(loc);
     group(ui, st.g_sources);
     // Preview the switches without changing the saved order or status notes.
     let mut preview = preset::row(ui, v::presets::Area::Sources, p);
@@ -94,7 +95,8 @@ fn seeding(ui: &mut Ui, p: &mut Prefs) {
 /// row says under its name follows them, so a preset under the pointer
 /// changes the switches only and no row grows or shrinks under it.
 fn download_sources(ui: &mut Ui, state: &ViewState, p: &mut Prefs, saved: &Prefs) {
-    let st = i18n::settings_tabs();
+    let loc = rows::current_locale(ui.ctx());
+    let st = i18n::settings_tabs_in(loc);
     let mut order = p.source_order();
     let shown: Vec<v::SourceKey> = order
         .iter()
@@ -239,7 +241,8 @@ fn lifted_row(ui: &mut Ui, shift: TSTransform, lift: f32, draw: impl FnOnce(&mut
 /// the sharing. Its switch is the row in «Откуда качать», its upload limit
 /// in «Раздача».
 fn soulseek(ui: &mut Ui, state: &ViewState, pages: &mut PageState, out: &mut Vec<Command>) {
-    let st = i18n::settings_tabs();
+    let loc = rows::current_locale(ui.ctx());
+    let st = i18n::settings_tabs_in(loc);
     let saved = &state.downloads.soulseek;
     // The saved account fills the fields until something is typed (it may
     // come a moment after the page opens).
@@ -253,8 +256,9 @@ fn soulseek(ui: &mut Ui, state: &ViewState, pages: &mut PageState, out: &mut Vec
     // shows its fields.
     let dev = rows::level_shown(rows::mode(ui.ctx()), settings_help::Level::Dev);
     block(ui, Id::Soulseek, |ui| {
+        let field_w = (ui.available_width() - settings_help::BTN - 8.0).clamp(1.0, 480.0);
         if dev {
-            let (pick, rects) = super::super::connected(ui, egui::Id::new("set-slsk-where"), &i18n::settings_tabs::slsk_where_in(i18n::locale()), usize::from(pages.slsk_remote), &[]);
+            let (pick, rects) = super::super::connected(ui, egui::Id::new("set-slsk-where"), &i18n::settings_tabs::slsk_where_in(loc), usize::from(pages.slsk_remote), &[]);
             // The group fills its row: the ⓘ goes right after it, not beside
             // the fields' column further down.
             if let Some(last) = rects.last() {
@@ -270,7 +274,7 @@ fn soulseek(ui: &mut Ui, state: &ViewState, pages: &mut PageState, out: &mut Vec
             TextField::new(&mut pages.slsk_url, st.util_address)
                 .placeholder("http://…:5031")
                 .leading_icon(Icon::Link)
-                .width(480.0)
+                .width(field_w)
                 .id_salt("set-slsk-url")
                 .show(ui);
             ui.add_space(8.0);
@@ -278,20 +282,20 @@ fn soulseek(ui: &mut Ui, state: &ViewState, pages: &mut PageState, out: &mut Vec
             if saved.token_saved {
                 token = token.placeholder(st.saved);
             }
-            token.width(480.0).id_salt("set-slsk-token").show(ui);
+            token.width(field_w).id_salt("set-slsk-token").show(ui);
             !pages.slsk_url.trim().is_empty()
         } else {
-            TextField::new(&mut pages.slsk_user, st.nick).leading_icon(Icon::Person).width(480.0).id_salt("set-slsk-user").show(ui);
+            TextField::new(&mut pages.slsk_user, st.nick).leading_icon(Icon::Person).width(field_w).id_salt("set-slsk-user").show(ui);
             ui.add_space(8.0);
             let mut pass = TextField::new(&mut pages.slsk_pass, st.password).password(true);
             if saved.password_saved {
                 pass = pass.placeholder(st.saved);
             }
-            pass.width(480.0).id_salt("set-slsk-pass").show(ui);
+            pass.width(field_w).id_salt("set-slsk-pass").show(ui);
             !pages.slsk_user.trim().is_empty() && (saved.password_saved || !pages.slsk_pass.is_empty())
         };
         ui.add_space(8.0);
-        if ui.add(Button::new(i18n::common().save).style(Style::Tonal).enabled(ready).id_salt("set-slsk-save")).clicked() {
+        if ui.add(Button::new(i18n::common_in(loc).save).style(Style::Tonal).enabled(ready).id_salt("set-slsk-save")).clicked() {
             out.push(Command::SetSoulseek(v::SoulseekForm {
                 remote: pages.slsk_remote,
                 username: pages.slsk_user.trim().to_owned(),
@@ -345,16 +349,18 @@ fn soulseek_upload(ui: &mut Ui, state: &ViewState, out: &mut Vec<Command>) {
 /// «Prowlarr»: its address and key, «Сохранить» and «Проверить»; the
 /// check's answer in words (a failure in the error colour: it is one).
 fn prowlarr(ui: &mut Ui, state: &ViewState, p: &Prefs, pages: &mut PageState, out: &mut Vec<Command>) {
+    let loc = rows::current_locale(ui.ctx());
     let s = Theme::get(ui.ctx()).scheme;
-    let st = i18n::settings_tabs();
+    let st = i18n::settings_tabs_in(loc);
     if pages.indexer_url.is_empty() && !p.prowlarr_url.is_empty() {
         pages.indexer_url = p.prowlarr_url.clone();
     }
     block(ui, Id::Prowlarr, |ui| {
+        let field_w = (ui.available_width() - settings_help::BTN - 8.0).clamp(1.0, 480.0);
         TextField::new(&mut pages.indexer_url, st.prowlarr_address)
             .placeholder("https://…")
             .leading_icon(Icon::Link)
-            .width(480.0)
+            .width(field_w)
             .id_salt("set-prowlarr-url")
             .show(ui);
         ui.add_space(8.0);
@@ -362,13 +368,13 @@ fn prowlarr(ui: &mut Ui, state: &ViewState, p: &Prefs, pages: &mut PageState, ou
         if p.prowlarr_configured {
             key = key.placeholder(st.saved);
         }
-        key.width(480.0).id_salt("set-prowlarr-key").show(ui);
+        key.width(field_w).id_salt("set-prowlarr-key").show(ui);
         ui.add_space(8.0);
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
             if ui
                 .add(
-                    Button::new(i18n::common().save)
+                    Button::new(i18n::common_in(loc).save)
                         .style(Style::Tonal)
                         .enabled(!pages.indexer_url.trim().is_empty() && !pages.indexer_key.trim().is_empty())
                         .id_salt("set-prowlarr-save"),

@@ -4,12 +4,16 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use egui::{Align, Color32, Galley, Id, Pos2, Ui, text::TextWrapping};
-use nikgob_core::i18n::{Locale, locale, mobile::fmt_total_in, tracks_count_in};
+#[cfg(test)]
+use nikgob_core::i18n::locale;
+use nikgob_core::i18n::{Locale, mobile::fmt_total_in, tracks_count_in};
 use nikgob_md3e::TypeStyle;
 
 /// `text` on one line at most `max_w` wide, cut with «…».
 pub fn line(ui: &Ui, text: impl Into<String>, style: TypeStyle, color: Color32, max_w: f32) -> Arc<Galley> {
-    nikgob_md3e::typography::layout_one_line(ui.painter(), &text.into(), style, color, Some(max_w.max(1.0)))
+    let raw = text.into();
+    crate::fonts::ensure_cjk_for_text(ui.ctx(), &raw);
+    nikgob_md3e::typography::layout_one_line(ui.painter(), &raw, style, color, Some(max_w.max(1.0)))
 }
 
 /// Paints `text` on one line with its top left at `at`; returns its width.
@@ -40,7 +44,9 @@ pub fn paint_marquee(
     color: Color32,
     max_w: f32,
 ) -> f32 {
-    nikgob_md3e::components::marquee::paint(ui, at, id, text, style, color, max_w)
+    let raw = text.into();
+    crate::fonts::ensure_cjk_for_text(ui.ctx(), &raw);
+    nikgob_md3e::components::marquee::paint(ui, at, id, raw, style, color, max_w)
 }
 
 /// Like [`paint_marquee`], with an explicit horizontal clip range `(left, right)`
@@ -57,7 +63,9 @@ pub fn paint_marquee_clipped(
     max_w: f32,
     clip_x: (f32, f32),
 ) -> f32 {
-    nikgob_md3e::components::marquee::paint_clipped(ui, at, id, text, style, color, max_w, Some(clip_x))
+    let raw = text.into();
+    crate::fonts::ensure_cjk_for_text(ui.ctx(), &raw);
+    nikgob_md3e::components::marquee::paint_clipped(ui, at, id, raw, style, color, max_w, Some(clip_x))
 }
 
 
@@ -65,6 +73,7 @@ pub fn paint_marquee_clipped(
 /// centre's x), cut with «…».
 pub fn centred(ui: &Ui, text: impl Into<String>, style: TypeStyle, color: Color32, max_w: f32, rows: usize) -> Arc<Galley> {
     let raw = text.into();
+    crate::fonts::ensure_cjk_for_text(ui.ctx(), &raw);
     let rtl = nikgob_md3e::typography::has_rtl(&raw);
     let max_rows = rows.max(1);
     let mut job = egui::text::LayoutJob::single_section(raw, style.text_format(color));
@@ -105,6 +114,7 @@ pub fn total_in(loc: Locale, d: Duration) -> String {
 }
 
 /// «52 мин», «1 ч 12 мин».
+#[cfg(test)]
 pub fn total(d: Duration) -> String {
     total_in(locale(), d)
 }
@@ -115,6 +125,7 @@ pub fn tracks_in(loc: Locale, n: u64) -> String {
 }
 
 /// «14 треков».
+#[cfg(test)]
 pub fn tracks(n: u64) -> String {
     tracks_in(locale(), n)
 }

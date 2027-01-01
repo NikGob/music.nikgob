@@ -78,8 +78,10 @@ impl FindSongUi {
         if open_now && self.picked.as_ref().is_none_or(|p| !f.results.iter().any(|r| &r.remote == p)) {
             self.picked = f.results.first().map(|r| r.remote.clone());
         }
-        // Typing pauses: search.
-        if let Some(at) = self.edited {
+        // Typing pauses: search (only while the dialog is still open).
+        if !open_now {
+            self.edited = None;
+        } else if let Some(at) = self.edited {
             let left = DEBOUNCE.saturating_sub(at.elapsed());
             if left.is_zero() {
                 self.edited = None;
@@ -164,8 +166,10 @@ impl FindSongUi {
             return;
         }
         if replace && let Some(with) = self.picked.clone() {
+            self.edited = None;
             out.push(Command::ReplaceTrack { track: f.track, with, youtube });
         } else if cancel || r.dismissed {
+            self.edited = None;
             out.push(Command::CloseFindSong);
         }
     }

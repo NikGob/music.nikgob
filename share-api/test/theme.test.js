@@ -65,6 +65,15 @@ describe('extractSeedFromBuffer', () => {
 		assert.equal(typeof seed, 'number');
 		assert.notEqual(seed, BASELINE_SEED_ARGB);
 	});
+
+	it('rejects images exceeding the input pixel limit', async () => {
+		// Minimal valid PNG header claiming 10000x10000 (100M pixels > 25M limit).
+		const png = await solidPng(220, 20, 60);
+		const bomb = Buffer.from(png);
+		bomb.writeUInt32BE(10_000, 16);
+		bomb.writeUInt32BE(10_000, 20);
+		assert.equal(await extractSeedFromBuffer(bomb), BASELINE_SEED_ARGB);
+	});
 });
 
 describe('extractSeedFromCoverUrl', () => {
@@ -109,6 +118,16 @@ describe('extractSeedFromCoverUrl', () => {
 				// Keep response open forever unless client destroys it.
 				return;
 			}
+			if (req.url === '/missing-mime') {
+				res.writeHead(200, {});
+				res.write('<svg xmlns="http://www.w3.org/2000/svg"></svg>');
+				return;
+			}
+			if (req.url === '/svg-mime') {
+				res.writeHead(200, { 'Content-Type': 'image/svg+xml' });
+				res.write('<svg xmlns="http://www.w3.org/2000/svg"></svg>');
+				return;
+			}
 			if (req.url === '/huge-cl') {
 				res.writeHead(200, { 'Content-Type': 'image/jpeg', 'Content-Length': String(50 * 1024 * 1024) });
 				res.write('a'.repeat(1024));
@@ -128,12 +147,16 @@ describe('extractSeedFromCoverUrl', () => {
 		try {
 			const r1 = await fetchCoverOncePinned(new URL(`http://127.0.0.1:${port}/bad-mime`), pinned, 1000);
 			assert.deepEqual(r1, { kind: 'fail' });
+			const rMissing = await fetchCoverOncePinned(new URL(`http://127.0.0.1:${port}/missing-mime`), pinned, 1000);
+			assert.deepEqual(rMissing, { kind: 'fail' });
+			const rSvg = await fetchCoverOncePinned(new URL(`http://127.0.0.1:${port}/svg-mime`), pinned, 1000);
+			assert.deepEqual(rSvg, { kind: 'fail' });
 			const r2 = await fetchCoverOncePinned(new URL(`http://127.0.0.1:${port}/huge-cl`), pinned, 1000);
 			assert.deepEqual(r2, { kind: 'fail' });
 			const r3 = await fetchCoverOncePinned(new URL(`http://127.0.0.1:${port}/redirect-huge`), pinned, 1000);
 			assert.deepEqual(r3, { kind: 'redirect', location: 'https://i.scdn.co/image/ok.jpg' });
 			await new Promise((resolve) => setTimeout(resolve, 40));
-			assert.ok(closedEarly >= 3, `expected all 3 rejected responses to be destroyed early, got ${closedEarly}`);
+			assert.ok(closedEarly >= 5, `expected all 5 rejected responses to be destroyed early, got ${closedEarly}`);
 		} finally {
 			server.closeAllConnections?.();
 			await new Promise((resolve) => server.close(resolve));

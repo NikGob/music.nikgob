@@ -52,6 +52,8 @@ class DataSyncService : Service() {
 
         fun isTimedOut(): Boolean = timedOut
 
+        fun isHoldingForeground(): Boolean = activeInstance.get()?.inForeground == true
+
         fun ensureChannel(context: Context) {
             val nm = context.applicationContext.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
                 ?: return
@@ -154,6 +156,7 @@ class DataSyncService : Service() {
                 desiredForeground = false
                 Log.w(TAG, "data-sync-service: startForegroundService failed: ${t.message}")
                 safeNotify(nm, SYNC_NOTIFICATION_ID, notif)
+                NativeBridge.onDataSyncForegroundChanged()
             }
         }
 
@@ -273,8 +276,12 @@ class DataSyncService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onDestroy() {
+        val wasForeground = inForeground
         clearActiveInstance()
         inForeground = false
+        if (wasForeground) {
+            NativeBridge.onDataSyncForegroundChanged()
+        }
         super.onDestroy()
     }
 
@@ -303,6 +310,7 @@ class DataSyncService : Service() {
         return try {
             ServiceCompat.startForeground(this, SYNC_NOTIFICATION_ID, notification, dataSyncFgsType())
             inForeground = true
+            NativeBridge.onDataSyncForegroundChanged()
             true
         } catch (t: Throwable) {
             Log.w(TAG, "data-sync-service: startForeground failed: ${t.message}")
@@ -311,11 +319,15 @@ class DataSyncService : Service() {
     }
 
     private fun stopForegroundCompat(flags: Int) {
+        val wasForeground = inForeground
         try {
             ServiceCompat.stopForeground(this, flags)
         } catch (_: Throwable) {
         }
         inForeground = false
+        if (wasForeground) {
+            NativeBridge.onDataSyncForegroundChanged()
+        }
     }
 
     private fun clearActiveInstance() {

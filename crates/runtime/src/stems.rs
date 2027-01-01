@@ -302,6 +302,10 @@ fn api_poll_stale(last_polled_ms: &AtomicU64) -> bool {
     last > 0 && now_unix_ms().saturating_sub(last) >= API_POLL_STALE_MS
 }
 
+/// Download lease keeping a freshly-ready Mesh API stem pinned against explicit
+/// cache clears while the remote peer fetches `inst.opus` and `vocals.opus`.
+const API_READY_LEASE: Duration = Duration::from_secs(120);
+
 enum ApiJobState {
     Preparing {
         job_id: u64,
@@ -318,6 +322,8 @@ enum ApiJobState {
         /// Keeps freshly separated Mesh stems pinned against `karaoke_cache_mb = Off`
         /// pruning until the phone downloads them or newer API entries evict it.
         _pin: Option<PinGuard>,
+        /// Deadline until which `_pin` is protected from explicit cache clear.
+        pin_until: Instant,
     },
     Failed(String),
 }
@@ -369,6 +375,11 @@ struct PendingProgressive {
     fallback: Option<v::StemFallbackReason>,
     streaming_progress: f32,
 }
+
+/// Grace window after `detach_stems` / track switch before dropping a stem's
+/// cache pin so the async audio decoder finishes closing open Opus handles
+/// (preventing Windows `os error 145` during `karaoke_cache_mb == Off` pruning).
+const PIN_RETIRE_GRACE: Duration = Duration::from_millis(750);
 
 struct PinnedEntry {
     _pin: PinGuard,
@@ -432,6 +443,9 @@ pub(crate) struct KaraokeState {
     /// Entry id awaiting stream buffering with a pending «Сохранить караоке» flag.
     save_when_ready_entry: Option<u64>,
     pins: HashMap<u64, PinnedEntry>,
+    /// Recently detached/replaced stem pins held briefly until async audio
+    /// detach / crossfade tails finish closing file handles.
+    retiring_pins: Vec<(Instant, PinGuard)>,
     /// Verified cached stems indexed by `(track_key, source_path)` so gapless
     /// next requests and saved-flag refreshes stay zero-I/O on the main loop.
     known_stems: HashMap<(String, PathBuf), CachedStems>,
@@ -484,6 +498,7 @@ impl KaraokeState {
             pending_progressive: None,
             save_when_ready_entry: None,
             pins: HashMap::new(),
+            retiring_pins: Vec::new(),
             known_stems: HashMap::new(),
             api_jobs: HashMap::new(),
             api_controls: HashMap::new(),
@@ -555,7 +570,60 @@ impl KaraokeState {
     }
 
     pub(crate) fn poll_deadline(&self) -> Option<Instant> {
-        self.waiting_buffer.as_ref().map(|w| w.next_poll)
+        let buf_due = self.waiting_buffer.as_ref().map(|w| w.next_poll);
+        let retire_due = self.retiring_pins.iter().map(|(until, _)| *until).min();
+        match (buf_due, retire_due) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
+
+    fn retire_pin(&mut self, pin: PinGuard, grace: Duration) {
+        self.retiring_pins.push((Instant::now() + grace, pin));
+    }
+
+    fn sweep_expired_retiring_pins(&mut self) -> bool {
+        let now = Instant::now();
+        let before = self.retiring_pins.len();
+        self.retiring_pins.retain(|(until, _)| *until > now);
+        self.retiring_pins.len() != before
+    }
+
+    /// Pins a `known_stems` entry BEFORE checking `is_file()` so concurrent
+    /// Storage Center cleanup or `Off`-cache pruning cannot evict it in between.
+    fn lookup_known_pinned(
+        &mut self,
+        track_key: &str,
+        source_path: &Path,
+        pref: StemModelPref,
+    ) -> Option<(CachedStems, PinGuard)> {
+        let key = (track_key.to_owned(), source_path.to_path_buf());
+        let hit = self
+            .known_stems
+            .get(&key)
+            .filter(|c| c.model_used.satisfies(pref))
+            .cloned()?;
+        let pin = self.cache.pin(&hit.key).ok()?;
+        if hit.inst_path.is_file() && hit.vocals_path.is_file() {
+            Some((hit, pin))
+        } else {
+            drop(pin);
+            self.known_stems.remove(&key);
+            None
+        }
+    }
+
+    /// Drops `Failed` and lease-expired `Ready` Mesh API entries so stale
+    /// `PinGuard`s do not block explicit user cache clearing while preserving
+    /// active `Preparing` jobs and freshly-ready entries still inside their
+    /// download lease.
+    fn clear_finished_api_jobs(&mut self) {
+        let now = Instant::now();
+        self.api_jobs.retain(|_, st| match st {
+            ApiJobState::Preparing { .. } => true,
+            ApiJobState::Ready { pin_until, .. } => *pin_until > now,
+            ApiJobState::Failed(_) => false,
+        });
     }
 
     fn apply_stats(&mut self, stats: StemCacheStats) {
@@ -706,6 +774,7 @@ impl KaraokeState {
         self.waiting_buffer = None;
         self.prefetch_in_flight = None;
         self.pins.clear();
+        self.retiring_pins.clear();
         if let Some(mut handle) = self.worker.take() {
             let _ = handle.tx.send(WorkerCmd::Unload);
             drop(handle.tx);
@@ -2200,8 +2269,7 @@ fn run_api_prepare_job(env: &mut WorkerEnv, job: ApiPrepareJob) {
     };
     let key = StemCache::cache_key(&job.track_key, &fingerprint);
 
-    if let Some(hit) = env.cache.lookup(&key, job.opts.pref) {
-        let pin = env.cache.pin(&hit.key).ok();
+    if let Some((hit, pin)) = env.cache.lookup_pinned(&key, job.opts.pref) {
         let stats = env.cache.stats();
         let _ = env.tx.send(Internal::Karaoke(Msg::ApiPrepareReady {
             job_id: job.job_id,
@@ -2209,7 +2277,7 @@ fn run_api_prepare_job(env: &mut WorkerEnv, job: ApiPrepareJob) {
             track_key: job.track_key,
             source_path: job.source_path,
             cached: hit,
-            pin,
+            pin: Some(pin),
             stats,
         }));
         return;
@@ -2392,7 +2460,7 @@ fn run_api_prepare_job(env: &mut WorkerEnv, job: ApiPrepareJob) {
         model: from_align_model(output.provenance.model_used),
     }));
 
-    let store_res = env.cache.store_audio(
+    let store_res = env.cache.store_audio_pinned(
         &key,
         &output.inst,
         &output.vocals,
@@ -2403,8 +2471,7 @@ fn run_api_prepare_job(env: &mut WorkerEnv, job: ApiPrepareJob) {
     drop(heavy_turn);
 
     match store_res {
-        Ok(cached) => {
-            let pin = env.cache.pin(&cached.key).ok();
+        Ok((cached, pin)) => {
             let stats = env.cache.stats();
             log::info!(
                 "stems: Mesh API prepared track {} via {:?} ({:?}) in {:.1}s",
@@ -2419,7 +2486,7 @@ fn run_api_prepare_job(env: &mut WorkerEnv, job: ApiPrepareJob) {
                 track_key: job.track_key,
                 source_path: job.source_path,
                 cached,
-                pin,
+                pin: Some(pin),
                 stats,
             }));
         }
@@ -2734,14 +2801,52 @@ impl Worker {
             .unwrap_or_default()
     }
 
+    fn karaoke_pin_settle_grace(&self, include_crossfade: bool) -> Duration {
+        let xfade = if include_crossfade {
+            let s = self.state.read().prefs.crossfade_s;
+            if s.is_finite() && s > 0.0 {
+                Duration::from_secs_f32(s.min(15.0))
+            } else {
+                Duration::ZERO
+            }
+        } else {
+            Duration::ZERO
+        };
+        PIN_RETIRE_GRACE.saturating_add(xfade)
+    }
+
+    fn karaoke_retire_all_pins(&mut self, grace: Duration) {
+        let drained: Vec<PinGuard> = self
+            .karaoke
+            .pins
+            .drain()
+            .map(|(_, entry)| entry._pin)
+            .collect();
+        for pin in drained {
+            self.karaoke.retire_pin(pin, grace);
+        }
+    }
+
     /// Retains pins ONLY for the currently playing entry and the preloaded
-    /// next entry so finished tracks become eligible for LRU eviction / clear.
+    /// next entry, retiring removed pins briefly so any in-flight async
+    /// detach / crossfade tail finishes closing open handles before eviction.
     fn karaoke_prune_pins(&mut self) {
         let playing = self.playing.map(|e| e.id);
         let next = self.playback.next_id();
-        self.karaoke
+        let grace = self.karaoke_pin_settle_grace(true);
+        let drop_ids: Vec<u64> = self
+            .karaoke
             .pins
-            .retain(|&id, _| Some(id) == playing || Some(id) == next);
+            .keys()
+            .copied()
+            .filter(|&id| Some(id) != playing && Some(id) != next)
+            .collect();
+        for id in drop_ids {
+            if let Some(entry) = self.karaoke.pins.remove(&id) {
+                self.karaoke.retire_pin(entry._pin, grace);
+            }
+        }
+        self.karaoke.sweep_expired_retiring_pins();
     }
 
     /// Called by [`Worker::request_from`] to attach already-verified cached stems
@@ -2763,17 +2868,9 @@ impl Worker {
             return None;
         };
         let pref = to_align_pref(self.state.read().prefs.karaoke_model);
-        let hit = self
+        let (hit, pin) = self
             .karaoke
-            .known_stems
-            .get(&(track_key, path))
-            .filter(|c| {
-                c.model_used.satisfies(pref)
-                    && c.inst_path.is_file()
-                    && c.vocals_path.is_file()
-            })?
-            .clone();
-        let pin = self.karaoke.cache.pin(&hit.key).ok()?;
+            .lookup_known_pinned(&track_key, &path, pref)?;
         let stems = PlayStems::new(hit.inst_path, hit.vocals_path);
         self.karaoke.pins.insert(
             e.id,
@@ -2912,7 +3009,7 @@ impl Worker {
             self.playback.detach_stems(e.id);
         }
         self.playback.clear_next_stems();
-        self.karaoke.pins.clear();
+        self.karaoke_retire_all_pins(PIN_RETIRE_GRACE);
         self.karaoke_prune_if_cache_off();
         self.publish_karaoke();
     }
@@ -2944,6 +3041,7 @@ impl Worker {
     /// stems, refreshes stats, and displays a localized confirmation toast.
     pub(crate) fn karaoke_clear_cache(&mut self) {
         self.karaoke_prune_pins();
+        self.karaoke.clear_finished_api_jobs();
         let report = match self.karaoke.cache.clear(None) {
             Ok(r) => r,
             Err(e) => {
@@ -2968,9 +3066,10 @@ impl Worker {
     }
 
     /// Prepares a handle to the desktop stem cache for off-thread unsaved
-    /// cleanup, pruning expired playback pins first.
+    /// cleanup, pruning expired playback pins and finished Mesh API pins first.
     pub(crate) fn karaoke_cache_for_cleanup(&mut self) -> StemCache {
         self.karaoke_prune_pins();
+        self.karaoke.clear_finished_api_jobs();
         self.karaoke.cache.clone()
     }
 
@@ -3350,7 +3449,9 @@ impl Worker {
             self.karaoke.cancel_active_progressive();
             if let Some(attached) = self.karaoke.attached_entry.take() {
                 self.playback.detach_stems(attached);
-                self.karaoke.pins.remove(&attached);
+                if let Some(entry) = self.karaoke.pins.remove(&attached) {
+                    self.karaoke.retire_pin(entry._pin, PIN_RETIRE_GRACE);
+                }
             }
             if model_changed {
                 // Drop cached next-track stems so the next track also uses the new model.
@@ -3573,7 +3674,7 @@ impl Worker {
         self.karaoke.active_entry = None;
         self.karaoke.active_key = None;
         self.karaoke.saved = false;
-        self.karaoke.pins.clear();
+        self.karaoke_retire_all_pins(PIN_RETIRE_GRACE);
         self.karaoke_prune_if_cache_off();
         if !self.karaoke.active {
             self.publish_karaoke();
@@ -3640,19 +3741,11 @@ impl Worker {
         let opts = self.karaoke_options(false);
         let save_after = self.karaoke.save_when_ready_entry.take() == Some(e.id);
 
-        // Fast O(1) RAM cache hit: attach cached Opus stems immediately without
-        // flashing «Separating 0%» or waiting behind queued worker jobs.
-        if let Some(hit) = self
+        // Fast O(1) RAM cache hit: pin BEFORE checking disk so concurrent
+        // cleanup cannot evict the entry between check and pin.
+        if let Some((hit, pin)) = self
             .karaoke
-            .known_stems
-            .get(&(track_key.clone(), path.clone()))
-            .filter(|c| {
-                c.model_used.satisfies(opts.pref)
-                    && c.inst_path.is_file()
-                    && c.vocals_path.is_file()
-            })
-            .cloned()
-            && let Ok(pin) = self.karaoke.cache.pin(&hit.key)
+            .lookup_known_pinned(&track_key, &path, opts.pref)
         {
             let need_disk_save = save_after && !hit.saved;
             let key_for_save = hit.key.clone();
@@ -3751,9 +3844,21 @@ impl Worker {
         }
     }
 
-    /// Polls the stream service disk cache (~1.5 s cadence) while a streaming
-    /// track is in [`v::KaraokePhase::WaitingBuffer`].
+    /// Polls retired pin deadlines (for safe `Off`-cache pruning after async
+    /// detach / crossfade tails settle) and the stream service disk cache
+    /// (~1.5 s cadence) while a streaming track is in `WaitingBuffer`.
     pub(crate) fn karaoke_poll_buffer(&mut self) {
+        if self.karaoke.sweep_expired_retiring_pins() && self.karaoke_prune_if_cache_off() {
+            self.publish_karaoke();
+        }
+        let buf_due = self
+            .karaoke
+            .waiting_buffer
+            .as_ref()
+            .is_some_and(|w| w.next_poll <= Instant::now());
+        if !buf_due {
+            return;
+        }
         let Some(wb) = self.karaoke.waiting_buffer.take() else {
             return;
         };
@@ -3849,17 +3954,9 @@ impl Worker {
 
         let opts = self.karaoke_options(true);
         // Fast O(1) RAM check against already-verified cached stems (zero hashing).
-        if let Some(hit) = self
+        if let Some((hit, pin)) = self
             .karaoke
-            .known_stems
-            .get(&(track_key.clone(), path.clone()))
-            .filter(|c| {
-                c.model_used.satisfies(opts.pref)
-                    && c.inst_path.is_file()
-                    && c.vocals_path.is_file()
-            })
-            .cloned()
-            && let Ok(pin) = self.karaoke.cache.pin(&hit.key)
+            .lookup_known_pinned(&track_key, &path, opts.pref)
         {
             let stems = PlayStems::new(hit.inst_path, hit.vocals_path);
             self.karaoke.pins.insert(
@@ -4409,6 +4506,7 @@ impl Worker {
                         inst_bytes,
                         vocals_bytes,
                         _pin: pin,
+                        pin_until: Instant::now() + API_READY_LEASE,
                     },
                 );
                 self.publish_karaoke();
@@ -4504,20 +4602,23 @@ impl Worker {
             return;
         }
         // Reuse an already-finished ready stem pair if its files are still on disk.
-        if let Some(ApiJobState::Ready {
-            model,
-            inst_path,
-            vocals_path,
-            ..
-        }) = self.karaoke.api_jobs.get(&track)
+        if let Some(st) = self.karaoke.api_jobs.get_mut(&track)
+            && let ApiJobState::Ready {
+                model,
+                inst_path,
+                vocals_path,
+                pin_until,
+                ..
+            } = st
             && model_satisfies_view(*model, pref)
             && inst_path.is_file()
             && vocals_path.is_file()
         {
+            *pin_until = Instant::now() + API_READY_LEASE;
+            let json = Self::api_job_json(st);
             if let Some(p) = audio_override {
                 let _ = std::fs::remove_file(p);
             }
-            let json = Self::api_job_json(self.karaoke.api_jobs.get(&track).unwrap());
             reply.send(Ok(json));
             return;
         }
@@ -4551,19 +4652,11 @@ impl Worker {
         let mut opts = self.karaoke_options(false);
         opts.pref = to_align_pref(pref);
 
-        // Fast O(1) RAM cache hit before touching worker queue.
-        if let Some(hit) = self
+        // Fast O(1) RAM cache hit before touching worker queue (pin before `is_file`).
+        if let Some((hit, pin)) = self
             .karaoke
-            .known_stems
-            .get(&(track_key.clone(), source_path.clone()))
-            .filter(|c| {
-                c.model_used.satisfies(opts.pref)
-                    && c.inst_path.is_file()
-                    && c.vocals_path.is_file()
-            })
-            .cloned()
+            .lookup_known_pinned(&track_key, &source_path, opts.pref)
         {
-            let pin = self.karaoke.cache.pin(&hit.key).ok();
             let inst_bytes = std::fs::metadata(&hit.inst_path).map_or(0, |m| m.len());
             let vocals_bytes = std::fs::metadata(&hit.vocals_path).map_or(0, |m| m.len());
             let st = ApiJobState::Ready {
@@ -4573,7 +4666,8 @@ impl Worker {
                 vocals_path: hit.vocals_path,
                 inst_bytes,
                 vocals_bytes,
-                _pin: pin,
+                _pin: Some(pin),
+                pin_until: Instant::now() + API_READY_LEASE,
             };
             let json = Self::api_job_json(&st);
             self.karaoke.evict_finished_api_jobs(track);
@@ -4660,13 +4754,20 @@ impl Worker {
         if let Some(ctrl) = self.karaoke.api_controls.get(&track) {
             ctrl.last_polled_ms.store(now_unix_ms(), Ordering::Release);
         }
-        if let Some(st) = self.karaoke.api_jobs.get(&track) {
+        if let Some(st) = self.karaoke.api_jobs.get_mut(&track) {
             let still_valid = match st {
                 ApiJobState::Ready {
                     inst_path,
                     vocals_path,
+                    pin_until,
                     ..
-                } => inst_path.is_file() && vocals_path.is_file(),
+                } => {
+                    let ok = inst_path.is_file() && vocals_path.is_file();
+                    if ok {
+                        *pin_until = Instant::now() + API_READY_LEASE;
+                    }
+                    ok
+                }
                 _ => true,
             };
             if still_valid {
@@ -4682,18 +4783,10 @@ impl Worker {
         // Check known_stems directly if the track was already separated earlier.
         let pref_align = to_align_pref(pref);
         if let TrackAudio::Ready { path, track_key } = self.karaoke_resolve_track(track, false)
-            && let Some(hit) = self
+            && let Some((hit, pin)) = self
                 .karaoke
-                .known_stems
-                .get(&(track_key, path))
-                .filter(|c| {
-                    c.model_used.satisfies(pref_align)
-                        && c.inst_path.is_file()
-                        && c.vocals_path.is_file()
-                })
-                .cloned()
+                .lookup_known_pinned(&track_key, &path, pref_align)
         {
-            let pin = self.karaoke.cache.pin(&hit.key).ok();
             let inst_bytes = std::fs::metadata(&hit.inst_path).map_or(0, |m| m.len());
             let vocals_bytes = std::fs::metadata(&hit.vocals_path).map_or(0, |m| m.len());
             let st = ApiJobState::Ready {
@@ -4703,7 +4796,8 @@ impl Worker {
                 vocals_path: hit.vocals_path,
                 inst_bytes,
                 vocals_bytes,
-                _pin: pin,
+                _pin: Some(pin),
+                pin_until: Instant::now() + API_READY_LEASE,
             };
             let json = Self::api_job_json(&st);
             self.karaoke.evict_finished_api_jobs(track);
@@ -5211,6 +5305,9 @@ mod tests {
 
         rt.send(v::Command::KaraokeOff);
         wait_until("karaoke off", Duration::from_secs(5), || !rt.state().karaoke.active);
+        // Wait for async detach pin retirement grace before expecting explicit
+        // clear to reclaim the previously attached entry.
+        std::thread::sleep(PIN_RETIRE_GRACE + Duration::from_millis(50));
         rt.send(v::Command::KaraokeClearCache);
         wait_until("cache completely empty", Duration::from_secs(5), || {
             rt.state().karaoke.cache_entries == 0 && rt.state().karaoke.cache_bytes == 0
@@ -6059,10 +6156,10 @@ mod tests {
         let tracks = make_local_tracks(&lib, &lib_dir, 1);
         let track = tracks[0].0;
         let cached = seed_cached_stems(&data_dir, track, &tracks[0].1, StemModelUsed::KimVocal2, None);
-        let cache = StemCache::from_data_dir(&data_dir);
 
         let mock = KaraokeMockPlayback::default();
         let state = Arc::new(parking_lot::RwLock::new(v::ViewState::default()));
+        state.write().prefs.karaoke_cache_mb = v::KARAOKE_CACHE_MB_OFF;
         let (in_tx, _in_rx) = crossbeam_channel::unbounded();
         let mut w = Worker::new_with(
             RuntimeConfig {
@@ -6144,8 +6241,8 @@ mod tests {
 
         // When `job2` finishes with a pin, `karaoke_cache_mb = Off` pruning
         // MUST NOT delete the `.opus` files before the phone downloads them!
-        let pin = cache.pin(&cached.key).ok();
-        let stats = cache.stats();
+        let pin = w.karaoke.cache.pin(&cached.key).ok();
+        let stats = w.karaoke.cache.stats();
         w.karaoke_msg(Msg::ApiPrepareReady {
             job_id: job2,
             track,
@@ -6159,6 +6256,123 @@ mod tests {
         assert!(
             cached.inst_path.is_file() && cached.vocals_path.is_file(),
             "ApiJobState::Ready pin must protect stems from Off-cache pruning"
+        );
+
+        // Explicit user cache clear (`karaoke_clear_cache` / Storage Center cleanup)
+        // MUST preserve freshly-ready Mesh stems still inside their download lease
+        // (so an in-flight peer download never hits 404), then reclaim them once
+        // the lease expires (while still keeping active `Preparing` jobs).
+        let other_track = TrackId::new();
+        w.karaoke.api_jobs.insert(
+            other_track,
+            ApiJobState::Preparing {
+                job_id: 99,
+                progress: 0.5,
+                model: v::StemModelUsed::RoFormer,
+            },
+        );
+        w.karaoke_clear_cache();
+        assert!(
+            w.karaoke.api_jobs.contains_key(&track) && cached.inst_path.is_file(),
+            "active download lease must protect freshly-ready Mesh stems during cache clear"
+        );
+
+        let expired = Instant::now();
+        if let Some(ApiJobState::Ready { pin_until, .. }) = w.karaoke.api_jobs.get_mut(&track) {
+            *pin_until = expired;
+        }
+        w.karaoke_clear_cache();
+        assert!(
+            !w.karaoke.api_jobs.contains_key(&track),
+            "expired API job pin must be cleared on explicit cache clear"
+        );
+        assert!(
+            matches!(
+                w.karaoke.api_jobs.get(&other_track),
+                Some(ApiJobState::Preparing { job_id: 99, .. })
+            ),
+            "in-flight Preparing API job must be preserved on cache clear"
+        );
+        assert!(
+            !cached.inst_path.is_file(),
+            "unpinned Mesh-served stems must be deleted on explicit cache clear"
+        );
+    }
+
+    #[test]
+    fn off_cache_eviction_waits_for_retiring_pin_grace_before_pruning() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        let lib_dir = dir.path().join("lib");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(&lib_dir).unwrap();
+
+        let lib = Library::open_in_memory().unwrap();
+        let tracks = make_local_tracks(&lib, &lib_dir, 1);
+        let track = tracks[0].0;
+        let cached =
+            seed_cached_stems(&data_dir, track, &tracks[0].1, StemModelUsed::KimVocal2, None);
+
+        let mock = KaraokeMockPlayback::default();
+        let state = Arc::new(parking_lot::RwLock::new(v::ViewState::default()));
+        state.write().prefs.karaoke_cache_mb = v::KARAOKE_CACHE_MB_OFF;
+        let (in_tx, _in_rx) = crossbeam_channel::unbounded();
+        let mut w = Worker::new_with(
+            RuntimeConfig {
+                library: lib,
+                streams: Vec::new(),
+                library_dir: lib_dir,
+                prefs: v::Prefs {
+                    karaoke_cache_mb: v::KARAOKE_CACHE_MB_OFF,
+                    ..v::Prefs::default()
+                },
+                prefs_path: Some(data_dir.join("prefs.json")),
+                settings_path: None,
+                import: None,
+            },
+            Box::new(mock),
+            Arc::clone(&state),
+            Arc::new(|| {}),
+            in_tx,
+            test_options(&data_dir),
+        );
+
+        let pin = w.karaoke.cache.pin(&cached.key).unwrap();
+        let stats = w.karaoke.cache.stats();
+        w.karaoke.apply_stats(stats);
+        w.karaoke.active = true;
+        w.karaoke.attached_entry = Some(1);
+        w.karaoke.pins.insert(
+            1,
+            PinnedEntry {
+                _pin: pin,
+                key: cached.key.clone(),
+                model: v::StemModelUsed::KimVocal2,
+                fallback: None,
+                saved: false,
+            },
+        );
+
+        // Turning karaoke off retires the pin briefly so async `detach_stems`
+        // finishes closing file handles before `enforce_budget(0)` deletes files.
+        w.karaoke_off();
+        assert!(
+            cached.inst_path.is_file() && cached.vocals_path.is_file(),
+            "retiring pin must protect stems during async detach grace window"
+        );
+        assert!(w.karaoke.poll_deadline().is_some());
+
+        // Once the grace deadline elapses, `karaoke_poll_buffer` drops the
+        // retiring pin and prunes the unpinned Off-cache entry cleanly.
+        let expired = Instant::now();
+        for (until, _) in &mut w.karaoke.retiring_pins {
+            *until = expired;
+        }
+        w.karaoke_poll_buffer();
+        assert!(w.karaoke.retiring_pins.is_empty());
+        assert!(
+            !cached.inst_path.is_file(),
+            "expired retiring pin must allow Off-cache eviction"
         );
     }
 }

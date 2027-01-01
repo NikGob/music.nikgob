@@ -134,8 +134,11 @@ impl Rhythmax {
     /// The `.flac` of `id` from `base` into `dest`.
     async fn fetch_one(&self, base: &str, id: &str, dest: &Path, progress: &Progress) -> Result<PathBuf, SourceError> {
         let uri = self.manifest(base, id).await?;
+        crate::http::check_remote_url(&uri, &[base])?;
         let mpd = read_bytes(&self.http, &uri, None).await?;
         let plan = Plan::of(&mpd)?;
+        crate::http::check_remote_url(&plan.init, &[base])?;
+        crate::http::check_remote_url(&plan.segment(0), &[base])?;
         write_flac(&self.http, &plan, dest, progress).await
     }
 

@@ -165,7 +165,12 @@ pub fn uptime_lists(v: &Value, defaults: &[&str]) -> (Vec<String>, Option<Vec<St
     let urls = |key: &str| -> Vec<String> {
         v.get(key)
             .and_then(Value::as_array)
-            .map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_owned).or_else(|| s(x, "url"))).collect())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| x.as_str().map(str::to_owned).or_else(|| s(x, "url")))
+                    .filter(|u| crate::http::is_public_https_url(u))
+                    .collect()
+            })
             .unwrap_or_default()
     };
     let same = |a: &str, b: &str| a.trim_end_matches('/') == b.trim_end_matches('/');
@@ -288,7 +293,11 @@ fn track_offer(v: &Value) -> Option<Offer> {
         artist,
         track_title: Some(title),
         album: v.get("album").and_then(|a| s(a, "title")),
-        duration_ms: v.get("duration").and_then(Value::as_u64).map(|d| d as u32 * 1000),
+        duration_ms: v
+            .get("duration")
+            .and_then(Value::as_u64)
+            .and_then(|d| u32::try_from(d).ok())
+            .and_then(|d| d.checked_mul(1000)),
         isrc: s(v, "isrc"),
         scope: OfferScope::Track,
         format: Some(format_of(v)),
@@ -719,11 +728,21 @@ impl Source for Tidal {
                 let (before, progress) = (before.clone(), progress.clone());
                 async move {
                     let stream = self.track_stream(&id, try_hires).await?;
+                    let mut bases = self.files.urls();
+                    bases.extend(self.instances.urls());
+                    let allowed: Vec<&str> = bases.iter().map(String::as_str).collect();
                     let base = before.load(Ordering::Relaxed);
                     let step: Progress = Arc::new(move |done, _| progress(base + done, None));
                     let path = match stream {
-                        Stream::Direct { url, ext } => download(&self.http, &url, &dest.join(format!("{name}.{ext}")), &step).await?,
-                        Stream::Dash(plan) => crate::dash::write_flac(&self.http, &plan, &dest.join(format!("{name}.flac")), &step).await?,
+                        Stream::Direct { url, ext } => {
+                            crate::http::check_remote_url(&url, &allowed)?;
+                            download(&self.http, &url, &dest.join(format!("{name}.{ext}")), &step).await?
+                        }
+                        Stream::Dash(plan) => {
+                            crate::http::check_remote_url(&plan.init, &allowed)?;
+                            crate::http::check_remote_url(&plan.segment(0), &allowed)?;
+                            crate::dash::write_flac(&self.http, &plan, &dest.join(format!("{name}.flac")), &step).await?
+                        }
                     };
                     before.fetch_add(std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0), Ordering::Relaxed);
                     Ok(path)

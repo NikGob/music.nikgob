@@ -411,16 +411,24 @@ impl Library {
         })
     }
 
-    /// Masters no node has a replica of yet (waiting for backup), up to `limit`.
+    /// Masters no other verified owner device or cloud target holds a replica of yet, up to `limit`.
     pub fn masters_without_replicas(&self, limit: usize) -> Result<Vec<Master>> {
+        let me = self.device_id();
         self.read(|c| {
             let mut stmt = c.prepare_cached(&format!(
                 "SELECT {MASTER_COLS} FROM master m
-                  WHERE NOT EXISTS (SELECT 1 FROM replica r WHERE r.file_hash = m.file_hash)
+                  WHERE NOT EXISTS (
+                      SELECT 1 FROM replica r
+                       WHERE r.file_hash = m.file_hash
+                         AND r.verified_at IS NOT NULL
+                         AND r.node_id <> ?2
+                         AND (r.node_id LIKE 'cloud:%'
+                              OR EXISTS (SELECT 1 FROM node n WHERE n.id = r.node_id AND n.scope = 'owner'))
+                  )
                   ORDER BY track_id LIMIT ?1"
             ))?;
             let masters = stmt
-                .query_map([limit as i64], master_from_row)?
+                .query_map(params![limit as i64, me.as_str()], master_from_row)?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             Ok(masters)
         })
@@ -1307,15 +1315,41 @@ mod tests {
         assert_eq!(lib.masters_without_replicas(10).unwrap().len(), 2);
         assert_eq!(lib.masters_without_replicas(1).unwrap().len(), 1);
 
+        // Self-receipt, guest peer, and unverified replicas must not satisfy backup check.
+        let me = lib.device_id().to_string();
+        lib.put_replica(&replica("a", &me, Some(1))).unwrap();
+        lib.put_nodes(&[
+            crate::NodeRow {
+                id: "guest".into(),
+                name: "Guest".into(),
+                kind: "phone".into(),
+                scope: "guest".into(),
+                profile: "full".into(),
+                ..Default::default()
+            },
+            crate::NodeRow {
+                id: "server".into(),
+                name: "Server".into(),
+                kind: "server".into(),
+                scope: "owner".into(),
+                profile: "full".into(),
+                ..Default::default()
+            },
+        ])
+        .unwrap();
+        lib.put_replica(&replica("a", "guest", Some(1))).unwrap();
+        lib.put_replica(&replica("a", "server", None)).unwrap();
+        assert_eq!(lib.masters_without_replicas(10).unwrap().len(), 2);
+
         lib.put_replica(&replica("a", "server", Some(1))).unwrap();
         let left = lib.masters_without_replicas(10).unwrap();
         assert_eq!(left, vec![b.clone()]);
         let got = lib.get_master(a.track_id).unwrap().unwrap();
-        assert_eq!(got.replicas, vec![replica("a", "server", Some(1))]);
+        assert!(got.replicas.contains(&replica("a", "server", Some(1))));
 
         lib.put_replica(&replica("a", "server", Some(2))).unwrap();
         let got = lib.get_master(a.track_id).unwrap().unwrap();
-        assert_eq!(got.replicas, vec![replica("a", "server", Some(2))]);
+        assert!(got.replicas.contains(&replica("a", "server", Some(2))));
     }
 
     #[test]

@@ -43,7 +43,7 @@ mod hls;
 mod limit;
 pub mod token;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -270,10 +270,23 @@ impl Soundcloud {
             .build()
             .map_err(|e| StreamError::Network(format!("cannot start the runtime: {e}")))?;
         let _ = rustls::crypto::ring::default_provider().install_default();
+        let api_base_clean = config.api_base.trim_end_matches('/').to_owned();
+        let site_clean = config.site.trim_end_matches('/').to_owned();
+        let redirect_api = api_base_clean.clone();
+        let redirect_site = site_clean.clone();
         let http = reqwest::Client::builder()
             .user_agent(USER_AGENT)
             .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(30))
+            .redirect(reqwest::redirect::Policy::custom(move |attempt| {
+                if attempt.previous().len() >= 10 {
+                    attempt.error("too many redirects")
+                } else if is_safe_url(attempt.url().as_str(), &[&redirect_api, &redirect_site]) {
+                    attempt.follow()
+                } else {
+                    attempt.error("disallowed redirect target")
+                }
+            }))
             .build()
             .map_err(|e| StreamError::Network(e.to_string()))?;
         let store = if config.memory_store {
@@ -394,7 +407,13 @@ fn script_urls(html: &str) -> Vec<String> {
         let start = from + at + 5;
         let Some(end) = html[start..].find('"') else { break };
         let url = &html[start..start + end];
-        if url.ends_with(".js") && url.contains("sndcdn.com") {
+        if url.ends_with(".js")
+            && let Ok(parsed) = reqwest::Url::parse(url)
+            && matches!(parsed.scheme(), "https" | "http")
+            && parsed
+                .host_str()
+                .is_some_and(|h| h.eq_ignore_ascii_case("sndcdn.com") || h.to_ascii_lowercase().ends_with(".sndcdn.com"))
+        {
             out.push(url.to_owned());
         }
         from = start + end;
@@ -406,6 +425,102 @@ fn script_urls(html: &str) -> Vec<String> {
 fn retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
     let seconds = headers.get("retry-after")?.to_str().ok()?.trim().parse::<u32>().ok()?;
     Some(Duration::from_secs(u64::from(seconds)))
+}
+
+const MAX_RESPONSE_BYTES: u64 = 16 * 1024 * 1024;
+
+async fn read_capped(mut resp: reqwest::Response, limit: u64) -> Result<Vec<u8>, StreamError> {
+    if let Some(cl) = resp.content_length()
+        && cl > limit
+    {
+        return Err(StreamError::Parse(format!("response exceeds limit ({cl} > {limit} bytes)")));
+    }
+    let mut out = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| StreamError::Network(e.without_url().to_string()))?
+    {
+        if (out.len() as u64).saturating_add(chunk.len() as u64) > limit {
+            return Err(StreamError::Parse(format!("response exceeds limit ({limit} bytes)")));
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok(out)
+}
+
+fn is_safe_system_playlist_id(id: &str) -> bool {
+    let Some(rest) = id.strip_prefix("soundcloud:system-playlists:") else {
+        return false;
+    };
+    !rest.is_empty()
+        && id.len() <= 256
+        && rest
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b':' | b'_' | b'-'))
+}
+
+fn is_public_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let [a, b, ..] = v4.octets();
+            !v4.is_loopback()
+                && !v4.is_private()
+                && !v4.is_link_local()
+                && !v4.is_broadcast()
+                && !v4.is_documentation()
+                && !v4.is_unspecified()
+                && !v4.is_multicast()
+                && a != 0
+                && !(a == 100 && (64..=127).contains(&b))
+        }
+        std::net::IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_public_ip(std::net::IpAddr::V4(v4));
+            }
+            let seg0 = v6.segments()[0];
+            !v6.is_loopback()
+                && !v6.is_unspecified()
+                && !v6.is_multicast()
+                && (seg0 & 0xfe00) != 0xfc00
+                && (seg0 & 0xffc0) != 0xfe80
+        }
+    }
+}
+
+fn is_safe_url(raw: &str, allowed_bases: &[&str]) -> bool {
+    let Ok(url) = reqwest::Url::parse(raw) else {
+        return false;
+    };
+    if !matches!(url.scheme(), "https" | "http") {
+        return false;
+    }
+    for base in allowed_bases {
+        if let Ok(b) = reqwest::Url::parse(base)
+            && url.scheme() == b.scheme()
+            && url.host_str() == b.host_str()
+            && url.port_or_known_default() == b.port_or_known_default()
+        {
+            return true;
+        }
+    }
+    if url.scheme() != "https" {
+        return false;
+    }
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let h = host.trim_start_matches('[').trim_end_matches(']').trim_end_matches('.').to_ascii_lowercase();
+    if h.is_empty() {
+        return false;
+    }
+    if let Ok(ip) = h.parse::<std::net::IpAddr>() {
+        return is_public_ip(ip);
+    }
+    h != "localhost"
+        && !h.ends_with(".localhost")
+        && !h.ends_with(".local")
+        && !h.ends_with(".internal")
 }
 
 /// DataDome's answer (its bot check) instead of the API's.
@@ -484,10 +599,13 @@ impl Inner {
     }
 
     async fn fetch_text(&self, url: &str) -> Result<String, StreamError> {
+        if !is_safe_url(url, &[&self.api, &self.site]) {
+            return Err(StreamError::Parse("disallowed SoundCloud URL".into()));
+        }
         let resp = self.http.get(url).send().await.map_err(|e| StreamError::Network(e.without_url().to_string()))?;
         let status = resp.status().as_u16();
         let headers = resp.headers().clone();
-        let body = resp.bytes().await.map_err(|e| StreamError::Network(e.without_url().to_string()))?;
+        let body = read_capped(resp, MAX_RESPONSE_BYTES).await?;
         if status == 429 || (status == 403 && is_bot_check(&headers, &body)) {
             return Err(StreamError::RateLimited { retry_after: retry_after(&headers) });
         }
@@ -510,7 +628,14 @@ impl Inner {
         client_id: &str,
         token: Option<&str>,
     ) -> Result<Answer, StreamError> {
-        let url = if url.starts_with("http") { url.to_owned() } else { format!("{}{url}", self.api) };
+        let url = if url.starts_with("http://") || url.starts_with("https://") {
+            if !is_safe_url(url, &[&self.api, &self.site]) {
+                return Err(StreamError::Parse("disallowed SoundCloud URL".into()));
+            }
+            url.to_owned()
+        } else {
+            format!("{}{url}", self.api)
+        };
         let mut req = self
             .http
             .request(method, with_client_id(&url, client_id))
@@ -529,7 +654,7 @@ impl Inner {
         let status = resp.status().as_u16();
         let headers = resp.headers().clone();
         let retry_after = retry_after(&headers);
-        let body = resp.bytes().await.map_err(|e| StreamError::Network(e.without_url().to_string()))?;
+        let body = read_capped(resp, MAX_RESPONSE_BYTES).await?;
         match status {
             200..=299 => Ok(Answer::Ok(body.to_vec())),
             429 => Err(StreamError::RateLimited { retry_after }),
@@ -670,17 +795,25 @@ impl Inner {
         signed: bool,
         max: usize,
     ) -> Result<(Vec<T>, bool), StreamError> {
+        const MAX_PAGES: usize = 200;
         let mut out = Vec::new();
+        let mut seen_next: HashSet<String> = HashSet::new();
         let mut page: api::Page<T> = self.get(lane, path, query, signed).await?;
+        let mut fetched = 1usize;
         loop {
             let got = page.collection.len();
             out.extend(page.collection);
             let next = page.next_href.filter(|n| !n.is_empty());
-            if out.len() >= max || got == 0 {
+            if out.len() >= max || got == 0 || fetched >= MAX_PAGES {
                 out.truncate(max);
                 return Ok((out, next.is_none()));
             }
             let Some(next) = next else { return Ok((out, true)) };
+            if !seen_next.insert(next.clone()) {
+                out.truncate(max);
+                return Ok((out, false));
+            }
+            fetched += 1;
             page = self.get(lane, &next, &[], signed).await?;
         }
     }
@@ -899,7 +1032,9 @@ impl Inner {
             Answer::Ok(body) => {
                 let link: api::DownloadLink =
                     serde_json::from_slice(&body).map_err(|e| StreamError::Parse(format!("/tracks/download: {e}")))?;
-                link.redirect_uri.filter(|u| u.starts_with("http")).ok_or(StreamError::Unavailable)
+                link.redirect_uri
+                    .filter(|u| is_safe_url(u, &[&self.api, &self.site]))
+                    .ok_or(StreamError::Unavailable)
             }
             Answer::Refused(status) => {
                 log::info!("soundcloud: the original of track {id} was refused (HTTP {status})");
@@ -1059,6 +1194,9 @@ impl Inner {
     async fn raw_playlist(&self, id: &str) -> Result<(api::Playlist, Vec<api::Track>), StreamError> {
         let id = id.trim();
         let path = if id.starts_with("soundcloud:system-playlists:") {
+            if !is_safe_system_playlist_id(id) {
+                return Err(StreamError::Unavailable);
+            }
             format!("/system-playlists/{id}")
         } else {
             format!("/playlists/{}", num_id(id)?)
@@ -2036,5 +2174,22 @@ mod tests {
             sc.inner.remember(format!("track:{i}"), Some(&url));
         }
         assert!(lock(&sc.inner.permalinks).len() <= PERMALINKS_MAX);
+    }
+
+    #[test]
+    fn url_and_system_playlist_guards_block_ssrf_and_traversal() {
+        assert!(is_safe_system_playlist_id("soundcloud:system-playlists:trending-by-genre:trap"));
+        assert!(!is_safe_system_playlist_id("soundcloud:system-playlists:../me"));
+        assert!(!is_safe_system_playlist_id("soundcloud:system-playlists:foo?bar=1"));
+        assert!(!is_safe_system_playlist_id("soundcloud:system-playlists:"));
+
+        let html = r#"<script src="https://evil.tld/sndcdn.com/a.js"></script><script src="https://a-v2.sndcdn.com/b.js"></script>"#;
+        assert_eq!(script_urls(html), ["https://a-v2.sndcdn.com/b.js"]);
+
+        assert!(is_safe_url("https://api-v2.soundcloud.com/tracks", &["https://api-v2.soundcloud.com"]));
+        assert!(!is_safe_url("http://127.0.0.1:47210/v1/state", &["https://api-v2.soundcloud.com"]));
+        assert!(!is_safe_url("https://169.254.169.254/latest", &["https://api-v2.soundcloud.com"]));
+        assert!(!is_safe_url("file:///etc/passwd", &["https://api-v2.soundcloud.com"]));
+        assert!(is_safe_url("http://127.0.0.1:8080/next", &["http://127.0.0.1:8080"]));
     }
 }

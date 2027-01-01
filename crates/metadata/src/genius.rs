@@ -278,15 +278,66 @@ impl Genius {
         if song.instrumental {
             return Ok(None);
         }
-        let page = Url::parse(&song.url)
-            .ok()
-            .filter(|u| u.host_str().is_some_and(|h| h.ends_with("genius.com")))
-            .map_or_else(|| build_url(&self.base, song.url.trim_start_matches('/'), &[]), Ok)?;
-        // Tests serve the page from the mock server.
-        let page = if self.base.host_str() == Some("genius.com") { page } else { build_url(&self.base, page.path().trim_start_matches('/'), &[])? };
+        let Some(page) = resolve_song_page(&self.base, &song.url)? else {
+            return Ok(None);
+        };
         let html = String::from_utf8_lossy(&self.get(page).await?).into_owned();
         Ok(lyrics_of(&html).filter(|t| !t.trim().is_empty()))
     }
+}
+
+fn is_genius_host(host: &str) -> bool {
+    host.eq_ignore_ascii_case("genius.com")
+        || host
+            .len()
+            .checked_sub(".genius.com".len())
+            .is_some_and(|i| host.is_char_boundary(i) && host[i..].eq_ignore_ascii_case(".genius.com"))
+}
+
+fn is_allowed_song_url(u: &Url, base: &Url) -> bool {
+    if u.scheme() == "https" && u.host_str().is_some_and(is_genius_host) {
+        return true;
+    }
+    // Allow mock server URLs in tests when `base` is not production genius.com.
+    base.host_str().is_some_and(|h| !is_genius_host(h))
+        && u.scheme() == base.scheme()
+        && u.host_str() == base.host_str()
+        && u.port_or_known_default() == base.port_or_known_default()
+}
+
+fn resolve_song_page(base: &Url, raw: &str) -> Result<Option<Url>> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Ok(None);
+    }
+    let page = match Url::parse(raw) {
+        Ok(parsed) => {
+            if !is_allowed_song_url(&parsed, base) {
+                log::warn!("genius: rejecting disallowed song URL: {parsed}");
+                return Ok(None);
+            }
+            parsed
+        }
+        Err(_) => {
+            // Protocol-relative URLs like `//evil.com/...` must not escape `base`.
+            if raw.starts_with("//") {
+                return Ok(None);
+            }
+            let joined = build_url(base, raw.trim_start_matches('/'), &[])?;
+            if !is_allowed_song_url(&joined, base) {
+                log::warn!("genius: rejecting escaped relative song URL: {joined}");
+                return Ok(None);
+            }
+            joined
+        }
+    };
+    // Tests serve the page from the mock server.
+    let page = if base.host_str().is_some_and(is_genius_host) {
+        page
+    } else {
+        build_url(base, page.path().trim_start_matches('/'), &[])?
+    };
+    Ok(Some(page))
 }
 
 fn run_http_fallback(fallback: HttpFallbackFn, url: &Url) -> Result<Vec<u8>> {
@@ -324,6 +375,12 @@ fn curl_args(url: &str, compressed: bool) -> Vec<String> {
         "--silent".into(),
         "--show-error".into(),
         "--location".into(),
+        "--proto".into(),
+        "=http,https".into(),
+        "--proto-redir".into(),
+        "=http,https".into(),
+        "--max-filesize".into(),
+        "16777216".into(),
         "--connect-timeout".into(),
         "10".into(),
         "--max-time".into(),
@@ -343,12 +400,16 @@ fn curl_args(url: &str, compressed: bool) -> Vec<String> {
         format!("Referer: {BROWSER_REFERER}"),
         "--write-out".into(),
         "%{http_code}".into(),
+        "--".into(),
         url.into(),
     ]);
     args
 }
 
 fn curl_once(url: &Url, compressed: bool) -> Result<CurlOutput> {
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err(MetadataError::Network(format!("curl: unsupported scheme {}", url.scheme())));
+    }
     let mut cmd = std::process::Command::new("curl");
     cmd.args(curl_args(url.as_str(), compressed))
         .stdin(std::process::Stdio::null());
@@ -1430,6 +1491,40 @@ mod tests {
             Err(MetadataError::Network(msg)) => assert_eq!(msg, "connection reset"),
             other => panic!("expected network error, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn song_url_allowlist_blocks_ssrf_lfi_and_lookalike_hosts() {
+        let prod = Url::parse(DEFAULT_BASE).unwrap();
+        assert_eq!(
+            resolve_song_page(&prod, "https://genius.com/Artist-song-lyrics").unwrap().map(|u| u.to_string()),
+            Some("https://genius.com/Artist-song-lyrics".into())
+        );
+        assert_eq!(
+            resolve_song_page(&prod, "https://www.genius.com/Artist-song-lyrics").unwrap().map(|u| u.to_string()),
+            Some("https://www.genius.com/Artist-song-lyrics".into())
+        );
+        assert_eq!(
+            resolve_song_page(&prod, "/Artist-song-lyrics").unwrap().map(|u| u.to_string()),
+            Some("https://genius.com/Artist-song-lyrics".into())
+        );
+        for bad in [
+            "https://evilgenius.com/song",
+            "http://genius.com/song",
+            "http://127.0.0.1:8080/admin",
+            "file:///etc/passwd",
+            "file:///C:/Windows/win.ini",
+            "//evil.example/song",
+            "https://attacker.tld/song",
+        ] {
+            assert_eq!(resolve_song_page(&prod, bad).unwrap(), None, "must reject {bad}");
+        }
+        let args = curl_args("https://genius.com/song", true);
+        assert!(args.windows(2).any(|w| w == ["--proto", "=http,https"]));
+        assert!(args.windows(2).any(|w| w == ["--proto-redir", "=http,https"]));
+        assert!(args.windows(2).any(|w| w == ["--max-filesize", "16777216"]));
+        assert_eq!(args[args.len() - 2], "--");
+        assert!(curl_once(&Url::parse("file:///etc/passwd").unwrap(), false).is_err());
     }
 }
 

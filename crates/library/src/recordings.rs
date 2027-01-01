@@ -595,7 +595,7 @@ fn like_row_in(c: &Connection, t: &str, deleted: bool, at: i64, device: &str) ->
             "INSERT INTO likes(target_kind, target_id, updated_at, updated_by, deleted)
              VALUES ('track', ?1, ?2, ?3, 0)
              ON CONFLICT(target_kind, target_id) DO UPDATE SET
-                updated_at = excluded.updated_at, updated_by = excluded.updated_by, deleted = 0
+                updated_at = max(excluded.updated_at, likes.updated_at + 1), updated_by = excluded.updated_by, deleted = 0
               WHERE likes.deleted != 0",
             params![t, at, device],
         )?
@@ -658,9 +658,23 @@ pub(crate) fn carry_recording_in(c: &Connection, from: &str, into: &str) -> Resu
         }
         _ => {}
     }
-    c.execute("UPDATE OR IGNORE recording_apart SET track_id = ?2 WHERE track_id = ?1", params![from, into])?;
-    c.execute("UPDATE OR IGNORE recording_apart SET other_track = ?2 WHERE other_track = ?1", params![from, into])?;
-    c.execute("DELETE FROM recording_apart WHERE track_id = ?1 OR other_track = ?1 OR track_id = other_track", [from])?;
+    // Preserve canonical `(track_id <= other_track)` ordering when carrying apart pairs.
+    let others: Vec<String> = {
+        let mut stmt = c.prepare_cached(
+            "SELECT CASE WHEN track_id = ?1 THEN other_track ELSE track_id END
+               FROM recording_apart WHERE track_id = ?1 OR other_track = ?1",
+        )?;
+        let rows = stmt.query_map([from], |r| r.get(0))?;
+        rows.collect::<rusqlite::Result<_>>()?
+    };
+    for other in others {
+        if other == into {
+            continue;
+        }
+        let (a, b) = if into <= other.as_str() { (into, other.as_str()) } else { (other.as_str(), into) };
+        c.execute("INSERT OR IGNORE INTO recording_apart(track_id, other_track) VALUES (?1, ?2)", params![a, b])?;
+    }
+    c.execute("DELETE FROM recording_apart WHERE track_id = ?1 OR other_track = ?1", [from])?;
     Ok(())
 }
 
@@ -890,7 +904,11 @@ impl Library {
             };
             let aparts: HashSet<(String, String)> = {
                 let mut stmt = c.prepare_cached("SELECT track_id, other_track FROM recording_apart")?;
-                let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+                let rows = stmt.query_map([], |r| {
+                    let a: String = r.get(0)?;
+                    let b: String = r.get(1)?;
+                    Ok(if a <= b { (a, b) } else { (b, a) })
+                })?;
                 rows.collect::<rusqlite::Result<_>>()?
             };
             let mut out = Vec::new();

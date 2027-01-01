@@ -1351,8 +1351,14 @@ impl Worker {
                 self.load_library();
             }
             Event::PhotosDone => {
-                if let Some(svc) = &mut self.import {
+                let has_priority = if let Some(svc) = &mut self.import {
                     svc.enrich.photos_running = false;
+                    svc.enrich.priority.lock().ok().is_some_and(|p| !p.is_empty())
+                } else {
+                    false
+                };
+                if has_priority {
+                    self.kick_photos(None);
                 }
             }
             Event::NamesDone => {

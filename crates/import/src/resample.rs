@@ -53,14 +53,51 @@ pub struct Resampler {
     bypass: bool,
 }
 
+/// Bounds on sample rates accepted for polyphase resampling.
+pub const MIN_SAMPLE_RATE: u32 = 1_000;
+pub const MAX_SAMPLE_RATE: u32 = 768_000;
+/// Maximum total polyphase filter taps (~4 MiB per table) to prevent OOM/CPU
+/// hangs on malformed or pathological coprime sample rates.
+pub const MAX_FILTER_TAPS: usize = 1_000_000;
+
 impl Resampler {
-    pub fn new(in_rate: u32, out_rate: u32, channels: usize) -> Self {
+    /// Creates a polyphase resampler if `in_rate`, `out_rate`, `channels`, and
+    /// the resulting polyphase filter table are within safe bounds.
+    pub fn try_new(in_rate: u32, out_rate: u32, channels: usize) -> Option<Self> {
+        if channels == 0
+            || !(MIN_SAMPLE_RATE..=MAX_SAMPLE_RATE).contains(&in_rate)
+            || !(MIN_SAMPLE_RATE..=MAX_SAMPLE_RATE).contains(&out_rate)
+        {
+            return None;
+        }
+        if in_rate == out_rate {
+            return Some(Self {
+                channels,
+                up: 1,
+                down: 1,
+                taps_per_phase: 1,
+                table: Vec::new(),
+                center: 0,
+                buf: Vec::new(),
+                base: 0,
+                received: 0,
+                next_out: 0,
+                emitted: 0,
+                bypass: true,
+            });
+        }
         let g = gcd(u64::from(in_rate), u64::from(out_rate)).max(1);
-        let up = (u64::from(out_rate) / g) as usize;
-        let down = (u64::from(in_rate) / g) as usize;
+        let up = usize::try_from(u64::from(out_rate) / g).ok()?;
+        let down = usize::try_from(u64::from(in_rate) / g).ok()?;
+        if up == 0 || down == 0 {
+            return None;
+        }
         let ratio = (down as f64 / up as f64).max(1.0);
         let taps_per_phase = (2.0 * ZEROS_PER_SIDE as f64 * ratio).ceil() as usize;
-        let len = taps_per_phase * up;
+        let len = taps_per_phase.checked_mul(up)?;
+        if len == 0 || len > MAX_FILTER_TAPS {
+            return None;
+        }
         let center = (len - 1) / 2;
         // Cutoff in cycles per upsampled sample, a little below the narrower Nyquist.
         let cutoff = 0.5 / up.max(down) as f64 * 0.97;
@@ -81,7 +118,7 @@ impl Resampler {
                 table[p * taps_per_phase + k] = h[p + k * up];
             }
         }
-        Self {
+        Some(Self {
             channels,
             up,
             down,
@@ -93,8 +130,25 @@ impl Resampler {
             received: 0,
             next_out: 0,
             emitted: 0,
-            bypass: in_rate == out_rate,
-        }
+            bypass: false,
+        })
+    }
+
+    pub fn new(in_rate: u32, out_rate: u32, channels: usize) -> Self {
+        Self::try_new(in_rate, out_rate, channels).unwrap_or(Self {
+            channels: channels.max(1),
+            up: 1,
+            down: 1,
+            taps_per_phase: 1,
+            table: Vec::new(),
+            center: 0,
+            buf: Vec::new(),
+            base: 0,
+            received: 0,
+            next_out: 0,
+            emitted: 0,
+            bypass: true,
+        })
     }
 
     /// Feeds interleaved frames, appends resampled interleaved frames to `out`.
@@ -282,5 +336,19 @@ mod tests {
             .0;
         let expected = 100.0 * 48_000.0 / 44_100.0;
         assert!((peak as f64 - expected).abs() <= 1.0, "{peak} vs {expected}");
+    }
+
+    #[test]
+    fn malformed_and_coprime_rates_are_rejected_without_oom_or_div0() {
+        assert!(Resampler::try_new(0, 48_000, 2).is_none());
+        assert!(Resampler::try_new(44_100, 0, 2).is_none());
+        assert!(Resampler::try_new(44_100, 48_000, 0).is_none());
+        assert!(Resampler::try_new(10_000_001, 48_000, 2).is_none());
+        assert!(Resampler::try_new(384_001, 48_000, 2).is_none());
+        // Direct `new()` fallback must not panic on `finish()`.
+        let mut r = Resampler::new(0, 48_000, 2);
+        let mut out = Vec::new();
+        r.process(&[0.1, 0.2], &mut out);
+        r.finish(&mut out);
     }
 }

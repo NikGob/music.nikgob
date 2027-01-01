@@ -335,11 +335,14 @@ struct Page {
     incomplete_search: bool,
 }
 
-fn unique(mut files: Vec<DriveFile>) -> Result<Option<DriveFile>> {
+/// Selects one deterministic canonical Drive object when concurrent devices
+/// create duplicate names in `appDataFolder` (Google Drive allows duplicate
+/// filenames inside the same parent).
+fn canonical(mut files: Vec<DriveFile>) -> Option<DriveFile> {
     if files.len() > 1 {
-        return Err(CloudError::Protocol("ambiguous Drive object"));
+        files.sort_by(|a, b| a.id.cmp(&b.id));
     }
-    Ok(files.pop())
+    files.into_iter().next()
 }
 
 impl GoogleDrive {
@@ -374,10 +377,19 @@ impl GoogleDrive {
         Ok(files)
     }
 
+    async fn folders(&self) -> Result<Vec<String>> {
+        let _guard = self.folder_lock.lock().await;
+        let mut found = self
+            .search("appDataFolder", &format!("name = '{FOLDER}' and mimeType = '{FOLDER_TYPE}'"))
+            .await?;
+        found.sort_by(|a, b| a.id.cmp(&b.id));
+        Ok(found.into_iter().map(|f| f.id).collect())
+    }
+
     async fn folder(&self, create: bool) -> Result<Option<String>> {
         let _guard = self.folder_lock.lock().await;
         let found = self.search("appDataFolder", &format!("name = '{FOLDER}' and mimeType = '{FOLDER_TYPE}'")).await?;
-        if let Some(folder) = unique(found)? {
+        if let Some(folder) = canonical(found) {
             return Ok(Some(folder.id));
         }
         if !create {
@@ -395,16 +407,30 @@ impl GoogleDrive {
         Ok(Some(folder.id))
     }
 
+    async fn find_all(&self, parent: &str, name: &str) -> Result<Vec<DriveFile>> {
+        let mut files = self
+            .search(parent, &format!("name = '{name}' and mimeType != '{FOLDER_TYPE}'"))
+            .await?;
+        files.sort_by(|a, b| a.id.cmp(&b.id));
+        Ok(files)
+    }
+
     async fn find(&self, parent: &str, name: &str) -> Result<Option<DriveFile>> {
-        unique(self.search(parent, &format!("name = '{name}' and mimeType != '{FOLDER_TYPE}'")).await?)
+        Ok(canonical(self.find_all(parent, name).await?))
     }
 
     async fn lookup(&self, hash: &str, ext: &str) -> Result<Option<DriveFile>> {
         validate_hash(hash)?;
-        let Some(folder) = self.folder(false).await? else {
+        let folders = self.folders().await?;
+        if folders.is_empty() {
             return Ok(None);
-        };
-        self.find(&folder, &format!("{hash}.{ext}")).await
+        }
+        let name = format!("{hash}.{ext}");
+        let mut matches = Vec::new();
+        for folder in &folders {
+            matches.extend(self.find_all(folder, &name).await?);
+        }
+        Ok(canonical(matches))
     }
 
     async fn media(&self, file: &DriveFile) -> Result<Response> {
@@ -575,18 +601,23 @@ impl CloudTarget for GoogleDrive {
 
     async fn list(&self, cancel: &CancellationToken) -> Result<Vec<CloudEntry>> {
         cancellable(cancel, async {
-            let Some(folder) = self.folder(false).await? else {
+            let folders = self.folders().await?;
+            if folders.is_empty() {
                 return Ok(Vec::new());
-            };
-            let mut entries = Vec::new();
-            for file in self.search(&folder, &format!("mimeType != '{FOLDER_TYPE}'")).await? {
+            }
+            let mut files = Vec::new();
+            for folder in &folders {
+                files.extend(self.search(folder, &format!("mimeType != '{FOLDER_TYPE}'")).await?);
+            }
+            files.sort_by(|a, b| a.id.cmp(&b.id));
+            let mut by_hash = std::collections::BTreeMap::new();
+            for file in files {
                 if let Some(mut entry) = CloudEntry::from_name(&file.name, 0) {
                     entry.size_bytes = file.size()?;
-                    entries.push(entry);
+                    by_hash.entry(entry.hash.clone()).or_insert(entry);
                 }
             }
-            entries.sort_by(|a, b| a.hash.cmp(&b.hash));
-            Ok(entries)
+            Ok(by_hash.into_values().collect())
         })
         .await
     }
@@ -683,9 +714,9 @@ impl CloudTarget for GoogleDrive {
     async fn delete(&self, hash: &str, cancel: &CancellationToken) -> Result<()> {
         cancellable(cancel, async {
             validate_hash(hash)?;
-            if let Some(folder) = self.folder(false).await? {
+            for folder in self.folders().await? {
                 for ext in ["flac", "json"] {
-                    if let Some(file) = self.find(&folder, &format!("{hash}.{ext}")).await? {
+                    for file in self.find_all(&folder, &format!("{hash}.{ext}")).await? {
                         self.request(|| self.http.delete(format!("{}/drive/v3/files/{}", self.api, file.id))).await?;
                     }
                 }
@@ -999,5 +1030,118 @@ mod tests {
         assert!(drive.download(&hash, &copy, &cancel).await.is_err());
         assert_eq!(std::fs::read(&copy).unwrap(), b"existing");
         drive.delete(&hash, &cancel).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn duplicate_drive_folders_and_files_resolve_canonically_and_delete_all() {
+        let server = MockServer::start().await;
+        let drive = drive(&server);
+        let dir = tempfile::tempdir().unwrap();
+        let hash = blake3::hash(b"dup").to_hex().to_string();
+        let hash2 = blake3::hash(b"only-in-b").to_hex().to_string();
+        // Two concurrently created folders in appDataFolder: canonical picks lowest id ("folder-a"),
+        // while list/lookup/download/delete still span both folders so backups in "folder-b" stay reachable.
+        Mock::given(method("GET"))
+            .and(path("/drive/v3/files"))
+            .and(query_param("spaces", "appDataFolder"))
+            .and(query_param_contains("q", "'appDataFolder' in parents"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "files": [
+                    {"id": "folder-b", "name": FOLDER},
+                    {"id": "folder-a", "name": FOLDER}
+                ]
+            })))
+            .mount(&server)
+            .await;
+
+        let mut obj_b = object(&format!("{hash}.flac"), &hash, b"dup");
+        obj_b["id"] = json!("obj-b");
+        let mut obj_a = object(&format!("{hash}.flac"), &hash, b"dup");
+        obj_a["id"] = json!("obj-a");
+        let mut obj_only_b = object(&format!("{hash2}.flac"), &hash2, b"only-in-b");
+        obj_only_b["id"] = json!("obj-only-b");
+
+        // Folder listings for `list()`.
+        Mock::given(method("GET"))
+            .and(path("/drive/v3/files"))
+            .and(query_param("q", format!("'folder-a' in parents and trashed = false and mimeType != '{FOLDER_TYPE}'")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"files": [obj_b.clone(), obj_a.clone()]})))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/drive/v3/files"))
+            .and(query_param("q", format!("'folder-b' in parents and trashed = false and mimeType != '{FOLDER_TYPE}'")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"files": [obj_only_b.clone()]})))
+            .mount(&server)
+            .await;
+
+        // Per-file lookups across both folders.
+        Mock::given(method("GET"))
+            .and(path("/drive/v3/files"))
+            .and(query_param("q", format!("'folder-a' in parents and trashed = false and name = '{hash}.flac' and mimeType != '{FOLDER_TYPE}'")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"files": [obj_b, obj_a]})))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/drive/v3/files"))
+            .and(query_param("q", format!("'folder-b' in parents and trashed = false and name = '{hash}.flac' and mimeType != '{FOLDER_TYPE}'")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"files": []})))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/drive/v3/files"))
+            .and(query_param("q", format!("'folder-a' in parents and trashed = false and name = '{hash2}.flac' and mimeType != '{FOLDER_TYPE}'")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"files": []})))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/drive/v3/files"))
+            .and(query_param("q", format!("'folder-b' in parents and trashed = false and name = '{hash2}.flac' and mimeType != '{FOLDER_TYPE}'")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"files": [obj_only_b]})))
+            .mount(&server)
+            .await;
+        for f in ["folder-a", "folder-b"] {
+            for h in [&hash, &hash2] {
+                Mock::given(method("GET"))
+                    .and(path("/drive/v3/files"))
+                    .and(query_param("q", format!("'{f}' in parents and trashed = false and name = '{h}.json' and mimeType != '{FOLDER_TYPE}'")))
+                    .respond_with(ResponseTemplate::new(200).set_body_json(json!({"files": []})))
+                    .mount(&server)
+                    .await;
+            }
+        }
+        Mock::given(method("GET"))
+            .and(path("/drive/v3/files/obj-only-b"))
+            .and(query_param("alt", "media"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"only-in-b".to_vec()))
+            .expect(1)
+            .mount(&server)
+            .await;
+        for id in ["obj-a", "obj-b", "obj-only-b"] {
+            Mock::given(method("DELETE"))
+                .and(path(format!("/drive/v3/files/{id}")))
+                .respond_with(ResponseTemplate::new(204))
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
+
+        let cancel = CancellationToken::new();
+        let listed = drive.list(&cancel).await.unwrap();
+        assert_eq!(listed.len(), 2, "both folders listed and duplicate hash deduplicated");
+        assert!(listed.iter().any(|e| e.hash == hash && e.size_bytes == 3));
+        assert!(listed.iter().any(|e| e.hash == hash2 && e.size_bytes == 9));
+
+        let entry = drive.stat(&hash, &cancel).await.unwrap().expect("canonical stat succeeds");
+        assert_eq!((entry.hash.as_str(), entry.size_bytes), (hash.as_str(), 3));
+        let entry2 = drive.stat(&hash2, &cancel).await.unwrap().expect("second-folder backup visible");
+        assert_eq!((entry2.hash.as_str(), entry2.size_bytes), (hash2.as_str(), 9));
+
+        let dest = dir.path().join("restored-b.flac");
+        drive.download(&hash2, &dest, &cancel).await.unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), b"only-in-b");
+
+        drive.delete(&hash, &cancel).await.unwrap();
+        drive.delete(&hash2, &cancel).await.unwrap();
     }
 }

@@ -5,7 +5,7 @@
 //! artists, and the lists of tracks.
 
 use egui::{Id, Rect, Response, Sense, Stroke, Ui, UiBuilder, pos2, vec2};
-use nikgob_core::i18n::{common, mobile};
+use nikgob_core::i18n::{Locale, common_in, mobile_in};
 use nikgob_md3e::components::paint::{self, Radii};
 use nikgob_md3e::components::{IconButton, LoadingIndicator, anim};
 use nikgob_md3e::screens::phone;
@@ -84,7 +84,7 @@ pub fn search_rect(rect: Rect, top: f32) -> Rect {
 
 /// Metrolist's search bar at the top of a page: a tap opens Поиск with the
 /// keyboard (the field itself lives there). True when tapped.
-pub fn search_bar(ui: &mut Ui, rect: Rect, id: Id) -> bool {
+pub fn search_bar(ui: &mut Ui, rect: Rect, id: Id, loc: Locale) -> bool {
     let theme = Theme::get(ui.ctx());
     let s = theme.scheme;
     let resp = ui.interact(rect, id, Sense::click());
@@ -95,7 +95,7 @@ pub fn search_bar(ui: &mut Ui, rect: Rect, id: Id) -> bool {
     let c = pos2(rect.left() + 28.0, rect.center().y);
     Icon::Search.widget(false, s.on_surface, 24.0).paint_at(ui, Rect::from_center_size(c, vec2(24.0, 24.0)));
     let style = TypeRole::BodyLarge.style();
-    text::paint_line(ui, pos2(rect.left() + 56.0, rect.center().y - style.line_height * 0.5), common().search, style, s.on_surface_variant, rect.width() - 72.0);
+    text::paint_line(ui, pos2(rect.left() + 56.0, rect.center().y - style.line_height * 0.5), common_in(loc).search, style, s.on_surface_variant, rect.width() - 72.0);
     resp.clicked()
 }
 
@@ -123,6 +123,10 @@ pub fn top_bar(ui: &mut Ui, rect: Rect, top: f32, title: &str, solid: f32, back:
     if k > 0.001 {
         paint::container(ui.painter(), bar, Radii::all(0.0), s.surface_container.gamma_multiply(k), Stroke::NONE);
         hairline(ui, bar.left(), bar.right(), bar.bottom(), k);
+    }
+    if k > 0.01 {
+        ui.interact(bar, ui.id().with("bar-block"), Sense::click());
+        nikgob_md3e::add_occluded_rect(ui.ctx(), bar);
     }
     let row = Rect::from_min_size(pos2(bar.left(), bar.top() + top), vec2(bar.width(), BAR_H));
     let mut tapped = false;
@@ -155,12 +159,12 @@ pub fn loading(ui: &mut Ui) {
 }
 
 /// An answer with nothing in it: the search icon over «Ничего не нашлось».
-pub fn nothing(ui: &mut Ui) {
+pub fn nothing(ui: &mut Ui, loc: Locale) {
     let theme = Theme::get(ui.ctx());
     let s = theme.scheme;
     let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 160.0), Sense::hover());
     Icon::Search.widget(false, s.on_surface_variant, 48.0).paint_at(ui, Rect::from_center_size(pos2(r.center().x, r.top() + 56.0), vec2(48.0, 48.0)));
-    let g = text::centred(ui, mobile().nothing_found, TypeRole::TitleMedium.style(), s.on_surface_variant, r.width() - 32.0, 1);
+    let g = text::centred(ui, mobile_in(loc).nothing_found, TypeRole::TitleMedium.style(), s.on_surface_variant, r.width() - 32.0, 1);
     ui.painter().galley(pos2(r.center().x, r.top() + 96.0), g, s.on_surface_variant);
 }
 

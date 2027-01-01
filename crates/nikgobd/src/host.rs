@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use nikgob_core::settings::Settings;
 use nikgob_core::streaming::StreamService;
-use nikgob_library::Library;
+use nikgob_library::{Library, PoolProfile};
 use nikgob_runtime::{NullPlayback, Playback, Runtime, RuntimeConfig, RuntimeOptions, StreamSchedule};
 use nikgob_view::Prefs;
 
@@ -47,7 +47,8 @@ impl Host {
             std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         }
         let lock = DataLock::acquire(&paths.lock)?;
-        let library = Library::open(&paths.db).map_err(|e| format!("cannot open the library at {}: {e}", paths.db.display()))?;
+        let library = Library::open_with_profile(&paths.db, PoolProfile::Headless)
+            .map_err(|e| format!("cannot open the library at {}: {e}", paths.db.display()))?;
         let settings = load_and_apply_settings(cfg, &paths.settings)?;
         let mut prefs = prefs_for(&paths, cfg, nikgob_audio::output_device_names().unwrap_or_else(|e| {
             log::warn!("audio devices: {e}");

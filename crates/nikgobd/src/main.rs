@@ -36,6 +36,7 @@ static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 const CRASH_LOG_MAX_BYTES: u64 = 1024 * 1024;
 
 fn main() {
+    let allocator_tuned = nikgob_runtime::tune_allocator();
     let raw_args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
     let initial_exe = std::env::current_exe().ok();
     let _ = rustls::crypto::ring::default_provider().install_default();
@@ -174,6 +175,9 @@ fn main() {
     migrate_legacy_crash_log(&paths.data, &paths.crash_log);
     log_panics(paths.crash_log.clone());
     log::info!("nikgobd {} starting", env!("CARGO_PKG_VERSION"));
+    if allocator_tuned {
+        log::debug!("allocator: mimalloc tuned for low-RSS headless operation");
+    }
     match &from {
         Some(p) => log::info!("config {}", p.display()),
         None => log::info!("no config file: the defaults"),
@@ -262,12 +266,25 @@ fn main() {
         };
         let input = console::run(&host.runtime);
         tokio::pin!(stop, input);
+        let trim_every = std::time::Duration::from_secs(600);
+        let mut mem_trim = tokio::time::interval_at(tokio::time::Instant::now() + trim_every, trim_every);
+        mem_trim.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut last_install_id = 0;
         loop {
             tokio::select! {
                 biased;
                 () = &mut stop => break None,
                 () = &mut input, if console => break None,
+                _ = mem_trim.tick() => {
+                    let lib = host.library.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        lib.release_memory();
+                        nikgob_runtime::release_thread_memory();
+                    })
+                    .await;
+                    nikgob_runtime::release_thread_memory();
+                    continue;
+                }
                 wake = wake_rx.changed() => if wake.is_err() { break None },
             }
             let request = {

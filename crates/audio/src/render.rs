@@ -24,7 +24,7 @@ use rtrb::{Consumer, Producer};
 
 use crate::eq::Eq;
 use crate::glide::Glide;
-use crate::shared::{CursorSnapshot, PlayClock, Shared, frames_to_ns, ns_to_frames, volume_curve};
+use crate::shared::{CursorSnapshot, PlayClock, Shared, frames_to_ns, ns_to_frames};
 use crate::types::Speed;
 
 /// Length of the de-click ramps around flushes.
@@ -176,11 +176,9 @@ pub(crate) struct Renderer {
 
     vol: f32,
     vol_k: f32,
-    /// The fade's level now (see [`Shared::fade_level`]), where it glides
-    /// to, by how much a frame, and the `fade_gen` seen last.
-    fade: f32,
-    fade_target: f32,
-    fade_step: f32,
+    /// The sleep fade's gain, gliding (see [`Shared::fade_level`]), and the
+    /// `fade_gen` seen last.
+    fade: Glide,
     fade_gen: u32,
     /// The duck's gain, gliding (see [`Shared::duck`]), and the
     /// `duck_gen` seen last.
@@ -259,9 +257,7 @@ impl Renderer {
             pending: None,
             vol,
             vol_k: 1.0,
-            fade: 1.0,
-            fade_target: 1.0,
-            fade_step: 1.0,
+            fade: Glide::new(),
             fade_gen: 0,
             duck: Glide::new(),
             duck_gen: 0,
@@ -675,17 +671,12 @@ impl Renderer {
 
         self.take_fade();
         self.take_duck();
-        if self.fade != self.fade_target || self.duck.moving() {
+        if self.fade.moving() || self.duck.moving() {
             // The fade and the duck glide frame by frame; the volume
             // follows them.
             let volume = self.sh.volume_gain();
             for frame in seg.chunks_exact_mut(ch) {
-                if self.fade < self.fade_target {
-                    self.fade = (self.fade + self.fade_step).min(self.fade_target);
-                } else if self.fade > self.fade_target {
-                    self.fade = (self.fade - self.fade_step).max(self.fade_target);
-                }
-                let target = volume * volume_curve(self.fade) * self.duck.advance();
+                let target = volume * self.fade.advance() * self.duck.advance();
                 self.vol += (target - self.vol) * self.vol_k;
                 for s in frame {
                     *s = soft_limit(*s * self.vol);
@@ -693,7 +684,7 @@ impl Renderer {
             }
             return;
         }
-        let target = self.sh.volume_gain() * volume_curve(self.fade) * self.duck.gain();
+        let target = self.sh.volume_gain() * self.fade.gain() * self.duck.gain();
         if (target - self.vol).abs() > 1e-6 {
             for frame in seg.chunks_exact_mut(ch) {
                 self.vol += (target - self.vol) * self.vol_k;
@@ -721,13 +712,8 @@ impl Renderer {
         }
         self.fade_gen = fade_gen;
         let level = f32::from_bits(self.sh.fade_level.load(Ordering::Relaxed));
-        self.fade_target = if level.is_finite() { level.clamp(0.0, 1.0) } else { 1.0 };
         let frames = ns_to_frames(self.sh.fade_over_ns.load(Ordering::Relaxed), self.rate.max(1));
-        if frames == 0 {
-            self.fade = self.fade_target;
-        } else {
-            self.fade_step = ((self.fade_target - self.fade).abs() / frames as f32).max(f32::MIN_POSITIVE);
-        }
+        self.fade.set_level(level, frames);
     }
 
     /// A new duck asked for ([`Shared::duck`]): the gain glides there
@@ -1962,5 +1948,18 @@ mod tests {
         assert!(!r.has_vocals);
         assert!((out[out.len() - 1] - 0.50).abs() < 1e-5);
         assert_eq!(sh.underruns.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn long_sleep_fade_does_not_stall_at_full_volume() {
+        // 60-minute fade at 48 kHz (172_800_000 frames > 2^25 f32 ULP threshold).
+        let mut g = Glide::new();
+        let total = 48_000u64 * 3600;
+        g.set_level(0.0, total);
+        assert!(g.moving());
+        for _ in 0..48_000 {
+            let _ = g.advance();
+        }
+        assert!(g.gain() < 0.9999, "1 s into 60 min fade must decrease gain, got {}", g.gain());
     }
 }

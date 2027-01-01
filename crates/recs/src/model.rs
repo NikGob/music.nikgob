@@ -91,8 +91,96 @@ mod stats;
 pub use replay::*;
 pub use stats::*;
 
+/// Feature index of `"liked"` in [`FEATURES`].
+pub const F_LIKED: usize = 2;
+
+impl Model {
+    /// Returns a copy of these next-start weights with domain-invariant signs
+    /// clamped so noisy hard-negative updates never invert core positive or
+    /// repulsion signals (`F_LIKED`, `F_AFF_LONG`, `F_SOUND`, `F_SAME_WORLD`,
+    /// `F_SAME_LANE`, `F_SESS_CO`, `F_COOC`, `F_GRAPH`, `F_PGRAPH`,
+    /// `F_SKIP_PUSH`, `F_INTERLUDE`).
+    pub fn clamped(&self) -> Self {
+        debug_assert_eq!(FEATURES[F_LIKED], "liked");
+        let mut out = *self;
+        for f in [
+            F_AFF_LONG,
+            F_LIKED,
+            F_SOUND,
+            F_SAME_WORLD,
+            F_SAME_LANE,
+            F_SESS_CO,
+            F_COOC,
+            F_GRAPH,
+            F_PGRAPH,
+        ] {
+            out.w[f] = out.w[f].max(0.0);
+        }
+        out.w[F_SKIP_PUSH] = out.w[F_SKIP_PUSH].max(HAND[F_SKIP_PUSH]);
+        out.w[F_INTERLUDE] = out.w[F_INTERLUDE].min(0.0);
+        out
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod tests;
+
+#[cfg(test)]
+mod clamp_tests {
+    use super::*;
+
+    #[test]
+    fn clamped_prevents_sign_inversion_on_core_features() {
+        let mut m = Model::default();
+        for f in [
+            F_AFF_LONG,
+            F_LIKED,
+            F_SOUND,
+            F_SAME_WORLD,
+            F_SAME_LANE,
+            F_SESS_CO,
+            F_COOC,
+            F_GRAPH,
+            F_PGRAPH,
+            F_SKIP_PUSH,
+        ] {
+            m.w[f] = -0.75;
+        }
+        m.w[F_INTERLUDE] = 0.6;
+        // Unclamped features keep their learned values.
+        m.w[F_NEXT_ALBUM] = 2.5;
+        m.w[F_IN_SESSION] = -1.5;
+
+        let c = m.clamped();
+        for f in [
+            F_AFF_LONG,
+            F_LIKED,
+            F_SOUND,
+            F_SAME_WORLD,
+            F_SAME_LANE,
+            F_SESS_CO,
+            F_COOC,
+            F_GRAPH,
+            F_PGRAPH,
+        ] {
+            assert_eq!(c.w[f], 0.0, "feature {} must clamp to >= 0", FEATURES[f]);
+        }
+        assert_eq!(c.w[F_SKIP_PUSH], HAND[F_SKIP_PUSH]);
+        assert_eq!(c.w[F_INTERLUDE], 0.0);
+        assert_eq!(c.w[F_NEXT_ALBUM], 2.5);
+        assert_eq!(c.w[F_IN_SESSION], -1.5);
+
+        // Positive learned weights above floor stay untouched.
+        let mut good = Model::default();
+        good.w[F_LIKED] = 1.25;
+        good.w[F_SKIP_PUSH] = 2.2;
+        good.w[F_INTERLUDE] = -0.8;
+        let cg = good.clamped();
+        assert_eq!(cg.w[F_LIKED], 1.25);
+        assert_eq!(cg.w[F_SKIP_PUSH], 2.2);
+        assert_eq!(cg.w[F_INTERLUDE], -0.8);
+    }
+}
 
 /// What [`UserModel::build`] reads besides the catalog and the taste's input.
 #[derive(Clone, Copy)]

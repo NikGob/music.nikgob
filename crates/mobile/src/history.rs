@@ -5,7 +5,7 @@
 
 use egui::{Id, Rect, Sense, Ui, UiBuilder, pos2, vec2};
 use jiff::{Timestamp, tz::TimeZone};
-use nikgob_core::i18n::mobile;
+use nikgob_core::i18n::{Locale, mobile_in};
 use nikgob_md3e::components::IconButton;
 use nikgob_md3e::{Icon, Theme, TypeRole};
 use nikgob_view::{Command, QueueOrigin, Route, TrackId, ViewState};
@@ -45,8 +45,8 @@ impl DayBucket {
         }
     }
 
-    fn label(self) -> &'static str {
-        let m = mobile();
+    fn label(self, loc: Locale) -> &'static str {
+        let m = mobile_in(loc);
         match self {
             Self::Today => m.history_today,
             Self::Yesterday => m.history_yesterday,
@@ -60,7 +60,8 @@ pub(crate) fn show(ui: &mut Ui, frame: PageFrame, state: &ViewState, out: &mut V
     let mut page = PageOut::default();
     let rect = frame.rect;
     let s = Theme::get(ui.ctx()).scheme;
-    let m = mobile();
+    let loc = state.prefs.resolved_locale();
+    let m = mobile_in(loc);
 
     let head = Rect::from_min_size(pos2(rect.left(), rect.top() + frame.top), vec2(rect.width(), parts::BAR_H));
     let back_r = Rect::from_min_size(pos2(head.left() + 4.0, head.center().y - 24.0), vec2(48.0, 48.0));
@@ -111,7 +112,7 @@ pub(crate) fn show(ui: &mut Ui, frame: PageFrame, state: &ViewState, out: &mut V
         let has_mesh_peer = rows::has_mesh_peer(state);
         let allow_web_prefetch = state.prefs.allow_bg_enrichment();
         for (bucket, start, end) in groups {
-            parts::section_head(ui, bucket.label());
+            parts::section_head(ui, bucket.label(loc));
             let slice = &entries[start..end];
             let area = rows::list(ui, ("phone-hist-sec", start), slice.len(), rows::ROW_H, |ui, i, r| {
                 let t = &slice[i].track;

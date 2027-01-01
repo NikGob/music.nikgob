@@ -42,6 +42,7 @@ struct ApprovalSheetState {
     opened_at: Option<f64>,
     last_shown: Option<PendingMcpApproval>,
     body_h: f32,
+    scroll_id: Option<Id>,
 }
 
 fn state_key() -> Id {
@@ -311,23 +312,32 @@ fn show_approval_at(ctx: &Context, state: &ViewState, now_ms: i64, out: &mut Vec
         max_sheet_h
     };
 
-    let res = BottomSheet::new(APPROVAL_SHEET_ID)
+    let mut sheet = BottomSheet::new(APPROVAL_SHEET_ID)
         .height(h)
         .max_width(520.0)
         .header_height(48.0)
         .padding(20.0, BOTTOM_PAD)
-        .show(ctx, &mut visible, |ui| {
+        .scrollable(false);
+    if !reset_scroll
+        && let Some(scroll_id) = mem.scroll_id
+    {
+        sheet = sheet.external_scroll(scroll_id);
+    }
+    let mut next_scroll_id = (!reset_scroll).then_some(mem.scroll_id).flatten();
+    let res = sheet.show(ctx, &mut visible, |ui| {
             drew = true;
             if !open {
                 ui.disable();
             }
             ui.spacing_mut().item_spacing.y = 0.0;
 
-            nikgob_md3e::vertical_scroll(
+            let allow_scroll_drag =
+                open && !nikgob_md3e::components::sheet::sheet_dragging(ui.ctx());
+            let scroll_out = nikgob_md3e::vertical_scroll(
                 ui,
                 ("phone-mcp-approval-scroll", &shown.id),
                 reset_scroll,
-                open,
+                allow_scroll_drag,
             )
             .auto_shrink([false, true])
             .min_scrolled_height(0.0)
@@ -349,6 +359,7 @@ fn show_approval_at(ctx: &Context, state: &ViewState, now_ms: i64, out: &mut Vec
                 );
                 show_approval_details(ui, &shown, queue_len, loc, now_ms);
             });
+            next_scroll_id = Some(scroll_out.id);
 
             ui.add_space(16.0);
             let mut approve_btn = Button::new(approve_label)
@@ -386,6 +397,7 @@ fn show_approval_at(ctx: &Context, state: &ViewState, now_ms: i64, out: &mut Vec
         });
 
     mem.body_h = measured;
+    mem.scroll_id = next_scroll_id;
 
     if let Some(approval) = live {
         if approve {
@@ -404,6 +416,7 @@ fn show_approval_at(ctx: &Context, state: &ViewState, now_ms: i64, out: &mut Vec
     } else if !drew && head.is_none() {
         mem.last_shown = None;
         mem.body_h = 0.0;
+        mem.scroll_id = None;
     }
 
     if mem.last_shown.is_some() || mem.active_id.is_some() {

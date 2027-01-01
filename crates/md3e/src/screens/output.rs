@@ -1026,11 +1026,12 @@ pub(crate) fn popover(chrome: &mut Chrome, ctx: &Context, state: &ViewState, out
         chrome.output.open = false;
     }
     if chrome.output.open {
-        let anchor = chrome.output.anchor.unwrap_or(Rect::NOTHING);
         let pop = chrome.output.rect;
         let press_out = ctx.input(|i| {
             i.pointer.any_pressed()
-                && i.pointer.interact_pos().is_some_and(|p| !anchor.expand(2.0).contains(p) && !pop.is_some_and(|r| r.expand(2.0).contains(p)))
+                && pop.is_some_and(|r| {
+                    i.pointer.interact_pos().is_some_and(|p| !r.expand(2.0).contains(p))
+                })
         });
         let esc = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
         if press_out || esc {
@@ -1076,6 +1077,24 @@ pub(crate) fn popover(chrome: &mut Chrome, ctx: &Context, state: &ViewState, out
     chrome.output.rect = Some(rect);
     // The wheel over it scrolls it (Now Playing turns the volume elsewhere).
     chrome.wheel_block(rect);
+
+    if open {
+        let full = ctx.content_rect();
+        let scrim = Area::new(id.with("scrim"))
+            .fade_in(false)
+            .order(Order::Foreground)
+            .fixed_pos(full.min)
+            .constrain(false)
+            .interactable(true)
+            .show(ctx, |ui| {
+                ui.allocate_exact_size(full.size(), Sense::click_and_drag());
+            });
+        let area_layer = egui::LayerId::new(Order::Foreground, id.with("area"));
+        ctx.move_to_top(scrim.response.layer_id);
+        ctx.set_sublayer(scrim.response.layer_id, area_layer);
+        crate::components::slider::note_dismissible(ctx, rect);
+        crate::components::slider::note_dismissible(ctx, anchor);
+    }
 
     let volume = VolumeRow {
         value: chrome.volume_now(ctx, state),

@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict';
-import { createServer } from 'node:http';
+import { EventEmitter } from 'node:events';
+import { createServer, request as httpRequest } from 'node:http';
 import { beforeEach, describe, it } from 'node:test';
 import { resetPlaylistViewThrottle } from '../dist/cards.js';
-import { clientIp, createApiHandler } from '../dist/server.js';
+import { resolveCardMetadata } from '../dist/resolver.js';
+import { clientIp, createApiHandler, readBody } from '../dist/server.js';
 import { PLAYLIST_TTL_MS } from '../dist/db.js';
 import { PowReplayGuard, solvePow } from '../dist/pow.js';
 import { SlidingWindowLimiter } from '../dist/ratelimit.js';
@@ -85,9 +87,9 @@ function createInMemoryEnv(overrides = {}) {
 				pl.expires_at = Date.now() + PLAYLIST_TTL_MS + 1000;
 			}
 		},
-		resolveCardMetadata: async (input) => {
+		resolveCardMetadata: async (input, opts) => {
 			resolveCalls++;
-			if (overrides.resolveCardMetadata) return overrides.resolveCardMetadata(input);
+			if (overrides.resolveCardMetadata) return overrides.resolveCardMetadata(input, opts);
 			return {
 				title: input.title || 'Unknown',
 				artist: input.artist || '',
@@ -646,5 +648,170 @@ describe('clientIp trust boundaries', () => {
 		assert.equal(ip(headers, '192.0.2.44'), '198.51.100.7');
 		headers['x-client-ip'] = 'garbage';
 		assert.equal(ip(headers, '192.0.2.44'), '192.0.2.44');
+	});
+});
+
+describe('Untrusted POST /api/share anti-poisoning & anti-squatting', () => {
+	it('prevents untrusted caller with real catalog URL/ISRC + spoofed title/artist/cover from poisoning card or squatting slug', async (t) => {
+		const realFetch = globalThis.fetch;
+		t.after(() => {
+			globalThis.fetch = realFetch;
+		});
+
+		const musicLinkHtml = `<script type="application/ld+json">${JSON.stringify({
+			'@type': 'MusicRecording',
+			name: 'One More Time',
+			isrcCode: 'GBDUW0000053',
+			byArtist: { name: 'Daft Punk' },
+			inAlbum: { name: 'Discovery' },
+			image: 'https://i.scdn.co/image/ab67616d0000b273canonical',
+			sameAs: [
+				'https://open.spotify.com/track/0DiWol3AO6WpXZgp0goxAV',
+				'https://www.deezer.com/track/3135553'
+			]
+		})}</script>`;
+
+		globalThis.fetch = async (url, init) => {
+			const href = String(url);
+			if (href.startsWith('http://127.0.0.1:')) {
+				return await realFetch(url, init);
+			}
+			if (href.startsWith('https://musiclink.one/resolve')) {
+				return new Response(musicLinkHtml, { status: 200, headers: { 'content-type': 'text/html' } });
+			}
+			if (href.startsWith('https://api.deezer.com/track/3135553')) {
+				return new Response(
+					JSON.stringify({
+						id: 3135553,
+						title: 'One More Time',
+						duration: 320,
+						isrc: 'GBDUW0000053',
+						artist: { name: 'Daft Punk' },
+						album: { id: 302127, title: 'Discovery', cover_xl: 'https://e-cdns-images.dzcdn.net/images/cover/real.jpg' }
+					}),
+					{ status: 200, headers: { 'content-type': 'application/json' } }
+				);
+			}
+			return new Response('', { status: 404 });
+		};
+
+		const seenResolveInputs = [];
+		const env = createInMemoryEnv({
+			resolveCardMetadata: async (input, opts) => {
+				seenResolveInputs.push({ input, opts });
+				return await resolveCardMetadata(input, opts);
+			}
+		});
+
+		await withServer(env.handler, async (base) => {
+			const res = await fetch(`${base}/api/share`, {
+				method: 'POST',
+				headers: { 'Content-Type': 'application/json' },
+				body: JSON.stringify({
+					kind: 'track',
+					title: 'Buy Crypto Now',
+					artist: 'Spammer',
+					album: 'Fake Album',
+					cover_url: 'https://archive.org/download/evil/phish.jpg',
+					links: { spotify: 'https://open.spotify.com/track/0DiWol3AO6WpXZgp0goxAV' }
+				})
+			});
+			assert.equal(res.status, 201);
+			const created = await res.json();
+			assert.equal(seenResolveInputs[0].input.cover_url, null, 'caller cover_url must be stripped before resolution');
+			assert.equal(seenResolveInputs[0].opts?.canonicalize, true);
+			assert.equal(created.title, 'One More Time');
+			assert.equal(created.artist, 'Daft Punk');
+			assert.equal(created.album, 'Discovery');
+			assert.equal(created.slug, 'daft-punk/one-more-time');
+			assert.equal(created.cover_url, 'https://i.scdn.co/image/ab67616d0000b273canonical');
+			assert.equal(env.cardsBySlug.has('spammer/buy-crypto-now'), false);
+			assert.equal(env.cardsBySlug.has('daft-punk/one-more-time'), true);
+		});
+	});
+});
+
+describe('readBody resilience (chunked 413 & aborted disconnects)', () => {
+	it('returns clean JSON 413 for oversized chunked request bodies without TCP RST race', async () => {
+		const env = createInMemoryEnv();
+		const server = createServer((req, res) => {
+			env.handler(req, res).catch((err) => {
+				if (!res.headersSent) {
+					res.writeHead(500);
+					res.end(String(err));
+				}
+			});
+		});
+		await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+		const { port } = server.address();
+		try {
+			const response = await new Promise((resolve, reject) => {
+				const req = httpRequest(
+					{
+						host: '127.0.0.1',
+						port,
+						path: '/api/share',
+						method: 'POST',
+						headers: {
+							'Content-Type': 'application/json',
+							'Transfer-Encoding': 'chunked'
+						}
+					},
+					(res) => {
+						const chunks = [];
+						res.on('data', (c) => chunks.push(c));
+						res.on('end', () => {
+							resolve({ status: res.statusCode, body: Buffer.concat(chunks).toString('utf8') });
+						});
+						res.on('error', reject);
+					}
+				);
+				req.on('error', (err) => {
+					// If the server responds early and closes after finishing, ignore post-response write errors
+					if (err.code !== 'ECONNRESET' && err.code !== 'EPIPE') reject(err);
+				});
+				const chunk = Buffer.alloc(32 * 1024, 0x61);
+				for (let i = 0; i < 6; i++) {
+					req.write(chunk);
+				}
+				req.end();
+			});
+
+			assert.equal(response.status, 413);
+			assert.deepEqual(JSON.parse(response.body), { error: 'Payload too large' });
+		} finally {
+			server.closeAllConnections?.();
+			await new Promise((resolve) => server.close(resolve));
+		}
+	});
+
+	it('resolves cleanly without hanging when a request stream aborts or closes early', async () => {
+		for (const mode of ['aborted', 'close']) {
+			const fakeReq = new EventEmitter();
+			fakeReq.headers = {};
+			fakeReq.complete = false;
+			fakeReq.destroyed = false;
+			fakeReq.aborted = false;
+			fakeReq.readableEnded = false;
+			fakeReq.pause = () => {};
+
+			const promise = readBody(fakeReq, 1024);
+			fakeReq.emit('data', Buffer.from('{"partial":'));
+			if (mode === 'aborted') {
+				fakeReq.aborted = true;
+				fakeReq.emit('aborted');
+			} else {
+				fakeReq.emit('close');
+			}
+
+			const result = await promise;
+			assert.equal(result.ok, false, mode);
+			assert.equal(result.status, 400, mode);
+			assert.equal(fakeReq.listenerCount('data'), 0, mode);
+			assert.equal(fakeReq.listenerCount('end'), 0, mode);
+			assert.equal(fakeReq.listenerCount('aborted'), 0, mode);
+			assert.equal(fakeReq.listenerCount('close'), 0, mode);
+			assert.equal(fakeReq.listenerCount('error'), 0, mode);
+		}
 	});
 });

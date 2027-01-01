@@ -3,13 +3,16 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { runInNewContext } from 'node:vm';
 import { setImmediate } from 'node:timers/promises';
+import api from '../js/api.js';
 
 const source = readFileSync(new URL('../js/app.js', import.meta.url), 'utf8');
 
-async function app(remote = false) {
+async function app(remote = false, { hosts = [{ host: 'https://pc' }], connectPool } = {}) {
   const handlers = {}, calls = [];
+  let player, saved;
   const track = { id: 'song', title: 'Song', local: !remote };
   const client = {
+    base: hosts[0].host,
     rights: ['queue'], cover: () => '',
     browse: async () => ({ items: [track] }),
     lyrics: async () => ({ plain: 'line' }),
@@ -17,6 +20,11 @@ async function app(remote = false) {
     playEntry: async entry => calls.push(entry)
   };
   class Player {
+    constructor(client, remote, change, error, makeAudio, onFailover) {
+      player = this;
+      this.api = client;
+      this.onFailover = onFailover;
+    }
     tracks = [track];
     index = 0;
     follow() {}
@@ -39,21 +47,63 @@ async function app(remote = false) {
       return node;
     }
   };
-  const active = { host: 'pc' };
-  const linked = { client, active, localDaemon: remote };
+  const linked = { client, active: hosts[0], hosts, localDaemon: remote };
   runInNewContext(source, {
     document, window: { addEventListener() {} }, innerWidth: 1920, innerHeight: 1080,
     setInterval() {}, setTimeout() {}, clearTimeout() {}, AbortController, fetch() {},
     translate: key => key, TVPlayer: { Player },
     localStorage: {
-      getItem: () => JSON.stringify({ pool: { token: 'test', hosts: [active] } }), setItem() {}
+      getItem: () => JSON.stringify({ pool: { token: 'test', hosts } }),
+      setItem(key, value) { saved = JSON.parse(value); }
     },
-    TVApi: { connectLocalDaemon: async () => linked }
+    TVApi: { connectLocalDaemon: async () => linked, connectPool, mergeHostList: api.mergeHostList }
   });
   await setImmediate();
   const click = cmd => handlers.click({ target: { closest: () => ({ dataset: { do: cmd } }) } });
-  return { click, handlers, calls, drawer, client, track };
+  return { click, handlers, calls, drawer, client, track, player, savedPool: () => saved.pool };
 }
+
+test('stream failover skips failed hosts and only stores a current selection', async () => {
+  const hosts = ['https://one', 'https://two', 'https://three'].map(host => ({ host }));
+  const probes = [];
+  const connectPool = async candidates => {
+    probes.push(Array.from(candidates, h => h.host));
+    const active = candidates[0];
+    return { client: { base: active.host }, active, hosts: candidates };
+  };
+  const { player, client, savedPool } = await app(false, { hosts, connectPool });
+  const failed = new Set([hosts[0].host, hosts[1].host]);
+  let current = true;
+  const pending = player.onFailover(failed, () => current);
+  current = false;
+  assert.equal(await pending, false);
+  assert.equal(player.api, client);
+  assert.equal(savedPool().active, hosts[0].host);
+
+  assert.equal(await player.onFailover(failed, () => true), true);
+  assert.deepEqual(probes, [[hosts[2].host], [hosts[2].host]]);
+  assert.equal(player.api.base, hosts[2].host);
+  assert.equal(savedPool().active, hosts[2].host);
+  assert.equal(savedPool().hosts.length, hosts.length);
+});
+
+test('loadingError cancels stale host failover after navigating away', async () => {
+  const hosts = ['https://one', 'https://two'].map(host => ({ host }));
+  let finishProbe;
+  const connectPool = candidates => new Promise(resolve => {
+    finishProbe = () => resolve({ client: { base: candidates[0].host, browse: async () => ({ items: [] }) }, active: candidates[0], hosts: candidates });
+  });
+  const { click, client, player, savedPool } = await app(false, { hosts, connectPool });
+  client.browse = async () => { throw { code: 'network' }; };
+  click('kind-track');
+  await setImmediate();
+  assert.equal(typeof finishProbe, 'function');
+  click('library');
+  finishProbe();
+  await setImmediate();
+  assert.equal(player.api, client);
+  assert.equal(savedPool().active, hosts[0].host);
+});
 
 function stale(click, key) {
   for (const suffix of ['-1', '', '0-1', '0.5', '1']) click(key + '-' + suffix);

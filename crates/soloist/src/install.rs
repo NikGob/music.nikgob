@@ -380,7 +380,7 @@ fn unpack(bytes: &[u8], zipped: bool, dest: &Path) -> Result<(), InstallError> {
     let mut seen: Vec<&'static str> = Vec::new();
     let mut total = 0u64;
     let mut save = |name: &'static str, size: u64, reader: &mut dyn Read| -> Result<(), InstallError> {
-        total += size;
+        total = total.saturating_add(size);
         if total > UNPACKED_LIMIT || seen.contains(&name) {
             return Err(InstallError::Archive(SoloistArchiveFault::SizeOrRepeat));
         }
@@ -389,7 +389,7 @@ fn unpack(bytes: &[u8], zipped: bool, dest: &Path) -> Result<(), InstallError> {
             .write(true)
             .create_new(true)
             .open(dest.join(name))?;
-        let written = std::io::copy(&mut reader.take(size + 1), &mut file)?;
+        let written = std::io::copy(&mut reader.take(size.saturating_add(1)), &mut file)?;
         if written != size {
             return Err(InstallError::Archive(SoloistArchiveFault::Truncated));
         }

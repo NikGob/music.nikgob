@@ -75,29 +75,32 @@
     return list;
   }
 
-  async function failoverHost() {
-    if (!prefs.pool || !prefs.pool.token || !Array.isArray(prefs.pool.hosts) || prefs.pool.hosts.length < 2) return false;
-    if (failingOver) return failingOver;
-    failingOver = (async () => {
-      const currentBase = api ? api.base : '';
-      const others = prefs.pool.hosts.filter(h => h.host !== currentBase);
-      if (!others.length) return false;
-      try {
-        const res = await TVApi.connectPool(others, prefs.pool.token, fetch, undefined, 3000);
-        api = res.client;
-        if (player) player.api = api;
-        prefs.pool.hosts = res.hosts;
-        prefs.pool.active = res.active.host;
-        save();
-        toast(t('switchedTo') + ' ' + hostDisplayLabel(res.active));
-        return true;
-      } catch (_) {
-        return false;
-      } finally {
-        failingOver = null;
-      }
-    })();
-    return failingOver;
+  async function failoverHost(failedHosts = new Set(), current = () => true) {
+    const pool = prefs.pool, from = api;
+    if (!from || !pool || !pool.token || !Array.isArray(pool.hosts)) return false;
+    const others = pool.hosts.filter(h => h.host !== from.base && !failedHosts.has(h.host));
+    if (!others.length) return false;
+    // Share the connection probe, but check each caller before switching or saving a host.
+    if (!failingOver || failingOver.from !== from) {
+      failingOver = { from, request: TVApi.connectPool(others, pool.token, fetch, undefined, 3000) };
+    }
+    const attempt = failingOver;
+    try {
+      const res = await attempt.request;
+      if (!current() || prefs.pool !== pool || failedHosts.has(res.client.base)) return false;
+      if (api !== from) return api === res.client;
+      api = res.client;
+      if (player) player.api = api;
+      pool.hosts = TVApi.mergeHostList(res.hosts, pool.hosts);
+      pool.active = res.active.host;
+      save();
+      toast(t('switchedTo') + ' ' + hostDisplayLabel(res.active));
+      return true;
+    } catch (_) {
+      return false;
+    } finally {
+      if (failingOver === attempt) failingOver = null;
+    }
   }
   const t = key => translate(key, lang);
   const name = item => item.title || item.name;
@@ -268,10 +271,9 @@
 
   function refreshPairLabels(initial = false) {
     if (!initial) chrome();
-    const ru = lang === 'ru';
-    $('#pairTitle').textContent = ru ? 'Подключение телевизора' : 'Connect your TV';
-    $('#pairScan').textContent = ru ? t('pairScan') : 'Point your phone camera';
-    $('#pairConfirm').textContent = ru ? 'Подтвердите вход' : 'Confirm sign-in';
+    $('#pairTitle').textContent = t('pairTitle');
+    $('#pairScan').textContent = t('pairScan');
+    $('#pairConfirm').textContent = t('pairConfirm');
     $('[data-do=pairRefresh] span').textContent = t('pairNewCode');
     $('[data-do=pairManual] span').textContent = t('pairManual');
     if (pairState && pairState.connecting) $('#pairStatusText').textContent = t('pairConnecting');
@@ -507,7 +509,7 @@
   function loadingError(e) {
     if ((e.code === 'network' || e.code === 'timeout') && prefs.pool && prefs.pool.hosts && prefs.pool.hosts.length > 1) {
       const id = revision;
-      failoverHost().then(switched => {
+      failoverHost(new Set(), () => id === revision).then(switched => {
         if (switched && id === revision) render();
       });
     }

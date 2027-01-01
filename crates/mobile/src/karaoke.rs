@@ -2,7 +2,7 @@ use egui::{
     Color32, Context, Id, Key, LayerId, Modifiers, Order, Pos2, Rect, Sense, Stroke, Ui,
     UiBuilder, pos2, vec2,
 };
-use nikgob_core::i18n::{KaraokeStrings, Locale, karaoke_in};
+use nikgob_core::i18n::{KaraokeStrings, Locale, common_in, karaoke_in};
 use nikgob_md3e::components::paint::{self, Radii};
 use nikgob_md3e::components::{Switch, anim, wavy_progress, wavy_progress_indeterminate};
 use nikgob_md3e::screens::karaoke_ui;
@@ -263,6 +263,10 @@ pub struct KaraokeSheet {
     drag: Option<SheetDrag>,
     scroll_y: f32,
     slider_rect: Option<Rect>,
+    /// Brief grace deadline after `open_karaoke` dispatches `Command::KaraokeToggle`
+    /// so the sheet shows a preparing indicator instead of flashing the offline
+    /// card for 1–2 frames while the runtime processes activation.
+    activating_until: Option<f64>,
 }
 
 impl Default for KaraokeSheet {
@@ -273,20 +277,28 @@ impl Default for KaraokeSheet {
             drag: None,
             scroll_y: 0.0,
             slider_rect: None,
+            activating_until: None,
         }
     }
 }
 
 impl KaraokeSheet {
+    #[cfg(test)]
     pub fn open(&mut self) {
+        self.open_activating(false);
+    }
+
+    pub fn open_activating(&mut self, activating: bool) {
         self.open = true;
         self.drag = None;
         self.scroll_y = 0.0;
+        self.activating_until = activating.then_some(f64::NAN);
     }
 
     pub fn close(&mut self) {
         self.open = false;
         self.drag = None;
+        self.activating_until = None;
     }
 
     pub fn is_open(&self) -> bool {
@@ -334,14 +346,39 @@ impl KaraokeSheet {
         let loc = state.prefs.resolved_locale();
         let kstr = karaoke_in(loc);
         let active = state.karaoke.active;
-        let is_offline = matches!(state.karaoke.phase, KaraokePhase::NeedsPeer)
-            || (!active && state.karaoke.cache_entries == 0 && state.karaoke.peer_name.is_none());
-        let is_preparing = !is_offline && matches!(
-            state.karaoke.phase,
-            KaraokePhase::Separating { .. }
-                | KaraokePhase::DownloadingModel { .. }
-                | KaraokePhase::WaitingBuffer
-        );
+        let pending_activation =
+            if active || !matches!(state.karaoke.phase, KaraokePhase::Idle) {
+                self.activating_until = None;
+                false
+            } else if let Some(until) = self.activating_until {
+                let deadline = if until.is_nan() {
+                    let d = now + 0.4;
+                    self.activating_until = Some(d);
+                    d
+                } else {
+                    until
+                };
+                if now < deadline {
+                    ctx.request_repaint_after(std::time::Duration::from_millis(50));
+                    true
+                } else {
+                    self.activating_until = None;
+                    false
+                }
+            } else {
+                false
+            };
+        let is_offline = !pending_activation
+            && (matches!(state.karaoke.phase, KaraokePhase::NeedsPeer)
+                || (!active && state.karaoke.cache_entries == 0 && state.karaoke.peer_name.is_none()));
+        let is_preparing = !is_offline
+            && (pending_activation
+                || matches!(
+                    state.karaoke.phase,
+                    KaraokePhase::Separating { .. }
+                        | KaraokePhase::DownloadingModel { .. }
+                        | KaraokePhase::WaitingBuffer
+                ));
         let is_error = !is_offline && matches!(
             state.karaoke.phase,
             KaraokePhase::Error(_) | KaraokePhase::Unavailable
@@ -622,11 +659,16 @@ impl KaraokeSheet {
                         } else if is_preparing {
                             surface_card(ui, w, s.surface_container, |ui| {
                                 ui.add_space(6.0);
-                                wrapped_text(ui, &status_text(state), TypeRole::BodyLarge.emphasized(), s.on_surface);
+                                let status = if pending_activation {
+                                    kstr.status_waiting_buffer.to_owned()
+                                } else {
+                                    status_text(state)
+                                };
+                                wrapped_text(ui, &status, TypeRole::BodyLarge.emphasized(), s.on_surface);
                                 ui.add_space(14.0);
                                 let bar_w = ui.available_width();
                                 match state.karaoke.phase {
-                                    KaraokePhase::WaitingBuffer => {
+                                    KaraokePhase::WaitingBuffer | KaraokePhase::Idle => {
                                         let _ = wavy_progress_indeterminate(ui, bar_w);
                                     }
                                     _ => {
@@ -835,7 +877,7 @@ impl KaraokeSheet {
                         if is_offline || is_error {
                             ui.add_space(16.0);
                             let (row, _) = ui.allocate_exact_size(vec2(w, 48.0), Sense::hover());
-                            let split = (w - 8.0) * if is_offline { 0.43 } else { 0.5 };
+                            let split = (w - 8.0) * if is_offline { 0.43 } else { 0.38 };
                             let retry = Rect::from_min_size(row.min, vec2(split, row.height()));
                             let other = Rect::from_min_max(pos2(retry.right() + 8.0, row.top()), row.max);
                             if action_button(ui, retry, kstr.retry, s.primary, s.on_primary, sheet.with("retry"), suppress_clicks) {
@@ -849,27 +891,18 @@ impl KaraokeSheet {
                                     action = KaraokeSheetAction::OpenMesh;
                                     close_now = true;
                                 }
-                            } else {
-                                let off = match loc {
-                                    Locale::Ru => "Выключить",
-                                    Locale::En => "Turn off",
-                                };
-                                if action_button(
-                                    ui, other, off, s.surface_container_high, s.on_surface, sheet.with("off"), suppress_clicks,
-                                ) {
-                                    out.push(Command::KaraokeOff);
-                                    close_now = true;
-                                }
+                            } else if action_button(
+                                ui, other, kstr.turn_off, s.surface_container_high, s.on_surface, sheet.with("off"), suppress_clicks,
+                            ) {
+                                out.push(Command::KaraokeOff);
+                                close_now = true;
                             }
                         }
 
                         if ready || (is_offline && active) || is_preparing {
                             ui.add_space(if is_preparing { 16.0 } else { 10.0 });
                             let (label, id) = if is_preparing {
-                                (match loc {
-                                    Locale::Ru => "Отмена",
-                                    Locale::En => "Cancel",
-                                }, "cancel")
+                                (common_in(loc).cancel, "cancel")
                             } else {
                                 (kstr.turn_off, "off")
                             };
@@ -1225,5 +1258,33 @@ mod tests {
             });
             assert!(out.contains(&Command::KaraokeRetryCurrent), "expected retry in {out:?} for {:?} at {pos:?}", st.karaoke.phase);
         }
+    }
+
+    #[test]
+    fn cold_open_activating_shows_preparing_instead_of_flashing_offline() {
+        let ctx = context();
+        let mut sheet = KaraokeSheet::default();
+        sheet.open_activating(true);
+        sheet.reveal.hold(1.0, 1.0);
+        let mut st = state(KaraokePhase::Idle);
+        st.karaoke.active = false;
+        st.karaoke.cache_entries = 0;
+        st.karaoke.peer_name = None;
+
+        // First frame right after open_karaoke() dispatched KaraokeToggle:
+        // must show preparing ("cancel" button), NOT the offline card ("mesh" / "retry").
+        frame(&ctx, Vec::new(), |ui| {
+            let _ = sheet.show(ui.ctx(), &st, 0.0, &mut Vec::new());
+        });
+        let id = Id::new("phone-karaoke-sheet");
+        assert!(ctx.read_response(id.with("cancel")).is_some(), "expected preparing state during cold-open grace");
+        assert!(ctx.read_response(id.with("mesh")).is_none(), "offline card must not flash during cold-open grace");
+
+        // Once the runtime reports NeedsPeer, grace clears immediately and shows offline card.
+        st.karaoke.phase = KaraokePhase::NeedsPeer;
+        frame(&ctx, Vec::new(), |ui| {
+            let _ = sheet.show(ui.ctx(), &st, 0.0, &mut Vec::new());
+        });
+        assert!(ctx.read_response(id.with("mesh")).is_some(), "expected offline card once runtime reports NeedsPeer");
     }
 }

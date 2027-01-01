@@ -8,9 +8,8 @@
 //! so a group or a part of it with nothing to show has no title either.
 //!
 //! The grid: the name (40 % of the row, 180–320, with its ⓘ) · the control,
-//! its left edge on one line in every row · for a slider the exact value in
-//! a small field at the row's right (a control: type a number and press
-//! Enter). Dependent rows stand 16 further in, faded while what they tune
+//! its left edge on one line in every row · for a slider the exact value
+//! beside its track. Dependent rows stand 16 further in, faded while what they tune
 //! is off (they still work). Text beside a control is only an error, a
 //! blocker or a value (a path, an account): no explanations, which live in
 //! the ⓘ cards.
@@ -289,9 +288,9 @@ fn row_full(
     id: Id,
     note: Option<Note<'_>>,
     control: impl FnOnce(&mut Ui),
-    value: Option<&mut dyn FnMut(&mut Ui)>,
+    min_control_w: Option<f32>,
 ) {
-    let _ = item(ui, id, |ui| row_body(ui, id, note, control, value));
+    let _ = item(ui, id, |ui| row_body(ui, id, note, control, min_control_w));
 }
 
 /// The row's name with its ⓘ right after the last word.
@@ -322,7 +321,8 @@ fn note_label(ui: &mut Ui, note: Note<'_>) {
 /// `horizontal_wrapped` rows.
 fn beta_mark(ui: &mut Ui) {
     let s = Theme::get(ui.ctx()).scheme;
-    let galley = ui.painter().layout_no_wrap(i18n::settings_tabs().beta.to_owned(), TypeRole::LabelSmall.font_id(), s.tertiary);
+    let beta = i18n::settings_tabs_in(current_locale(ui.ctx())).beta;
+    let galley = ui.painter().layout_no_wrap(beta.to_owned(), TypeRole::LabelSmall.font_id(), s.tertiary);
     let slot = vec2(galley.size().x + 12.0, TypeRole::BodyLarge.style().line_height);
     let (slot_rect, _) = ui.allocate_exact_size(slot, Sense::hover());
     let pill = egui::Rect::from_center_size(slot_rect.center(), vec2(slot.x, 16.0));
@@ -352,10 +352,10 @@ pub(crate) fn label_column(width: f32) -> f32 {
     (width * 0.4).clamp(180.0, 320.0) + settings_help::BTN + 4.0
 }
 
-/// The exact value's field at a slider row's right.
+/// Minimum width of a slider readout.
 pub(crate) const VALUE_W: f32 = 60.0;
-/// Between a control and the value's field.
-const VALUE_GAP: f32 = 12.0;
+const SLIDER_GAP: f32 = 8.0;
+const SLIDER_MIN: f32 = 160.0;
 
 /// The rows' column ends at `right` this frame (beside the stage: where the
 /// stage begins, less its gap). A row lays itself out within it even when
@@ -370,15 +370,15 @@ pub(crate) fn column_room(ui: &Ui) -> f32 {
     ui.available_width().min(right - ui.cursor().left()).max(0.0)
 }
 
-fn row_body(ui: &mut Ui, id: Id, note: Option<Note<'_>>, control: impl FnOnce(&mut Ui), value: Option<&mut dyn FnMut(&mut Ui)>) {
+fn row_body(ui: &mut Ui, id: Id, note: Option<Note<'_>>, control: impl FnOnce(&mut Ui), min_control_w: Option<f32>) {
     let indent = indent(ui.ctx());
     let full = column_room(ui);
     let label_w = label_column(full);
     // A control wider than the room beside the name goes under it, as in a
     // narrow page (three segments do not fit beside the name at 480 px).
-    let control_w: f32 = ui.ctx().data(|d| d.get_temp(control_width_key(id))).unwrap_or(0.0);
-    let value_w = if value.is_some() { VALUE_W + VALUE_GAP } else { 0.0 };
-    let needed = label_w + 16.0 + control_w + value_w;
+    // Sliders can shrink on resize. Use their minimum even on the first frame.
+    let control_w = min_control_w.unwrap_or_else(|| ui.ctx().data(|d| d.get_temp(control_width_key(id))).unwrap_or(0.0));
+    let needed = label_w + 16.0 + control_w;
     if crate::is_phone(ui.ctx()) || full < 420.0 || needed > full + 1.0 {
         ui.add_space(6.0);
         ui.horizontal(|ui| {
@@ -392,19 +392,10 @@ fn row_body(ui: &mut Ui, id: Id, note: Option<Note<'_>>, control: impl FnOnce(&m
             });
         });
         ui.add_space(4.0);
-        if let Some(v) = value {
-            ui.allocate_ui_with_layout(vec2(full, 44.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                ui.add_space(indent);
-                row_control(ui, id, false, control);
-                ui.add_space(VALUE_GAP);
-                v(ui);
-            });
-        } else {
-            ui.horizontal(|ui| {
-                ui.add_space(indent);
-                row_control(ui, id, false, control);
-            });
-        }
+        ui.horizontal(|ui| {
+            ui.add_space(indent);
+            row_control(ui, id, false, control);
+        });
         ui.add_space(6.0);
         return;
     }
@@ -436,9 +427,6 @@ fn row_body(ui: &mut Ui, id: Id, note: Option<Note<'_>>, control: impl FnOnce(&m
         ui.allocate_exact_size(vec2(col_w, row_h), Sense::hover());
         ui.add_space(16.0);
         row_control(ui, id, true, control);
-        if let Some(v) = value {
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| v(ui));
-        }
     });
 }
 
@@ -492,7 +480,7 @@ pub(crate) fn menu(ui: &mut Ui, id: Id, p: &mut Prefs) {
 /// the ⓘ card and the stage. The option under the pointer is painted
 /// selected the same frame it is entered, and restored the frame it is left.
 pub(crate) fn choice(ui: &mut Ui, id: Id, p: &mut Prefs) {
-    let labels: Vec<&str> = id.choices_in(p.resolved_locale()).iter().map(|c| c.label).collect();
+    let labels: Vec<&str> = id.choices_in(current_locale(ui.ctx())).iter().map(|c| c.label).collect();
     let saved = id.chosen(p);
     let shown = hovered_choice(ui, id).filter(|i| *i < labels.len()).unwrap_or(saved);
     let (pick, rects) = connected_shown(ui, egui::Id::new(("set-choice", id)), &labels, saved, &[], shown);
@@ -506,7 +494,7 @@ pub(crate) fn choice(ui: &mut Ui, id: Id, p: &mut Prefs) {
 /// A menu chip for a choice row with long labels. An open menu paints the
 /// item under the pointer as the current one.
 pub(crate) fn choice_menu(ui: &mut Ui, id: Id, p: &mut Prefs) {
-    let choices = id.choices_in(p.resolved_locale());
+    let choices = id.choices_in(current_locale(ui.ctx()));
     let cur = id.chosen(p);
     // The rects are last frame's: a row whose options changed since keeps
     // its saved one rather than reading past them.
@@ -717,6 +705,21 @@ impl Num {
         format!("{t}{suffix}")
     }
 
+    /// Keep the track still when the readout changes to a special endpoint label.
+    fn readout_width(self, ui: &Ui, loc: i18n::Locale) -> f32 {
+        let numeric = Self { zero: None, max_label: None, ..self };
+        let lo = numeric.fmt_in(loc, self.lo);
+        let hi = numeric.fmt_in(loc, self.hi);
+        let style = TypeRole::BodyMedium.style();
+        [self.zero, self.max_label, Some(lo.as_str()), Some(hi.as_str())]
+            .into_iter()
+            .flatten()
+            .map(|text| {
+                let g = crate::typography::layout_one_line(ui.painter(), text, style, egui::Color32::PLACEHOLDER, None);
+                g.size().x.ceil() + 4.0
+            })
+            .fold(VALUE_W, f32::max)
+    }
 }
 
 /// A slider row: a long slider on the controls' line, its value shown in
@@ -752,6 +755,9 @@ pub(crate) fn slider_on_release(ui: &mut Ui, id: Id, value: f32, num: Num) -> Op
 
 /// A slider row; `live`: its value while dragged too, else only once let go.
 fn slider_row(ui: &mut Ui, id: Id, note: Option<Note<'_>>, value: f32, num: Num, extra_w: f32, extra: impl FnOnce(&mut Ui), live: bool) -> Option<f32> {
+    let loc = current_locale(ui.ctx());
+    let value_w = num.readout_width(ui, loc);
+    let reserved = extra_w + value_w + SLIDER_GAP;
     let mut dragged = None;
     row_full(
         ui,
@@ -759,9 +765,8 @@ fn slider_row(ui: &mut Ui, id: Id, note: Option<Note<'_>>, value: f32, num: Num,
         note,
         |ui| {
             let s = Theme::get(ui.ctx()).scheme;
-            let loc = current_locale(ui.ctx());
-            ui.spacing_mut().item_spacing.x = 8.0;
-            let w = slider_width(ui, extra_w + VALUE_W + 8.0);
+            ui.spacing_mut().item_spacing.x = SLIDER_GAP;
+            let w = slider_width(ui, reserved);
             let o = Slider::new(("set-slider", id), num.frac(value))
                 .width(w)
                 .track(8.0)
@@ -771,12 +776,14 @@ fn slider_row(ui: &mut Ui, id: Id, note: Option<Note<'_>>, value: f32, num: Num,
             dragged = o.committed.or(o.dragging.filter(|_| live)).map(|v| num.at(v));
             let shown = num.fmt_in(loc, dragged.unwrap_or(value));
             ui.add_sized(
-                vec2(VALUE_W, 20.0),
-                egui::Label::new(TypeRole::BodyMedium.style().rich(shown, s.on_surface_variant)).selectable(false),
+                vec2(value_w, 20.0),
+                egui::Label::new(TypeRole::BodyMedium.style().rich(shown, s.on_surface_variant))
+                    .wrap_mode(egui::TextWrapMode::Extend)
+                    .selectable(false),
             );
             extra(ui);
         },
-        None,
+        Some(ui.spacing().item_spacing.x + SLIDER_MIN + reserved),
     );
     dragged
 }
@@ -784,7 +791,7 @@ fn slider_row(ui: &mut Ui, id: Id, note: Option<Note<'_>>, value: f32, num: Num,
 /// Every slider 320 wide (long enough to set a value exactly), narrower
 /// only where the row has no room (all the sliders of a column alike).
 fn slider_width(ui: &Ui, extra_w: f32) -> f32 {
-    (ui.available_width() - extra_w).clamp(160.0, SLIDER_W)
+    (ui.available_width() - extra_w).clamp(SLIDER_MIN, SLIDER_W)
 }
 
 const SLIDER_W: f32 = 320.0;
@@ -835,6 +842,9 @@ pub(crate) fn mb_auto_gb_in(loc: i18n::Locale, mb: u32) -> String {
 /// A speed-limit row: the value under the pointer while dragging, and the
 /// one let go of (or typed).
 pub(crate) fn speed(ui: &mut Ui, id: Id, kbps: u32, enabled: bool) -> (Option<u32>, Option<u32>) {
+    const SPEED_LABEL_W: f32 = 88.0;
+    let loc = current_locale(ui.ctx());
+    let reserved = SPEED_LABEL_W + SLIDER_GAP;
     let mut moved = (None, None);
     row_full(
         ui,
@@ -842,25 +852,26 @@ pub(crate) fn speed(ui: &mut Ui, id: Id, kbps: u32, enabled: bool) -> (Option<u3
         None,
         |ui| {
             let s = Theme::get(ui.ctx()).scheme;
-            ui.spacing_mut().item_spacing.x = 8.0;
+            ui.spacing_mut().item_spacing.x = SLIDER_GAP;
             ui.add_enabled_ui(enabled, |ui| {
-                const SPEED_LABEL_W: f32 = 88.0;
-                let w = (ui.available_width() - SPEED_LABEL_W - 8.0).clamp(160.0, SLIDER_W);
+                let w = slider_width(ui, reserved);
                 let o = Slider::new(("set-slider", id), speed_frac(kbps))
                     .width(w)
                     .track(8.0)
                     .smooth(true)
-                    .value_label(move |v| fmt_speed(speed_at(v)))
+                    .value_label(move |v| i18n::settings_tabs::fmt_speed_in(loc, speed_at(v)))
                     .show(ui);
                 moved = (o.dragging.map(speed_at), o.committed.map(speed_at));
-                let shown = fmt_speed(moved.0.or(moved.1).unwrap_or(kbps));
+                let shown = i18n::settings_tabs::fmt_speed_in(loc, moved.0.or(moved.1).unwrap_or(kbps));
                 ui.add_sized(
                     vec2(SPEED_LABEL_W, 20.0),
-                    egui::Label::new(TypeRole::BodyMedium.style().rich(shown, s.on_surface_variant)).selectable(false),
+                    egui::Label::new(TypeRole::BodyMedium.style().rich(shown, s.on_surface_variant))
+                        .wrap_mode(egui::TextWrapMode::Extend)
+                        .selectable(false),
                 );
             });
         },
-        None,
+        Some(ui.spacing().item_spacing.x + SLIDER_MIN + reserved),
     );
     moved
 }

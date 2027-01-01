@@ -132,10 +132,12 @@ impl Session {
         writer
             .write_packet(opus_tags_empty(), serial, PacketWriteEndInfo::EndPage, 0)
             .map_err(io)?;
+        let resampler = Resampler::try_new(spec.sample_rate, 48_000, channels)
+            .ok_or_else(|| ImportError::Unsupported(format!("unsupported sample rate {} Hz", spec.sample_rate)))?;
         Ok(Self {
             enc,
             channels,
-            resampler: Resampler::new(spec.sample_rate, 48_000, channels),
+            resampler,
             writer,
             serial,
             pending: Vec::new(),

@@ -191,9 +191,12 @@ impl Mel {
     /// repeating the frames when there are not enough.
     pub fn patch(frames: &[f32], start: usize) -> Vec<f32> {
         let total = frames.len() / MEL_BANDS;
+        if total == 0 {
+            return vec![0.0; PATCH * MEL_BANDS];
+        }
         let mut out = Vec::with_capacity(PATCH * MEL_BANDS);
         for i in 0..PATCH {
-            let f = if start + i < total { start + i } else { (start + i) % total.max(1) };
+            let f = if start + i < total { start + i } else { (start + i) % total };
             out.extend_from_slice(&frames[f * MEL_BANDS..(f + 1) * MEL_BANDS]);
         }
         out

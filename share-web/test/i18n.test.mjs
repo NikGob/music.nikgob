@@ -129,6 +129,18 @@ describe('client persistence', () => {
 });
 
 describe('MESSAGES dictionary parity', () => {
+	it('points both TV pairing hints to Mesh and names the code on copy failure', () => {
+		for (const [locale, path, failure] of [
+			['ru', 'music.nikgob → Mesh → Добавить устройство → Телевизор', 'Не удалось скопировать код'],
+			['en', 'music.nikgob → Mesh → Add device → TV', 'Could not copy code']
+		]) {
+			const messages = MESSAGES[locale];
+			assert.ok(messages.tvManualHintPrefix.includes(path));
+			assert.ok(messages.tvNoCodeHint.includes(path));
+			assert.equal(messages.tvCopyCodeFailed, failure);
+		}
+	});
+
 	it('has identical non-empty keys across ru and en', () => {
 		assert.deepEqual([...LOCALES], ['ru', 'en']);
 		const ruKeys = Object.keys(MESSAGES.ru).sort();

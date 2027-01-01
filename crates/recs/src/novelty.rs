@@ -54,6 +54,10 @@ pub const KEEP_AFTER: u32 = 2;
 pub const SEED_PRIOR: (f32, f32) = (3.0, 1.0);
 /// …and an event keeps this many of the songs that found it.
 pub const SEEDS_KEPT: usize = 3;
+/// Negative weight of a late skip (< 50% heard) in novelty feedback.
+pub const LATE_WEIGHT: f32 = 0.5;
+/// Half-life for exponential decay of novelty events (`appetite`, `sources`, `seed_trust`).
+pub const DECAY_HALF_MS: i64 = 30 * DAY_MS;
 /// Events kept.
 const LOG_CAP: usize = 2_000;
 
@@ -79,6 +83,8 @@ pub enum Heard {
     Complete,
     Early,
     Liked,
+    /// Skipped past the early window but before half of the track was heard.
+    Late,
 }
 
 /// One start of a new song that ended (or a like of one).
@@ -123,9 +129,12 @@ pub struct NewLog {
 
 /// A draw of `Beta(a, b)` (two gammas, Marsaglia and Tsang).
 pub fn beta(rng: &mut Rng, a: f32, b: f32) -> f32 {
-    let x = gamma(rng, f64::from(a.max(1e-3)));
-    let y = gamma(rng, f64::from(b.max(1e-3)));
-    if x + y <= 0.0 { 0.5 } else { (x / (x + y)) as f32 }
+    if !a.is_finite() || !b.is_finite() {
+        return 0.5;
+    }
+    let x = gamma(rng, f64::from(a.clamp(1e-3, 1e6)));
+    let y = gamma(rng, f64::from(b.clamp(1e-3, 1e6)));
+    if !x.is_finite() || !y.is_finite() || x + y <= 0.0 { 0.5 } else { (x / (x + y)) as f32 }
 }
 
 fn normal(rng: &mut Rng) -> f64 {
@@ -135,6 +144,7 @@ fn normal(rng: &mut Rng) -> f64 {
 }
 
 fn gamma(rng: &mut Rng, k: f64) -> f64 {
+    let k = if k.is_finite() { k.clamp(1e-3, 1e6) } else { 1.0 };
     if k < 1.0 {
         let u = rng.f64().max(1e-12);
         return gamma(rng, k + 1.0) * u.powf(1.0 / k);
@@ -179,47 +189,71 @@ impl NewLog {
         true
     }
 
+    fn latest_at(&self) -> UnixMs {
+        self.events.iter().map(|e| e.at).max().unwrap_or(0)
+    }
+
+    fn anchor_at(&self, now: UnixMs) -> UnixMs {
+        now.max(self.latest_at())
+    }
+
+    fn event_weight(at: UnixMs, anchor: UnixMs) -> f32 {
+        let age = anchor.saturating_sub(at);
+        if age <= 0 {
+            1.0
+        } else {
+            (-(age as f64) / DECAY_HALF_MS as f64).exp2() as f32
+        }
+    }
+
     /// The appetite `Beta(α, β)` of the profile keyed `profile` (`None`:
-    /// the whole taste), a background one's (`background`) from its own
-    /// prior.
-    pub fn appetite(&self, profile: Option<u32>, background: bool) -> (f32, f32) {
+    /// the whole taste) at `now`, a background one's (`background`) from its
+    /// own prior.
+    pub fn appetite(&self, profile: Option<u32>, background: bool, now: UnixMs) -> (f32, f32) {
         let mut ab = if background { BG_PRIOR } else { PRIOR };
+        let anchor = self.anchor_at(now);
         for e in self.events.iter().filter(|e| profile.is_none() || e.profile == profile) {
+            let w = Self::event_weight(e.at, anchor);
             match e.heard {
-                Heard::Complete => ab.0 += if e.background { BG_COMPLETE } else { 1.0 },
-                Heard::Liked => ab.0 += 1.0,
-                Heard::Early => ab.1 += 1.0,
+                Heard::Complete => ab.0 += w * if e.background { BG_COMPLETE } else { 1.0 },
+                Heard::Liked => ab.0 += w,
+                Heard::Early => ab.1 += w,
+                Heard::Late => ab.1 += LATE_WEIGHT * w,
             }
         }
         ab
     }
 
     /// The share of new music of a mix of the profile keyed `profile`
-    /// (`None`: the whole taste), drawn by Thompson from its appetite.
-    pub fn share(&self, profile: Option<u32>, background: bool, rng: &mut Rng) -> f32 {
-        let (a, b) = self.appetite(profile, background);
+    /// (`None`: the whole taste) at `now`, drawn by Thompson from its
+    /// appetite.
+    pub fn share(&self, profile: Option<u32>, background: bool, now: UnixMs, rng: &mut Rng) -> f32 {
+        let (a, b) = self.appetite(profile, background, now);
         beta(rng, a, b).clamp(MIN_SHARE, MAX_SHARE)
     }
 
-    /// `Beta(completes + 1, early skips + 1)` of each source.
-    pub fn sources(&self) -> BTreeMap<Source, (f32, f32)> {
+    /// `Beta(completes + 1, early skips + 1)` of each source at `now`.
+    pub fn sources(&self, now: UnixMs) -> BTreeMap<Source, (f32, f32)> {
         let mut out: BTreeMap<Source, (f32, f32)> = SOURCES.iter().map(|s| (*s, (1.0, 1.0))).collect();
+        let anchor = self.anchor_at(now);
         for e in &self.events {
             let Some(s) = e.source else { continue };
             let ab = out.entry(s).or_insert((1.0, 1.0));
+            let w = Self::event_weight(e.at, anchor);
             match e.heard {
-                Heard::Complete | Heard::Liked => ab.0 += 1.0,
-                Heard::Early => ab.1 += 1.0,
+                Heard::Complete | Heard::Liked => ab.0 += w,
+                Heard::Early => ab.1 += w,
+                Heard::Late => ab.1 += LATE_WEIGHT * w,
             }
         }
         out
     }
 
-    /// The share of a pass's requests of each source: one draw of each
-    /// source's Beta, normalised, at least a tenth each (no source is ever
-    /// left untried).
-    pub fn source_shares(&self, rng: &mut Rng) -> BTreeMap<Source, f32> {
-        let draws: Vec<(Source, f32)> = self.sources().into_iter().map(|(s, (a, b))| (s, beta(rng, a, b))).collect();
+    /// The share of a pass's requests of each source at `now`: one draw of
+    /// each source's Beta, normalised, at least a tenth each (no source is
+    /// ever left untried).
+    pub fn source_shares(&self, now: UnixMs, rng: &mut Rng) -> BTreeMap<Source, f32> {
+        let draws: Vec<(Source, f32)> = self.sources(now).into_iter().map(|(s, (a, b))| (s, beta(rng, a, b))).collect();
         let total: f32 = draws.iter().map(|d| d.1).sum::<f32>().max(1e-6);
         let floor = 0.1;
         let n = draws.len() as f32;
@@ -260,31 +294,37 @@ impl NewLog {
             && (self.completes(song) >= KEEP_AFTER || self.events.iter().any(|e| e.song == song && e.heard == Heard::Liked))
     }
 
-    /// How far the finds of the library's song `seed` are to be trusted:
-    /// the mean of `Beta(3 + heard out or liked, 1 + skipped early)` over the
-    /// new songs it found that were played ([`SEED_PRIOR`]): a song whose
-    /// finds keep flopping seeds less.
-    pub fn seed_trust(&self, seed: TrackId) -> f32 {
+    /// How far the finds of the library's song `seed` are to be trusted at
+    /// `now`: the mean of `Beta(3 + heard out or liked, 1 + skipped early)`
+    /// over the new songs it found that were played ([`SEED_PRIOR`]): a song
+    /// whose finds keep flopping seeds less.
+    pub fn seed_trust(&self, seed: TrackId, now: UnixMs) -> f32 {
         let (mut a, mut b) = SEED_PRIOR;
+        let anchor = self.anchor_at(now);
         for e in self.events.iter().filter(|e| e.seeds.contains(&seed)) {
+            let w = Self::event_weight(e.at, anchor);
             match e.heard {
-                Heard::Complete | Heard::Liked => a += 1.0,
-                Heard::Early => b += 1.0,
+                Heard::Complete | Heard::Liked => a += w,
+                Heard::Early => b += w,
+                Heard::Late => b += LATE_WEIGHT * w,
             }
         }
         a / (a + b)
     }
 
-    /// [`Self::seed_trust`] of every seed the log knows, relative to the
-    /// prior's (1: nothing known; below 1: finds that flopped).
-    pub fn seed_trusts(&self) -> std::collections::HashMap<TrackId, f32> {
+    /// [`Self::seed_trust`] of every seed the log knows at `now`, relative
+    /// to the prior's (1: nothing known; below 1: finds that flopped).
+    pub fn seed_trusts(&self, now: UnixMs) -> std::collections::HashMap<TrackId, f32> {
         let mut counts: std::collections::HashMap<TrackId, (f32, f32)> = std::collections::HashMap::new();
+        let anchor = self.anchor_at(now);
         for e in &self.events {
+            let w = Self::event_weight(e.at, anchor);
             for s in &e.seeds {
                 let c = counts.entry(*s).or_insert(SEED_PRIOR);
                 match e.heard {
-                    Heard::Complete | Heard::Liked => c.0 += 1.0,
-                    Heard::Early => c.1 += 1.0,
+                    Heard::Complete | Heard::Liked => c.0 += w,
+                    Heard::Early => c.1 += w,
+                    Heard::Late => c.1 += LATE_WEIGHT * w,
                 }
             }
         }
@@ -332,12 +372,12 @@ mod tests {
             log.push(NewEvent { seeds: vec![tid(3)], ..ev(&format!("c{k}"), "c", None, None, k, Heard::Early) });
         }
         let prior = SEED_PRIOR.0 / (SEED_PRIOR.0 + SEED_PRIOR.1);
-        assert_eq!(log.seed_trust(tid(9)), prior);
-        assert!(log.seed_trust(tid(2)) > prior);
-        assert!(log.seed_trust(tid(3)) < 0.5);
-        assert!((log.seed_trust(tid(1)) - 7.0 / 12.0).abs() < 1e-6);
-        let all = log.seed_trusts();
-        assert!((all[&tid(3)] - log.seed_trust(tid(3)) / prior).abs() < 1e-6);
+        assert_eq!(log.seed_trust(tid(9), 3), prior);
+        assert!(log.seed_trust(tid(2), 3) > prior);
+        assert!(log.seed_trust(tid(3), 3) < 0.5);
+        assert!((log.seed_trust(tid(1), 3) - 7.0 / 12.0).abs() < 1e-6);
+        let all = log.seed_trusts(3);
+        assert!((all[&tid(3)] - log.seed_trust(tid(3), 3) / prior).abs() < 1e-6);
         assert!(!all.contains_key(&tid(9)));
     }
 
@@ -354,7 +394,7 @@ mod tests {
         let mut rng = Rng::new(9);
         let mut wins = 0;
         for _ in 0..200 {
-            let s = log.source_shares(&mut rng);
+            let s = log.source_shares(0, &mut rng);
             assert!(s.values().all(|v| *v >= 0.1 - 1e-6));
             assert!((s.values().sum::<f32>() - 1.0).abs() < 1e-3);
             if s[&Source::YoutubeRadio] > s[&Source::Similar] {
@@ -381,20 +421,20 @@ mod tests {
         assert!(!log.upgrade(|_| Some(9)));
         assert_eq!(log.events.iter().filter(|e| e.profile == Some(1)).count(), 10);
         let mut rng = Rng::new(1);
-        let mean = |p: u32, bg: bool, rng: &mut Rng| (0..300).map(|_| log.share(Some(p), bg, rng)).sum::<f32>() / 300.0;
+        let mean = |p: u32, bg: bool, rng: &mut Rng| (0..300).map(|_| log.share(Some(p), bg, 0, rng)).sum::<f32>() / 300.0;
         let (a, b) = (mean(1, false, &mut rng), mean(2, false, &mut rng));
         assert!(a > b + 0.05, "{a} {b}");
         assert!(a <= MAX_SHARE + 1e-4 && b >= MIN_SHARE - 1e-4, "{a} {b}");
         let fresh = NewLog::default();
-        let start = (0..500).map(|_| fresh.share(Some(1), false, &mut rng)).sum::<f32>() / 500.0;
+        let start = (0..500).map(|_| fresh.share(Some(1), false, 0, &mut rng)).sum::<f32>() / 500.0;
         assert!((0.1..=0.15).contains(&start), "about 10–15 % at first: {start}");
-        let calm = (0..500).map(|_| fresh.share(Some(1), true, &mut rng)).sum::<f32>() / 500.0;
+        let calm = (0..500).map(|_| fresh.share(Some(1), true, 0, &mut rng)).sum::<f32>() / 500.0;
         assert!(calm < start, "a background profile takes less: {calm} {start}");
         let mut bg = NewLog::default();
         for k in 0..6 {
             bg.push(NewEvent { profile: Some(3), background: true, ..ev(&format!("c{k}"), "c", None, None, 0, Heard::Complete) });
         }
-        assert_eq!(bg.appetite(Some(3), true), (BG_PRIOR.0 + 3.0, BG_PRIOR.1), "heard out in the background: half");
+        assert_eq!(bg.appetite(Some(3), true, 0), (BG_PRIOR.0 + 3.0, BG_PRIOR.1), "heard out in the background: half");
 
         let mut log = NewLog::default();
         log.push(ev("s1", "artist", None, None, 0, Heard::Early));
@@ -419,5 +459,59 @@ mod tests {
         assert!(!log.keep_offer_due("song"));
         log.push(ev("liked", "b", None, None, 3, Heard::Liked));
         assert!(log.keep_offer_due("liked"));
+    }
+
+    #[test]
+    fn late_skips_weigh_half_and_events_decay_with_30_day_half_life() {
+        use crate::test_util::tid;
+        let mut log = NewLog::default();
+        // Old event at t=0 (30 days before latest -> weight 0.5) and recent late skip at t=30d (weight 0.5).
+        log.push(NewEvent {
+            profile: Some(1),
+            seeds: vec![tid(1)],
+            ..ev("old", "a", Some(Source::YoutubeRadio), None, 0, Heard::Complete)
+        });
+        log.push(NewEvent {
+            profile: Some(1),
+            seeds: vec![tid(1)],
+            ..ev("late", "a", Some(Source::YoutubeRadio), None, 30 * DAY_MS, Heard::Late)
+        });
+
+        let now = 30 * DAY_MS;
+        let (a, b) = log.appetite(Some(1), false, now);
+        assert!((a - (PRIOR.0 + 0.5)).abs() < 1e-5, "30-day old complete halves: {a}");
+        assert!((b - (PRIOR.1 + 0.5)).abs() < 1e-5, "recent late skip adds 0.5 negative: {b}");
+
+        // Clock behind latest event clamps to latest_at so weights stay <= 1.0.
+        assert_eq!(log.appetite(Some(1), false, 0), (a, b));
+
+        let sources = log.sources(now);
+        let (sa, sb) = sources[&Source::YoutubeRadio];
+        assert!((sa - 1.5).abs() < 1e-5, "{sa}");
+        assert!((sb - 1.5).abs() < 1e-5, "{sb}");
+
+        let trust = log.seed_trust(tid(1), now);
+        let expected_trust = (SEED_PRIOR.0 + 0.5) / (SEED_PRIOR.0 + 0.5 + SEED_PRIOR.1 + 0.5);
+        assert!((trust - expected_trust).abs() < 1e-5, "{trust} vs {expected_trust}");
+        let all = log.seed_trusts(now);
+        let prior = SEED_PRIOR.0 / (SEED_PRIOR.0 + SEED_PRIOR.1);
+        assert!((all[&tid(1)] - trust / prior).abs() < 1e-5);
+
+        // Idle period (another 30 days with no new events) decays feedback further toward priors.
+        let later = 60 * DAY_MS;
+        let (a_later, b_later) = log.appetite(Some(1), false, later);
+        assert!((a_later - (PRIOR.0 + 0.25)).abs() < 1e-5, "60-day old complete quarters: {a_later}");
+        assert!((b_later - (PRIOR.1 + 0.25)).abs() < 1e-5, "30-day old late skip halves to 0.25: {b_later}");
+        let sources_later = log.sources(later);
+        let (sa_later, sb_later) = sources_later[&Source::YoutubeRadio];
+        assert!((sa_later - 1.25).abs() < 1e-5, "{sa_later}");
+        assert!((sb_later - 1.25).abs() < 1e-5, "{sb_later}");
+        let trust_later = log.seed_trust(tid(1), later);
+        let expected_later = (SEED_PRIOR.0 + 0.25) / (SEED_PRIOR.0 + 0.25 + SEED_PRIOR.1 + 0.25);
+        assert!((trust_later - expected_later).abs() < 1e-5, "{trust_later} vs {expected_later}");
+        assert!((log.seed_trusts(later)[&tid(1)] - trust_later / prior).abs() < 1e-5);
+
+        // Late skips do not trigger early-skip artist bans.
+        assert_eq!(log.artist_penalty("a", 30 * DAY_MS + 1000), 0.0);
     }
 }

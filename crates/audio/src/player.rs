@@ -1148,9 +1148,6 @@ impl Control {
             Command::Play { item, gen_id, slot } => {
                 self.idle_pause_at = None;
                 self.cancel_scheduled_transport();
-                // Send to decoder BEFORE opening/waking the device so file
-                // open / promotion overlaps OS stream wakeup.
-                let _ = self.dec_tx.send(DecCmd::Play { item, gen_id, slot });
                 if self.is_paused {
                     self.set_paused(false);
                     self.pause_deadline = None;
@@ -1163,6 +1160,12 @@ impl Control {
                         self.emit_tracked(Event::Resumed);
                     }
                 }
+                // Clear `pause_req` BEFORE waking the higher-priority decoder
+                // (so it cannot process `Play`, see stale ring samples >=
+                // fill_target while `pause_req` is still true, and park in
+                // `rx.recv()` forever), and send BEFORE opening/waking the
+                // device so file open / promotion overlaps OS stream wakeup.
+                let _ = self.dec_tx.send(DecCmd::Play { item, gen_id, slot });
                 if self.open_device() {
                     self.wake_device();
                 }
@@ -2445,5 +2448,51 @@ mod tests {
                 "unexpected error/ended during progressive lifecycle: {ev:?}"
             );
         }
+    }
+
+    #[test]
+    fn play_while_paused_with_full_ring_starts_new_track() {
+        let dir = tempfile::tempdir().unwrap();
+        let track1 = dir.path().join("t1.wav");
+        let track2 = dir.path().join("t2.wav");
+        write_const_wav(&track1, 48_000, 48_000 * 4, 0.25);
+        write_const_wav(&track2, 48_000, 48_000 * 4, 0.70);
+
+        let (player, events, mut dev) = Player::offline(OfflineOptions::default()).unwrap();
+        player.play(PlayItem::file(1, &track1));
+        let initial = dev.render(4_800);
+        assert!(
+            (initial[initial.len() - 1] - 0.25).abs() < 2e-3,
+            "expected track 1 audio 0.25, got {}",
+            initial[initial.len() - 1]
+        );
+
+        // Pause and let the decoder fill the ring to `fill_target` and enter
+        // paused park in `rx.recv()`.
+        player.pause();
+        wait_until(Duration::from_secs(2), || player.is_paused());
+        let _ = dev.render(2_400);
+        std::thread::sleep(Duration::from_millis(25));
+
+        // Playing a new track while paused must clear `pause_req` before
+        // waking the decoder so it does not re-park on the stale full ring.
+        player.play(PlayItem::file(2, &track2));
+        wait_until(Duration::from_secs(2), || {
+            !player.is_paused() && !dev.is_device_paused()
+        });
+        let switched = dev.render(4_800);
+        assert!(
+            !switched.is_empty(),
+            "device stayed paused after Play while paused"
+        );
+        assert!(
+            (switched[switched.len() - 1] - 0.70).abs() < 2e-3,
+            "expected track 2 audio 0.70 after play-while-paused, got {}",
+            switched[switched.len() - 1]
+        );
+        let ev = recv_matching(&events, Duration::from_secs(2), |e| {
+            matches!(e, Event::TrackChanged { from: 1, to: 2, .. })
+        });
+        assert!(matches!(ev, Event::TrackChanged { from: 1, to: 2, .. }));
     }
 }

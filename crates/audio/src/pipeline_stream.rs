@@ -186,7 +186,7 @@ impl Item {
     pub(super) fn open(item: PlayItem, slot: Option<Arc<Slot>>) -> Result<Self, (u64, DecodeError)> {
         let id = item.id;
         let fx = item.fx;
-        let reuse_key = item.reuse_key();
+        let mut reuse_key = item.reuse_key();
         let mut hint = item.duration_hint;
         let mut gain_db = item.gain_db;
 
@@ -216,6 +216,7 @@ impl Item {
                         log::warn!(
                             "karaoke stems failed to open for item {id}, falling back to original audio: {e}"
                         );
+                        set_reuse_stems(&mut reuse_key, None);
                         let (src, gain_override, dur_override) =
                             open_single_source(item.source, slot.clone()).map_err(|e| (id, e))?;
                         gain_db = gain_override.unwrap_or(gain_db);

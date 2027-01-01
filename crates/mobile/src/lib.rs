@@ -337,6 +337,8 @@ impl MobileUi {
 
     /// Opens the Search destination and focuses the search bar.
     fn open_search(&mut self, now: f64) {
+        self.library.close_all_overlays();
+        self.settings.close_dialog();
         if self.nav.tab() != Tab::Search {
             self.prev_tab = self.nav.tab();
         }
@@ -345,10 +347,11 @@ impl MobileUi {
     }
 
     fn open_karaoke(&mut self, state: &ViewState, out: &mut Vec<Command>) {
-        if !state.karaoke.active && state.player.current.is_some() {
+        let activating = !state.karaoke.active && state.player.current.is_some();
+        if activating {
             out.push(Command::KaraokeToggle);
         }
-        self.karaoke.open();
+        self.karaoke.open_activating(activating);
     }
 
     /// Cancels any active touch gesture (e.g. when Android sends the activity
@@ -364,11 +367,34 @@ impl MobileUi {
         nikgob_md3e::components::sheet::cancel_sheet_drags(ctx);
     }
 
-    fn has_modal(&self) -> bool {
-        self.settings.has_dialog()
+    fn library_overlay_open(&self) -> bool {
+        self.nav.tab() == Tab::Library && self.nav.depth() == 0 && self.library.has_overlay()
+    }
+
+    fn settings_dialog_open(&self) -> bool {
+        self.nav.tab() == Tab::Settings && self.nav.depth() == 0 && self.settings.has_dialog()
+    }
+
+    /// Global overlays painted after `self.page`, which safely block page
+    /// scrolling and clicks without interfering with page-local bottom sheets.
+    fn global_overlay_open(&self, ctx: &Context) -> bool {
+        (self.queue.is_open() && !self.queue_external_drag)
+            || self.menu.is_open()
+            || self.output.is_open()
+            || self.sleep.is_open()
+            || self.lyrics_sheet.is_open()
+            || self.karaoke.is_open()
             || self.tv_pair.is_open()
             || self.mesh.has_overlay()
-            || self.library.has_overlay()
+            || self.shell.has_overlay(ctx)
+            || nikgob_md3e::screens::mcp_pair_dialog::is_open(ctx)
+    }
+
+    fn has_modal(&self) -> bool {
+        self.settings_dialog_open()
+            || self.tv_pair.is_open()
+            || self.mesh.has_overlay()
+            || self.library_overlay_open()
             || self.lyrics_sheet.is_open()
             || self.karaoke.is_open()
             || self.sleep.is_open()
@@ -444,14 +470,14 @@ impl MobileUi {
         {
             return true;
         }
-        if self.settings.has_dialog() {
+        if self.settings_dialog_open() {
             self.settings.close_dialog();
             true
         } else if self.tv_pair.is_open() {
             self.tv_pair.back(state, out)
         } else if self.mesh.close_overlay(state, out) {
             true
-        } else if self.library.has_overlay() {
+        } else if self.library_overlay_open() {
             self.library.close_overlay();
             true
         } else if self.lyrics_sheet.is_open() {
@@ -1026,17 +1052,19 @@ impl MobileUi {
             let can_back = self.nav.depth() > 0
                 || (self.nav.tab() == Tab::Settings && self.settings.is_subpage())
                 || (!search_in_bar && self.nav.tab() == Tab::Search);
+            let overlay_open_pre = self.overlay_visible(&ctx) || splash_blocking;
             let pointer_in_mini_pre = has_track
                 && !keyboard
                 && k < 0.25
+                && !overlay_open_pre
                 && ctx.input(|i| {
-                    i.pointer
-                        .press_origin()
-                        .or(i.pointer.interact_pos())
-                        .is_some_and(|p| mini.contains(p))
+                    (i.pointer.primary_down() || i.pointer.primary_pressed())
+                        && i.pointer
+                            .press_origin()
+                            .or(i.pointer.interact_pos())
+                            .is_some_and(|p| mini.contains(p))
                 });
             let mini_blocking_pre = self.player.mini_drag_active() || pointer_in_mini_pre;
-            let overlay_open_pre = self.overlay_visible(&ctx) || splash_blocking;
             let edge = gesture::edge_back(
                 &ctx,
                 content,
@@ -1068,30 +1096,38 @@ impl MobileUi {
                 Rect::from_min_size(pos2(full.left(), bar_top), vec2(full.width(), bar_h));
             nikgob_md3e::clear_occluded_rects(&ctx);
             if !keyboard && k < 0.25 {
-                if has_track {
-                    nikgob_md3e::add_occluded_rect(&ctx, mini);
-                }
-                nikgob_md3e::add_occluded_rect(&ctx, bar_rect);
                 handoff_rect =
                     handoff.rect(handoff_left, handoff_right, handoff_floor(bar_top, mini));
-                if let Some(r) = handoff_rect {
-                    nikgob_md3e::add_occluded_rect(&ctx, r);
+                if !overlay_open_pre {
+                    if has_track {
+                        nikgob_md3e::add_occluded_rect(&ctx, mini);
+                    }
+                    nikgob_md3e::add_occluded_rect(&ctx, bar_rect);
+                    if let Some(r) = handoff_rect {
+                        nikgob_md3e::add_occluded_rect(&ctx, r);
+                    }
                 }
             }
             let pointer_in_mini = has_track
                 && !keyboard
                 && k < 0.25
+                && !overlay_open_pre
                 && ctx.input(|i| {
-                    i.pointer
-                        .press_origin()
-                        .or(i.pointer.interact_pos())
-                        .is_some_and(|p| mini.contains(p))
+                    (i.pointer.primary_down() || i.pointer.primary_pressed())
+                        && i.pointer
+                            .press_origin()
+                            .or(i.pointer.interact_pos())
+                            .is_some_and(|p| mini.contains(p))
                 });
             let mini_blocking = self.player.mini_drag_active() || pointer_in_mini;
             if mini_blocking {
                 nikgob_md3e::set_control_drag(&ctx);
             }
-            let page_blocking = player_blocking || mini_blocking || splash_blocking || toast_press;
+            let page_blocking = player_blocking
+                || mini_blocking
+                || self.global_overlay_open(&ctx)
+                || splash_blocking
+                || toast_press;
             let reset = std::mem::take(&mut self.reset_scroll);
             let (dx, alpha) = self.transition(&ctx, now, content.width());
             let page_rect = content.translate(vec2(dx + edge.offset, 0.0));
@@ -1200,7 +1236,9 @@ impl MobileUi {
                 self.queue.external_drag_end(dy, vy);
             }
             None => {
-                self.queue_external_drag = false;
+                if std::mem::take(&mut self.queue_external_drag) {
+                    self.queue.cancel_drag(&ctx);
+                }
             }
         }
         let here = state.player.context_page.clone().unwrap_or(Route::Home);
@@ -1408,6 +1446,8 @@ impl MobileUi {
 
     /// Opens `route` where it belongs and asks for what it shows.
     fn go(&mut self, route: Route, now: f64, out: &mut Vec<Command>) {
+        self.library.close_all_overlays();
+        self.settings.close_dialog();
         if let Route::Downloads(tab) = route {
             self.downloads.set_tab(tab);
         }
@@ -1425,6 +1465,8 @@ impl MobileUi {
 
     /// A tap on a destination of the bar.
     fn select(&mut self, tab: Tab, now: f64, out: &mut Vec<Command>) {
+        self.library.close_all_overlays();
+        self.settings.close_dialog();
         if tab != Tab::Search {
             self.prev_tab = tab;
         }
@@ -1628,6 +1670,7 @@ mod tests {
         ui.output.open();
         check(&ui);
         ui.output.close();
+        ui.select(Tab::Library, 0.0, &mut Vec::new());
         ui.library.open_sort();
         check(&ui);
         ui.library.close_overlay();
@@ -2159,7 +2202,7 @@ mod tests {
             ..Default::default()
         });
         phone.app.output.open();
-        phone.tap(nikgob_core::i18n::mobile().network_map);
+        phone.tap(nikgob_core::i18n::mobile_in(phone.state.prefs.resolved_locale()).network_map);
         assert!(!phone.app.output.is_open());
         assert_eq!(phone.app.tab(), Tab::Mesh);
         assert_eq!(phone.app.nav.top(), None);
@@ -2349,5 +2392,79 @@ mod tests {
             id: "onb-mcp-1".into(),
         }));
         assert!(!nikgob_md3e::screens::mcp_pair_dialog::is_open(&phone.ctx));
+    }
+
+    #[test]
+    fn hidden_mini_player_does_not_block_bottom_sheet_in_its_band() {
+        let mut phone = Phone::new();
+        phone.state.player.current = Some(dummy_track());
+        phone.state.player.status = Status::Paused;
+        phone.app.menu.open(dummy_track(), Route::Home);
+        for _ in 0..8 {
+            phone.step(Vec::new(), false);
+        }
+        // Mini-player sits at the bottom above the nav bar (~y = 700..764).
+        let mini_band = pos2(196.0, 732.0);
+        phone.step(
+            vec![
+                egui::Event::PointerMoved(mini_band),
+                egui::Event::PointerButton {
+                    pos: mini_band,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            false,
+        );
+        assert!(
+            !nikgob_md3e::is_control_drag(&phone.ctx),
+            "hidden mini-player must not claim control drag while a bottom sheet is open"
+        );
+        assert!(
+            !nikgob_md3e::is_pointer_occluded(&phone.ctx, mini_band),
+            "hidden mini-player must not occlude touches inside an open bottom sheet"
+        );
+    }
+
+    #[test]
+    fn navigating_away_from_library_closes_overlays_and_scopes_has_modal() {
+        let mut app = MobileUi::new();
+        let mut out = Vec::new();
+        app.select(Tab::Library, 0.1, &mut out);
+        app.library.open_sort();
+        app.library.open_new_playlist();
+        assert!(app.has_modal());
+
+        // Switching tabs closes both Library overlays cleanly.
+        app.select(Tab::Home, 0.2, &mut out);
+        assert!(!app.library.has_overlay());
+        assert!(!app.has_modal());
+
+        // Pushing a detail route from Library also closes Library overlays.
+        app.select(Tab::Library, 0.3, &mut out);
+        app.library.open_sort();
+        assert!(app.has_modal());
+        app.go(Route::Release(ReleaseId::new()), 0.4, &mut out);
+        assert!(!app.library.has_overlay());
+        assert!(!app.has_modal());
+
+        // Even if a Library overlay flag were toggled off-tab, has_modal scopes it to Library root.
+        app.library.open_sort();
+        assert!(!app.has_modal());
+    }
+
+    #[test]
+    fn abandoned_external_queue_drag_cancels_cleanly() {
+        let mut phone = Phone::new();
+        phone.state.player.current = Some(dummy_track());
+        phone.app.queue_external_drag = true;
+        phone.app.queue.external_drag_move(-36.0);
+        assert!(phone.app.queue.is_open());
+
+        // Next frame has no pointer down and no active player queue drag: cancels cleanly.
+        phone.step(Vec::new(), false);
+        assert!(!phone.app.queue_external_drag);
+        assert!(!phone.app.queue.is_open());
     }
 }

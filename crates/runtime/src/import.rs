@@ -150,7 +150,7 @@ struct Progress {
 /// this session).
 pub(crate) const LOGGED_ID: u64 = 1 << 40;
 /// The bit of the job of a move of the masters folder in `jobs`.
-const MOVE_JOB: u64 = 1 << 40;
+const MOVE_JOB: u64 = 1 << 41;
 /// An import that waits ([`Worker::start_later_imports`]): its files, its
 /// title, where they came from, what they are for.
 pub(crate) type LaterImport = (Vec<PathBuf>, String, SourceOrigin, nikgob_import::ImportTargets);
@@ -572,7 +572,10 @@ impl ImportService {
     }
 
     pub(crate) fn idle(&self) -> bool {
-        self.jobs.is_empty() && self.importer.pending().is_empty()
+        self.jobs.is_empty()
+            && self.importer.pending().is_empty()
+            && self.resolving == 0
+            && self.launching.is_empty()
     }
 
     /// Nothing is reading files: no job, no item waiting for the user, and no
@@ -633,7 +636,8 @@ impl ImportService {
                     paused: false,
                     queued: false,
                     // Cancelled, what it added goes back; never paused.
-                    controllable: true,
+                    // Masters relocation jobs cannot be cancelled mid-move.
+                    controllable: id & MOVE_JOB == 0,
                     pausable: false,
                     error: p.last_error.clone(),
                     at: 0,
@@ -860,12 +864,27 @@ impl Worker {
         self.publish_downloads();
     }
 
-    /// A stopped-torrent cleanup ([`crate::torrents`]) or a move of the
-    /// masters folder runs: no import starts meanwhile (it could read a
-    /// payload the cleanup deletes, or put a master in the folder being
-    /// moved), and neither starts while the other runs.
+    /// A stopped-torrent cleanup ([`crate::torrents`]), a move of the
+    /// masters folder, or a pending importer reconfigure runs: no import
+    /// starts meanwhile (it could read a payload the cleanup deletes, or put
+    /// a master in the old folder before reconfigure finishes).
     pub(crate) fn file_jobs_busy(&self) -> bool {
-        self.torrents.cleaning || self.import.as_ref().is_some_and(ImportService::moving_masters)
+        self.torrents.cleaning
+            || self
+                .import
+                .as_ref()
+                .is_some_and(|svc| svc.moving_masters() || svc.reconfigure.is_some())
+    }
+
+    /// Runs any masters-folder relocation deferred while torrent cleanup or
+    /// active imports were running, once both are quiet.
+    fn maybe_run_deferred_masters_move(&mut self) {
+        if self.torrents.cleaning || self.import.as_ref().is_some_and(|svc| !svc.quiet()) {
+            return;
+        }
+        if let Some(chosen) = self.torrents.move_after.take() {
+            self.move_masters_dir(chosen);
+        }
     }
 
     /// The imports that waited for [`Self::file_jobs_busy`], once it is over.
@@ -974,6 +993,7 @@ impl Worker {
             Internal::Resolved { item, wishlist, error } => {
                 if let Some(svc) = &mut self.import {
                     svc.resolving = svc.resolving.saturating_sub(1);
+                    svc.apply_reconfigure();
                 }
                 if let Some(e) = error {
                     log::warn!("resolving item {item}: {e}");
@@ -985,6 +1005,8 @@ impl Worker {
                 self.quality.kick();
                 self.reload_after_import();
                 self.publish_downloads();
+                self.maybe_run_deferred_masters_move();
+                self.start_later_imports();
             }
             m @ (Internal::TagSuggestions(..) | Internal::Retagged(..)) => self.tag_result(m),
             Internal::ApiRetagged { done, failed } => self.api_retagged(&done, failed),
@@ -1341,6 +1363,8 @@ impl Worker {
             if let Some(svc) = &mut self.import {
                 svc.apply_reconfigure();
             }
+            self.maybe_run_deferred_masters_move();
+            self.start_later_imports();
         } else if self
             .import
             .as_ref()
@@ -1407,9 +1431,7 @@ impl Worker {
             return;
         };
         let cfg = svc.config().clone();
-        if self.playing.is_some_and(|e| tracks.contains(&e.track)) {
-            self.command(Command::Next);
-        }
+        self.release_playback_for_tracks(&tracks);
         let albums = self.wish_drop_deleted(&tracks);
         let trash_all = |lib: &nikgob_library::Library, cfg: &nikgob_import::ImportConfig, tracks: &[TrackId]| {
             let mut failed = 0usize;
@@ -1508,6 +1530,38 @@ impl Worker {
         self.after_delete();
     }
 
+    /// Releases open playback handles (currently playing track and any
+    /// gapless-preloaded next track) that belong to `tracks` before deleting or
+    /// purging their files on disk.
+    fn release_playback_for_tracks(&mut self, tracks: &[TrackId]) {
+        if self.queue.peek_auto_next().is_some_and(|n| tracks.contains(&n.track)) {
+            self.reading_ahead = None;
+            self.playback.set_next(None);
+        }
+        if !self.playing.is_some_and(|e| tracks.contains(&e.track)) {
+            return;
+        }
+        let mut target = None;
+        let start_id = self.playing.map(|e| e.id);
+        let limit = self.queue.upcoming().len() + self.queue.history().len() + 1;
+        for _ in 0..limit {
+            let Some(next) = self.queue.skip_forward() else {
+                break;
+            };
+            if Some(next.id) == start_id {
+                break;
+            }
+            if !tracks.contains(&next.track) {
+                target = Some(next);
+                break;
+            }
+        }
+        match target {
+            Some(entry) => self.start(entry),
+            None => self.stop(),
+        }
+    }
+
     /// Deletes tracks for good: files, master, rows. On a blocking thread
     /// (a master is checked by its hash before it goes, and waits for the
     /// masters' lock): the toast and the lists follow when it is done.
@@ -1517,9 +1571,7 @@ impl Worker {
             return;
         };
         let cfg = svc.config().clone();
-        if self.playing.is_some_and(|e| tracks.contains(&e.track)) {
-            self.command(Command::Next);
-        }
+        self.release_playback_for_tracks(&tracks);
         let albums = self.wish_drop_deleted(&tracks);
         let Some(svc) = &self.import else { return };
         let (lib, later) = (self.lib.clone(), self.later_tx.clone());
@@ -1702,10 +1754,13 @@ impl Worker {
     /// new directory or drive, verifying every file's BLAKE3 hash before
     /// deleting the old copy.
     pub(crate) fn move_masters_dir(&mut self, chosen: PathBuf) {
-        // A cleanup that runs writes the folder it saw when it started: the
-        // move waits for its end, then takes what it put there.
-        if self.torrents.cleaning {
-            log::info!("the masters folder moves to {} once the torrent cleanup ends", chosen.display());
+        // A cleanup or active import writes the folder it saw when it started:
+        // the move waits until both are quiet, then takes everything cleanly.
+        if self.torrents.cleaning || self.import.as_ref().is_some_and(|svc| !svc.quiet()) {
+            log::info!(
+                "the masters folder moves to {} once active imports and cleanup finish",
+                chosen.display()
+            );
             self.torrents.move_after = Some(chosen);
             return;
         }
@@ -1717,22 +1772,24 @@ impl Worker {
         let new_dir = nikgob_import::normalize_masters_dir(&chosen, &cur_cfg.library_dir);
         let old_dir = cur_cfg.masters_dir();
 
-        let default_masters = cur_cfg.musiclib_dir().join("masters");
-        let inside_work_dir = new_dir != default_masters
-            && (new_dir.starts_with(&cur_cfg.inbox_dir)
-                || new_dir.starts_with(&cur_cfg.downloads_dir)
-                || new_dir.starts_with(&cur_cfg.trash_dir)
-                || (new_dir.starts_with(&cur_cfg.library_dir)
-                    && !new_dir.starts_with(cur_cfg.musiclib_dir())));
-        if inside_work_dir {
-            self.toast_err(nikgob_core::i18n::errors_in(self.locale()).masters_inside_work_dir, None);
-            return;
-        }
-
         if old_dir == new_dir {
             self.publish(|s| s.prefs.masters_dir = new_dir);
             self.save_prefs();
             self.toast_info(nikgob_core::i18n::errors_in(self.locale()).masters_folder_in_use, None);
+            return;
+        }
+
+        let default_masters = cur_cfg.musiclib_dir().join("masters");
+        let overlapping = new_dir.starts_with(&old_dir) || old_dir.starts_with(&new_dir);
+        let inside_work_dir = overlapping
+            || (new_dir != default_masters
+                && (new_dir.starts_with(&cur_cfg.inbox_dir)
+                    || new_dir.starts_with(&cur_cfg.downloads_dir)
+                    || new_dir.starts_with(&cur_cfg.trash_dir)
+                    || (new_dir.starts_with(&cur_cfg.library_dir)
+                        && !new_dir.starts_with(cur_cfg.musiclib_dir()))));
+        if inside_work_dir {
+            self.toast_err(nikgob_core::i18n::errors_in(self.locale()).masters_inside_work_dir, None);
             return;
         }
         if svc.jobs.keys().any(|k| k & MOVE_JOB != 0) {

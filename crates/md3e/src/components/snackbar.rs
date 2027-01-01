@@ -629,7 +629,16 @@ impl SnackbarHost {
                 events.action_clicked = Some(id);
             }
         }
-        if !queue.shown.is_empty() {
+        let has_waiting = self.replace
+            && items
+                .iter()
+                .any(|i| !queue.done.contains(&i.id) && !queue.shown.iter().any(|c| c.id == i.id));
+        let needs_tick = has_waiting
+            || queue.shown.iter().any(|c| {
+                c.leaving_at.is_some()
+                    || (!hovering && self.duration.is_finite() && c.kind != SnackbarKind::Working)
+            });
+        if needs_tick {
             // The time-left line moves continuously.
             ctx.request_repaint_after(std::time::Duration::from_millis(30));
         }

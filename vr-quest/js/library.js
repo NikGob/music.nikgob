@@ -59,11 +59,24 @@ export class Room {
     const playlists = await api.playlists()
     if (api !== this.player.api) return
     this.playlists = playlists
-    const first = playlists.find(p => p.id==='liked' && p.track_count) || playlists.find(p => p.track_count)
-    const result = first ? await api.detail('playlist',first.id) : {items:await api.queue()}
+    const first = playlists.find(p => p.track_count)
+    let seed = first ? (await api.detail('playlist', first.id)).items : []
     if (api !== this.player.api) return
-    this.seed = result.items
-    this.albums = albumsOf(this.seed)
+    if (!seed.length && typeof api.tracks === 'function') {
+      seed = await api.tracks(0, 100, !this.player.remote).catch(() => [])
+      if (api !== this.player.api) return
+    }
+    if (!seed.length) {
+      seed = await api.queue().catch(() => [])
+      if (api !== this.player.api) return
+    }
+    this.seed = seed
+    let albums = albumsOf(this.seed)
+    if (!albums.length && typeof api.albums === 'function') {
+      albums = await api.albums(0, 50, !this.player.remote).catch(() => [])
+      if (api !== this.player.api) return
+    }
+    this.albums = albums
     if (!this.player.remote && !this.player.current) {
       this.player.tracks = this.seed.filter(song => song.local)
       this.player.index = this.player.tracks.length ? 0 : -1

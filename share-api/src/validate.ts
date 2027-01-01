@@ -1,3 +1,5 @@
+import { isIP } from 'node:net';
+import { expandIpv6Hextets } from './ratelimit.js';
 import { SERVICE_MAP } from './services.js';
 import type { CardKind, ServiceKey, ServiceLinks, TrackItem } from './types.js';
 
@@ -191,45 +193,71 @@ export function hasVerifiedCatalogAnchor(
 	return false;
 }
 
+function isPrivateOrUnsafeIpv4Octets(a: number, b: number, c: number, d: number): boolean {
+	if (a > 255 || b > 255 || c > 255 || d > 255) return true;
+	if (a === 0 || a === 10 || a === 127) return true;
+	if (a === 169 && b === 254) return true;
+	if (a === 172 && b >= 16 && b <= 31) return true;
+	if (a === 192 && b === 168) return true;
+	if (a === 100 && b >= 64 && b <= 127) return true;
+	if (a === 198 && (b === 18 || b === 19)) return true;
+	if (a >= 224) return true; // multicast + reserved + broadcast
+	return false;
+}
+
 export function isPrivateOrUnsafeIp(ip: string): boolean {
-	const h = ip.toLowerCase().replace(/^\[|\]$/g, '');
+	const h = ip.trim().toLowerCase().replace(/^\[|\]$/g, '');
 	const ipv4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(h);
 	if (ipv4) {
-		const [a, b, c, d] = [Number(ipv4[1]), Number(ipv4[2]), Number(ipv4[3]), Number(ipv4[4])];
-		if (a > 255 || b > 255 || c > 255 || d > 255) return true;
-		if (a === 0 || a === 10 || a === 127) return true;
-		if (a === 169 && b === 254) return true;
-		if (a === 172 && b >= 16 && b <= 31) return true;
-		if (a === 192 && b === 168) return true;
-		if (a === 100 && b >= 64 && b <= 127) return true;
-		if (a === 198 && (b === 18 || b === 19)) return true;
-		if (a >= 224) return true; // multicast + reserved + broadcast
-		return false;
+		return isPrivateOrUnsafeIpv4Octets(Number(ipv4[1]), Number(ipv4[2]), Number(ipv4[3]), Number(ipv4[4]));
 	}
 	if (h.includes(':')) {
-		if (h === '::' || h === '::1' || h === '0:0:0:0:0:0:0:1' || h === '0:0:0:0:0:0:0:0') return true;
-		if (
-			h.startsWith('fc') ||
-			h.startsWith('fd') ||
-			h.startsWith('fe8') ||
-			h.startsWith('fe9') ||
-			h.startsWith('fea') ||
-			h.startsWith('feb') ||
-			h.startsWith('ff')
-		) {
+		if (isIP(h) !== 6) return true;
+		let canonical: string;
+		try {
+			canonical = new URL(`http://[${h}]`).hostname.slice(1, -1);
+		} catch {
 			return true;
 		}
-		// IPv4-mapped IPv6 (dotted or hex form)
-		const v4Mapped = /^::ffff:(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})$/.exec(h);
-		if (v4Mapped) return isPrivateOrUnsafeIp(v4Mapped[1]);
-		if (h.startsWith('::ffff:')) return true;
+		const hextets = expandIpv6Hextets(canonical);
+		if (hextets.length !== 8 || hextets.some((n) => !Number.isInteger(n) || n < 0 || n > 0xffff)) {
+			return true;
+		}
+		const [h0, h1, h2, h3, h4, h5, h6, h7] = hextets;
+
+		// Unspecified (::), loopback (::1), and deprecated IPv4-compatible (::/96)
+		if (h0 === 0 && h1 === 0 && h2 === 0 && h3 === 0 && h4 === 0 && h5 === 0) return true;
+		// IPv4-mapped IPv6 (::ffff:0:0/96) in any representation (dotted, hex, or uncollapsed)
+		if (h0 === 0 && h1 === 0 && h2 === 0 && h3 === 0 && h4 === 0 && h5 === 0xffff) {
+			return isPrivateOrUnsafeIpv4Octets(h6 >> 8, h6 & 0xff, h7 >> 8, h7 & 0xff);
+		}
+		// IPv4-translated (::ffff:0:0:0/96)
+		if (h0 === 0 && h1 === 0 && h2 === 0 && h3 === 0 && h4 === 0xffff && h5 === 0) return true;
+		// Discard-Only (100::/64)
+		if (h0 === 0x0100 && h1 === 0 && h2 === 0 && h3 === 0) return true;
+		// NAT64 well-known prefix (64:ff9b::/96) & local-use NAT64 (64:ff9b:1::/48)
+		if (h0 === 0x0064 && h1 === 0xff9b) {
+			if ((h2 === 0 && h3 === 0 && h4 === 0 && h5 === 0) || h2 === 0x0001) return true;
+		}
+		// Teredo (2001:0::/32)
+		if (h0 === 0x2001 && h1 === 0x0000) return true;
+		// 6to4 (2002::/16)
+		if (h0 === 0x2002) return true;
+		// Unique local (fc00::/7)
+		if ((h0 & 0xfe00) === 0xfc00) return true;
+		// Link-local (fe80::/10)
+		if ((h0 & 0xffc0) === 0xfe80) return true;
+		// Site-local (fec0::/10)
+		if ((h0 & 0xffc0) === 0xfec0) return true;
+		// Multicast (ff00::/8)
+		if ((h0 & 0xff00) === 0xff00) return true;
 		return false;
 	}
 	return true;
 }
 
 export function isPrivateOrUnsafeHost(hostname: string): boolean {
-	const h = hostname.toLowerCase().replace(/^\[|\]$/g, '');
+	const h = hostname.trim().toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '');
 	if (
 		!h ||
 		h === 'localhost' ||

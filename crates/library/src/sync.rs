@@ -899,7 +899,18 @@ fn changes_in(c: &Connection, t: &SyncTable, since: i64, limit: u32, peer: Optio
         if peer.is_some() && came.as_deref() == peer {
             continue;
         }
-        let data = if gone { None } else { fetch_row(&mut fetch, &key_values(&key)?, t.cols.len())? };
+        let mut data = if gone { None } else { fetch_row(&mut fetch, &key_values(&key)?, t.cols.len())? };
+        // `artist_photo.path` holds a host-local path on disk (e.g. `C:\...\Artists\<id>.jpg`)
+        // while image bytes travel via `picture`. Scrub unsafe/absolute host paths on export
+        // so peers never reject the row and still sync `source`, `fetched_at`, and `photo_locked`.
+        if t.name == "artist_photo"
+            && let Some(vals) = data.as_mut()
+            && let Some(path_idx) = t.cols.iter().position(|c| *c == "path")
+            && let Some(Value::String(p)) = vals.get(path_idx)
+            && !is_safe_synced_relative_path(p)
+        {
+            vals[path_idx] = Value::Null;
+        }
         let v = (hlc, node, data.is_none());
         bytes += key.len() + 32 + data.as_ref().map_or(0, |d| d.iter().map(weight).sum());
         let f = t.prefer.map(|_| flag.unwrap_or(false));
@@ -1835,6 +1846,13 @@ impl Library {
     /// [`Self::sync_retry`] as at `at` (unix ms).
     pub(crate) fn sync_retry_at(&self, at: i64) -> Result<u32> {
         self.sync_allowed()?;
+        let quiet: bool = self.read(|c| {
+            let applying: i64 = c.query_row("SELECT applying FROM sync_clock WHERE id = 1", [], |r| r.get(0))?;
+            Ok(applying == STANDALONE_QUIET)
+        })?;
+        if quiet {
+            return Ok(0);
+        }
         let any: bool = self.read(|c| {
             Ok(c.query_row(
                 "SELECT EXISTS (SELECT 1 FROM sync_conflict WHERE kind <> 'identity' AND next_try < ?2 AND next_try <= ?1)",

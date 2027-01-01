@@ -59,7 +59,10 @@ pub fn sanitize_component(s: &str) -> String {
         name.push('_');
     }
     if is_reserved_name(&name) {
-        name.push('_');
+        match name.find('.') {
+            Some(dot) => name.insert(dot, '_'),
+            None => name.push('_'),
+        }
     }
     name
 }
@@ -193,7 +196,13 @@ mod tests {
         assert_eq!(sanitize_component("nul"), "nul_");
         assert_eq!(sanitize_component("Com1"), "Com1_");
         assert_eq!(sanitize_component("LPT9"), "LPT9_");
-        assert_eq!(sanitize_component("CON.txt"), "CON.txt_");
+        assert_eq!(sanitize_component("CON.txt"), "CON_.txt");
+        assert_eq!(sanitize_component("NUL.0"), "NUL_.0");
+        assert_eq!(sanitize_component("CON .txt"), "CON _.txt");
+        for raw in ["CON", "nul", "Com1", "LPT9", "CON.txt", "NUL.0", "AUX.1", "CON .txt"] {
+            let safe = sanitize_component(raw);
+            assert!(!is_reserved_name(&safe), "{raw} -> {safe} is still reserved");
+        }
         assert_eq!(sanitize_component("Console"), "Console");
         assert_eq!(sanitize_component("COM10"), "COM10");
         assert!(is_reserved_name("aux.opus"));

@@ -371,13 +371,39 @@ impl EmbedProbe {
     /// mean vector) as [`VoiceProbe::train`] trains; `None` with fewer
     /// than [`MIN_PROBE_LABELS`] of either kind.
     pub fn train(rows: &[(Compact, bool)], mean: [f32; COMPACT_DIM]) -> Option<Self> {
-        let sung = rows.iter().filter(|r| r.1).count();
-        if sung < MIN_PROBE_LABELS || rows.len() - sung < MIN_PROBE_LABELS {
+        let mut pos: Vec<&Compact> = Vec::new();
+        let mut neg: Vec<&Compact> = Vec::new();
+        for (c, y) in rows {
+            if *y {
+                pos.push(c);
+            } else {
+                neg.push(c);
+            }
+        }
+        if pos.len() < MIN_PROBE_LABELS || neg.len() < MIN_PROBE_LABELS {
             return None;
         }
-        let step = rows.len().div_ceil(MAX_PROBE_ROWS).max(1);
-        let x: Vec<([f32; COMPACT_DIM], f32)> =
-            rows.iter().step_by(step).filter_map(|(c, y)| Some((Self::features(c, &mean)?, f32::from(u8::from(*y))))).collect();
+        let half = MAX_PROBE_ROWS / 2;
+        let pos_step = pos.len().div_ceil(half).max(1);
+        let neg_step = neg.len().div_ceil(half).max(1);
+        let mut x: Vec<([f32; COMPACT_DIM], f32)> = Vec::new();
+        let mut kept_pos = 0usize;
+        for c in pos.into_iter().step_by(pos_step) {
+            if let Some(f) = Self::features(c, &mean) {
+                x.push((f, 1.0));
+                kept_pos += 1;
+            }
+        }
+        let mut kept_neg = 0usize;
+        for c in neg.into_iter().step_by(neg_step) {
+            if let Some(f) = Self::features(c, &mean) {
+                x.push((f, 0.0));
+                kept_neg += 1;
+            }
+        }
+        if kept_pos < MIN_PROBE_LABELS || kept_neg < MIN_PROBE_LABELS {
+            return None;
+        }
         let n = x.len() as f32;
         let mut w = vec![0.0f32; COMPACT_DIM + 1];
         let mut g = vec![0.0f32; COMPACT_DIM + 1];
@@ -1132,5 +1158,31 @@ mod tests {
         assert_eq!(theme_of(None, "Opening Theme", "LiSA"), Theme::Opening);
         assert_eq!(theme_of(None, "Special Edition", "LiSA"), Theme::Insert, "words, not letters");
         assert_eq!(theme_of(None, "Song", "ナナチ(CV:井澤詩織)"), Theme::CharacterSong);
+    }
+
+    #[test]
+    fn embed_probe_rejects_zero_variance_and_preserves_minority_class() {
+        let zero = Compact { q: [0; COMPACT_DIM], scale: 1.0 };
+        let mean = [0.0f32; COMPACT_DIM];
+        let mut zero_rows = Vec::new();
+        for i in 0..(MIN_PROBE_LABELS * 2) {
+            zero_rows.push((zero, i % 2 == 0));
+        }
+        assert!(EmbedProbe::train(&zero_rows, mean).is_none());
+
+        let mut pos_q = [0i8; COMPACT_DIM];
+        pos_q[0] = 100;
+        let mut neg_q = [0i8; COMPACT_DIM];
+        neg_q[0] = -100;
+        let pos_c = Compact { q: pos_q, scale: 1.0 };
+        let neg_c = Compact { q: neg_q, scale: 1.0 };
+        let mut imbalanced = vec![(pos_c, true); MAX_PROBE_ROWS + 200];
+        for i in 0..MIN_PROBE_LABELS {
+            imbalanced[2 * i + 1] = (neg_c, false);
+        }
+        let probe = EmbedProbe::train(&imbalanced, mean).expect("minority class survives subsampling");
+        let p_pos = probe.p(&pos_c).unwrap();
+        let p_neg = probe.p(&neg_c).unwrap();
+        assert!(p_pos.is_finite() && p_neg.is_finite() && p_pos > p_neg, "{p_pos} vs {p_neg}");
     }
 }

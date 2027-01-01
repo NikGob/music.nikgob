@@ -365,8 +365,10 @@ impl Source for Zophar {
             let handle: Handle = serde_json::from_str(&offer.handle).map_err(|e| SourceError::Parse(e.to_string()))?;
             match handle {
                 Handle::Track { url, title, ext } => {
+                    let ext = crate::http::safe_ext(&ext, "mp3");
                     let name = format!("{}.{ext}", safe_name(&title));
-                    let path = self.fetch_file(&url, &dest.join(name), progress).await?;
+                    let target = crate::http::safe_child_path(dest, &name)?;
+                    let path = self.fetch_file(&url, &target, progress).await?;
                     Ok(Fetched::Files(vec![path]))
                 }
                 Handle::Album { tracks } => {
@@ -374,7 +376,7 @@ impl Source for Zophar {
                         .into_iter()
                         .enumerate()
                         .map(|(i, t)| {
-                            let prefix = if t.number.is_empty() { format!("{:02}", i + 1) } else { t.number.clone() };
+                            let prefix = track_prefix(&t.number, i);
                             let name = format!("{prefix} - {}", safe_name(&t.title));
                             let title = t.title.clone();
                             (t, name, title)
@@ -399,6 +401,19 @@ impl Source for Zophar {
                 }
             }
         })
+    }
+}
+
+fn track_prefix(number: &str, index: usize) -> String {
+    let trimmed = number.trim();
+    if trimmed.is_empty() || trimmed.chars().all(|c| c == '.' || c.is_whitespace()) {
+        return format!("{:02}", index + 1);
+    }
+    let clean = safe_name(trimmed);
+    if clean.is_empty() || clean.chars().all(|c| c == '.' || c == '_' || c.is_whitespace()) {
+        format!("{:02}", index + 1)
+    } else {
+        clean
     }
 }
 
@@ -499,5 +514,67 @@ mod tests {
         let got = zophar.fetch(&albums[0], &album_want, dir.path(), Arc::new(|_, _| {})).await.unwrap();
         let Fetched::Files(files) = got else { panic!("{got:?}") };
         assert_eq!(files.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn sanitizes_untrusted_track_numbers_in_album_paths() {
+        assert_eq!(track_prefix("../evil", 0), ".._evil");
+        assert_eq!(track_prefix("1/2", 1), "1_2");
+        assert_eq!(track_prefix("CD1:01", 2), "CD1_01");
+        assert_eq!(track_prefix("..", 3), "04");
+        assert_eq!(track_prefix(" . ", 4), "05");
+        assert_eq!(track_prefix("", 5), "06");
+        assert_eq!(track_prefix("../..", 6), "07");
+
+        let server = MockServer::start().await;
+        for f in ["/t1.mp3", "/t2.mp3", "/t3.mp3", "/t4.mp3"] {
+            Mock::given(path(f))
+                .respond_with(ResponseTemplate::new(200).set_body_bytes(fake_mp3()))
+                .mount(&server)
+                .await;
+        }
+        let tracks = vec![
+            TrackRow { number: "../evil".into(), title: "One".into(), duration_ms: None, url: format!("{}/t1.mp3", server.uri()) },
+            TrackRow { number: "1/2".into(), title: "Two".into(), duration_ms: None, url: format!("{}/t2.mp3", server.uri()) },
+            TrackRow { number: "CD1:01".into(), title: "Three".into(), duration_ms: None, url: format!("{}/t3.mp3", server.uri()) },
+            TrackRow { number: "..".into(), title: "Four".into(), duration_ms: None, url: format!("{}/t4.mp3", server.uri()) },
+        ];
+        let offer = Offer {
+            source: SourceKey::Zophar,
+            provider: "Zophar".into(),
+            id: "zophar:album:test".into(),
+            title: "Test OST".into(),
+            artist: None,
+            track_title: None,
+            album: Some("Test OST".into()),
+            duration_ms: None,
+            isrc: None,
+            scope: OfferScope::Album,
+            format: Some(Format::new(Codec::Mp3)),
+            size_bytes: None,
+            seeders: None,
+            info_url: None,
+            handle: serde_json::to_string(&Handle::Album { tracks }).unwrap(),
+        };
+        let want = Want {
+            artists: vec!["Composer".into()],
+            album: Some("Test OST".into()),
+            scope: WantScope::Album,
+            ..Want::default()
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let zophar = Zophar::with_pace(&server.uri(), Duration::ZERO);
+        let got = zophar.fetch(&offer, &want, dir.path(), Arc::new(|_, _| {})).await.unwrap();
+        let Fetched::Files(files) = got else { panic!("{got:?}") };
+        assert_eq!(files.len(), 4);
+        for f in &files {
+            assert_eq!(f.parent(), Some(dir.path()), "must stay directly inside dest: {f:?}");
+            let name = f.file_name().unwrap().to_str().unwrap();
+            assert!(!name.contains('/') && !name.contains('\\') && !name.contains(':'), "{name}");
+        }
+        assert!(dir.path().join(".._evil - One.mp3").is_file());
+        assert!(dir.path().join("1_2 - Two.mp3").is_file());
+        assert!(dir.path().join("CD1_01 - Three.mp3").is_file());
+        assert!(dir.path().join("04 - Four.mp3").is_file());
     }
 }
